@@ -1,0 +1,738 @@
+// Structured diagnostics for hermes-p2p (D14).
+//
+// Checks are split by execution vantage point:
+//   - host:           p2p.install
+//   - key-holder:     p2p.state, p2p.state.isolation, p2p.config, p2p.runtime, p2p.dht, p2p.devices
+//   - relay-reported: p2p.ticketer, p2p.gateway
+//
+// Never prints secrets (server.seed, invite codes, auth tokens, raw env files).
+
+import fs from 'node:fs'
+import net from 'node:net'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+import {
+  STATUS_FRESH_SECS,
+  configSha,
+  inspectSeed,
+  isPathInsideDir,
+  openRegularReadSafe,
+  parseBootstrapList,
+  parseIsoTs,
+  readEffectiveDevices,
+  readInvites,
+  readRootInstanceConfig,
+  readStatusJson
+} from './state.mjs'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const PROBE_MJS = path.join(HERE, 'probe.mjs')
+const SCHEMA_VERSION = 1
+
+const RANK = { SKIP: 0, OK: 1, INFO: 2, WARN: 3, FAIL: 4 }
+const UDP_CAVEAT_HINT =
+  'outbound UDP blocked? Bootstrap reachability is necessary but not sufficient — ' +
+  'HyperDHT holepunch/relay traffic needs outbound UDP to arbitrary ports (run: hermes-p2p probe)'
+
+function makeAgg () {
+  const parts = []
+  return {
+    add (status, message, hint = '') {
+      parts.push({ status, message, hint })
+    },
+    emit (id, group, okSummary, details = {}) {
+      if (parts.length === 0) {
+        return { id, group, status: 'OK', summary: okSummary, hint: '', details }
+      }
+      let worst = parts[0].status
+      for (const p of parts) {
+        if (RANK[p.status] > RANK[worst]) worst = p.status
+      }
+      const summary = parts.map(p => p.message).filter(Boolean).join('; ')
+      const hints = []
+      for (const p of parts) {
+        if (p.status === worst && p.hint && !hints.includes(p.hint)) hints.push(p.hint)
+      }
+      return { id, group, status: worst, summary, hint: hints.join(' | '), details }
+    }
+  }
+}
+
+function defaultExec (cmd, argv) {
+  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 5000 })
+  return {
+    status: r.status ?? 1,
+    stdout: r.stdout || '',
+    stderr: r.stderr || '',
+    error: r.error ? (r.error.code || r.error.message) : null
+  }
+}
+
+export function parseMountinfo (text) {
+  const mounts = []
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const sep = line.indexOf(' - ')
+    if (sep === -1) continue
+    const left = line.slice(0, sep).split(' ')
+    const right = line.slice(sep + 3).split(' ')
+    if (left.length < 5 || right.length < 2) continue
+    const mountPoint = left[4].replace(/\\040/g, ' ').replace(/\\011/g, '\t')
+    const fsType = right[0]
+    const mountSource = right[1]
+    mounts.push({ mountPoint, fsType, mountSource })
+  }
+  return mounts
+}
+
+function defaultProbeDht (bootstrapList, timeoutMs = 2500) {
+  const argv = [PROBE_MJS, '--timeout', String(timeoutMs)]
+  if (bootstrapList && bootstrapList.length > 0) {
+    argv.push('--bootstrap', bootstrapList.join(','))
+  }
+  const r = spawnSync(process.execPath, argv, { encoding: 'utf8', timeout: timeoutMs + 3000 })
+  try {
+    return JSON.parse(r.stdout)
+  } catch {
+    return { ok: false, reachable: 0, total: bootstrapList ? bootstrapList.length : 0, error: 'probe_failed', nodes: [] }
+  }
+}
+
+function tcpConnectCheck (host, port, timeoutMs = 1500) {
+  return new Promise(resolve => {
+    const sock = net.connect({ host, port })
+    let settled = false
+    const finish = (ok, err = null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try { sock.destroy() } catch {}
+      resolve({ ok, error: err })
+    }
+    const timer = setTimeout(() => finish(false, 'timeout'), timeoutMs)
+    if (timer.unref) timer.unref()
+    sock.once('connect', () => finish(true))
+    sock.once('error', e => finish(false, e.code || 'error'))
+  })
+}
+
+function scanSiblingConfigs (configDir, currentInstance) {
+  const siblings = []
+  if (!configDir) return siblings
+  let names
+  try {
+    names = fs.readdirSync(configDir).sort()
+  } catch {
+    return siblings
+  }
+  for (const fname of names) {
+    if (!fname.endsWith('.env')) continue
+    const inst = fname.slice(0, -4)
+    if (!inst || inst === currentInstance) continue
+    try {
+      const cfg = readRootInstanceConfig(inst, { configDir, requireRootOwned: false })
+      siblings.push({ instance: inst, values: cfg.values })
+    } catch {}
+  }
+  return siblings
+}
+
+function checkHostInstall ({ instanceName, instanceCfg, execFn, keyholderOnly }) {
+  if (keyholderOnly) {
+    return { id: 'p2p.install', group: 'host', status: 'SKIP', summary: 'skipped in --keyholder-only mode', hint: '', details: {} }
+  }
+  if (!instanceCfg || !instanceCfg.MODE) {
+    return {
+      id: 'p2p.install',
+      group: 'host',
+      status: 'SKIP',
+      summary: 'standalone --state mode (no host instance config found)',
+      hint: '',
+      details: { mode: null }
+    }
+  }
+
+  const mode = instanceCfg.MODE
+  const agg = makeAgg()
+  const details = { mode }
+
+  if (mode === 'systemd') {
+    if (instanceCfg.GATEWAY_USER === 'root') {
+      if (instanceCfg.ALLOW_ROOT_GATEWAY === '1') {
+        agg.add('WARN', 'gateway runs as root (--allow-root-gateway enabled; key-holder isolation I2 is void)', 'run Hermes gateway as a dedicated non-root user')
+      } else {
+        agg.add('FAIL', 'gateway runs as root (refused without --allow-root-gateway)', 'run Hermes gateway as a non-root user')
+      }
+    }
+
+    for (const unit of [`hermes-p2p@${instanceName}.service`, `hermes-p2p-ticketer@${instanceName}.service`]) {
+      const active = execFn('systemctl', ['is-active', unit])
+      const state = active.stdout.trim() || 'unknown'
+      details[unit] = state
+      if (active.error) {
+        agg.add('INFO', `systemctl unavailable (${active.error})`)
+        break
+      }
+      if (state === 'failed') {
+        agg.add('FAIL', `${unit} is failed`, `journalctl -u ${unit} -n 100`)
+      } else if (state !== 'active') {
+        agg.add('WARN', `${unit} is ${state}`, `systemctl start ${unit}`)
+      }
+    }
+
+    if (instanceCfg.GATEWAY_SCOPE === 'user' && instanceCfg.GATEWAY_USER) {
+      const lg = execFn('loginctl', ['show-user', instanceCfg.GATEWAY_USER, '-p', 'Linger', '--value'])
+      const linger = lg.stdout.trim().toLowerCase()
+      details.linger = linger || 'unknown'
+      if (!lg.error && linger && linger !== 'yes') {
+        agg.add(
+          'WARN',
+          `gateway user '${instanceCfg.GATEWAY_USER}' has systemd linger disabled (gateway stops on logout)`,
+          `sudo loginctl enable-linger ${instanceCfg.GATEWAY_USER}`
+        )
+      }
+    }
+
+    return agg.emit('p2p.install', 'host', `systemd units active for instance '${instanceName}'`, details)
+  }
+
+  if (mode === 'docker') {
+    const targetName = instanceCfg.TARGET_CONTAINER_NAME || ''
+    const pinnedId = instanceCfg.TARGET_CONTAINER_ID || ''
+    const netMode = instanceCfg.NETWORK_MODE || 'bridge'
+    details.target_container_name = targetName
+    details.pinned_container_id = pinnedId
+    details.network_mode = netMode
+
+    if (targetName && netMode !== 'host') {
+      const insp = execFn('docker', ['inspect', '--format', '{{.Id}}', targetName])
+      if (insp.error) {
+        agg.add('INFO', `docker unavailable (${insp.error})`)
+      } else if (insp.status !== 0) {
+        agg.add('WARN', `target Hermes container '${targetName}' not found`, 'start the Hermes container, then run: hermes-p2p reconcile')
+      } else {
+        const liveId = insp.stdout.trim()
+        details.live_container_id = liveId
+        if (pinnedId && liveId && liveId !== pinnedId) {
+          agg.add(
+            'FAIL',
+            `Hermes container '${targetName}' was recreated (pinned ${pinnedId.slice(0, 12)} != live ${liveId.slice(0, 12)}); key-holder network namespace is stale`,
+            `hermes-p2p --instance ${instanceName} reconcile`
+          )
+        }
+      }
+    }
+
+    const projectName = `hermes-p2p-${instanceName}`
+    for (const role of ['keyholder', 'ticketer']) {
+      const ps = execFn('docker', [
+        'ps', '-a',
+        '--filter', `label=com.hermes-p2p.managed=true`,
+        '--filter', `label=com.hermes-p2p.instance=${instanceName}`,
+        '--filter', `label=com.hermes-p2p.role=${role}`,
+        '--format', '{{.State}}'
+      ])
+      if (ps.error) break
+      const state = ps.stdout.trim().split('\n')[0] || 'missing'
+      details[`container_${role}`] = state
+      if (state === 'restarting') {
+        agg.add('FAIL', `Docker ${role} container in project ${projectName} is in a restart loop`, `docker compose -p ${projectName} logs --tail=100`)
+      } else if (state !== 'running') {
+        agg.add('WARN', `Docker ${role} container in project ${projectName} is ${state}`, `hermes-p2p --instance ${instanceName} reconcile`)
+      }
+    }
+
+    return agg.emit('p2p.install', 'host', `Docker project ${projectName} healthy`, details)
+  }
+
+  agg.add('WARN', `unknown install mode ${JSON.stringify(mode)}`)
+  return agg.emit('p2p.install', 'host', 'install ok', details)
+}
+
+function checkState ({ stateDir, seed, eff, inv }) {
+  const agg = makeAgg()
+  const details = {
+    state_dir: stateDir,
+    seed_state: seed.state,
+    allow_state: eff.allow.state,
+    redeemed_state: eff.redeemed.state,
+    revoked_state: eff.revoked.state,
+    invites_state: inv.state
+  }
+
+  if (seed.state === 'dir_missing' || seed.state === 'missing') {
+    agg.add('FAIL', `no server.seed yet (${seed.error})`, 'hermes-p2p key')
+  } else if (seed.state === 'bad_perms') {
+    agg.add('FAIL', seed.error, `chmod 0600 ${path.join(stateDir, 'server.seed')}`)
+  } else if (seed.state !== 'ok') {
+    agg.add('FAIL', seed.error || `server.seed is ${seed.state}`, 'fix server.seed (never regenerated automatically)')
+  }
+
+  if (seed.dir_mode !== null && seed.dir_mode !== 0o700) {
+    agg.add('FAIL', `${stateDir} has mode ${seed.dir_mode.toString(8).padStart(4, '0')} (expected 0700)`, `chmod 0700 ${stateDir}`)
+  }
+
+  const al = eff.allow
+  if (al.state === 'missing') {
+    agg.add('FAIL', 'allow.txt is missing (sidecar fails closed and denies all peers)', 'hermes-p2p key')
+  } else if (al.state !== 'ok') {
+    agg.add('FAIL', `allow.txt is ${al.state} (sidecar fails closed and denies all peers)`, `chmod 0600 ${path.join(stateDir, 'allow.txt')}`)
+  } else {
+    if ((al.mode & 0o077) !== 0) {
+      agg.add('WARN', `allow.txt has loose permissions (${al.mode.toString(8).padStart(4, '0')}, expected 0600)`, `chmod 0600 ${path.join(stateDir, 'allow.txt')}`)
+    }
+    if (al.bad_lines > 0) {
+      agg.add('WARN', `allow.txt has ${al.bad_lines} invalid line(s) (ignored)`, `clean up ${path.join(stateDir, 'allow.txt')}`)
+    }
+  }
+
+  const rev = eff.revoked
+  if (!rev.ok) {
+    agg.add('FAIL', `revoked.txt is ${rev.state} (${rev.error}; sidecar fails closed)`, `fix ${path.join(stateDir, 'revoked.txt')} (mode 0600, 64-hex keys only)`)
+  } else if (rev.mode !== null && (rev.mode & 0o077) !== 0) {
+    agg.add('WARN', `revoked.txt has loose permissions (${rev.mode.toString(8).padStart(4, '0')}, expected 0600)`, `chmod 0600 ${path.join(stateDir, 'revoked.txt')}`)
+  }
+
+  const red = eff.redeemed
+  if (!red.ok) {
+    agg.add('FAIL', `redeemed/ is ${red.state} (${red.error}; sidecar fails closed)`, `fix ${path.join(stateDir, 'redeemed')}`)
+  } else {
+    if (red.dir_mode !== null && red.dir_mode !== 0o700) {
+      agg.add('WARN', `redeemed/ has mode ${red.dir_mode.toString(8).padStart(4, '0')} (expected 0700)`, `chmod 0700 ${path.join(stateDir, 'redeemed')}`)
+    }
+    if (red.bad_perms_files.length > 0) {
+      agg.add('WARN', `redeemed/ has ${red.bad_perms_files.length} file(s) with loose permissions`, `chmod 0600 ${path.join(stateDir, 'redeemed')}/*.json`)
+    }
+    if (red.nlink2_files && red.nlink2_files.length > 0) {
+      agg.add('INFO', `redeemed/ has ${red.nlink2_files.length} crash-interrupted link(s) (nlink=2; accepted and auto-recovered on next write)`)
+    }
+  }
+
+  if (inv.state === 'symlink' || inv.state === 'not_dir' || inv.state === 'unreadable') {
+    agg.add('FAIL', `invites/ is ${inv.state} (${inv.error}; sidecar refuses invite listeners)`, `fix ${path.join(stateDir, 'invites')} (must be a real 0700 directory)`)
+  } else if (inv.state === 'ok') {
+    if (inv.dir_mode !== null && inv.dir_mode !== 0o700) {
+      agg.add('FAIL', `invites/ has mode ${inv.dir_mode.toString(8).padStart(4, '0')} (expected 0700)`, `chmod 0700 ${path.join(stateDir, 'invites')}`)
+    }
+    if (inv.symlink_files.length > 0) {
+      agg.add('FAIL', `invites/ contains ${inv.symlink_files.length} symlink(s)`, `remove symlinks from ${path.join(stateDir, 'invites')}`)
+    }
+    if (inv.bad_perms_files.length > 0) {
+      agg.add('FAIL', `invites/ has ${inv.bad_perms_files.length} file(s) with mode != 0600`, `chmod 0600 ${path.join(stateDir, 'invites')}/*.json`)
+    }
+    if (inv.bad_files.length > 0) {
+      agg.add('WARN', `invites/ has ${inv.bad_files.length} invalid file(s) (ignored)`, `inspect ${path.join(stateDir, 'invites')}`)
+    }
+  }
+
+  return agg.emit('p2p.state', 'key-holder', `state dir 0700 and seed 0600 ok (key ${seed.public_key ? seed.public_key.slice(0, 8) + '...' : 'none'})`, details)
+}
+
+function checkStateIsolation ({ instanceName, stateDir, seed, instanceCfg, configDir, mountinfoText, isContainer, keyholderOnly, forbiddenHomes }) {
+  const agg = makeAgg()
+  const homes = new Set(forbiddenHomes || [])
+  if (instanceCfg && instanceCfg.HERMES_HOME) homes.add(instanceCfg.HERMES_HOME)
+  if (process.env.HERMES_HOME) homes.add(process.env.HERMES_HOME)
+
+  const siblings = scanSiblingConfigs(configDir, instanceName)
+  for (const sib of siblings) {
+    if (sib.values.HERMES_HOME) homes.add(sib.values.HERMES_HOME)
+  }
+
+  const details = { checked_homes: [...homes], duplicate_seed_instances: [], visible_hermes_mounts: [] }
+
+  // 1. State dir must live outside every Hermes home
+  for (const home of homes) {
+    if (isPathInsideDir(stateDir, home) || isPathInsideDir(home, stateDir)) {
+      agg.add(
+        'FAIL',
+        `state directory (${stateDir}) overlaps Hermes home (${home}) — violates key-holder isolation (I2)`,
+        'move P2P state directory outside every Hermes home (e.g. /var/lib/hermes-p2p/<instance>)'
+      )
+    }
+  }
+
+  // 2. Duplicate seed check across local instances (compares seed_sha256 only; never prints seed)
+  if (seed.seed_sha256) {
+    for (const sib of siblings) {
+      const sibState = sib.values.STATE_DIR
+      if (!sibState || path.resolve(sibState) === path.resolve(stateDir)) continue
+      try {
+        const sibSeed = inspectSeed(sibState, { expectedUid: null })
+        if (sibSeed.seed_sha256 && sibSeed.seed_sha256 === seed.seed_sha256) {
+          details.duplicate_seed_instances.push(sib.instance)
+          agg.add(
+            'FAIL',
+            `shares server.seed with local instance '${sib.instance}' (two instances must never share one DHT identity)`,
+            'remove the duplicate server.seed on one instance and run: hermes-p2p key'
+          )
+        }
+      } catch {}
+    }
+  }
+
+  // 3. Container /proc/self/mountinfo check: verify NO Hermes home is visible to the key holder (D14)
+  const containerEnv = isContainer !== undefined
+    ? isContainer
+    : (process.env.HERMES_P2P_CONTAINER === '1' || (keyholderOnly && fs.existsSync('/.dockerenv')))
+  let mText = mountinfoText
+  if (mText === undefined && containerEnv) {
+    try { mText = fs.readFileSync('/proc/self/mountinfo', 'utf8') } catch {}
+  }
+  if (mText) {
+    const mounts = parseMountinfo(mText)
+    const normState = path.resolve(stateDir)
+    for (const m of mounts) {
+      const mp = path.resolve(m.mountPoint)
+      if (mp === '/' || mp === normState || mp.startsWith('/proc') || mp.startsWith('/sys') || mp.startsWith('/dev') || mp.startsWith('/run') || mp.startsWith('/etc')) {
+        continue
+      }
+      let suspicious = false
+      for (const h of homes) {
+        if (mp === path.resolve(h)) suspicious = true
+      }
+      if (!suspicious && mountinfoText === undefined) {
+        // Live check: does this mount contain Hermes gateway artifacts?
+        try {
+          if (fs.existsSync(path.join(mp, 'gateway.sock')) || (fs.existsSync(path.join(mp, 'config.yaml')) && fs.existsSync(path.join(mp, '.env')))) {
+            suspicious = true
+          }
+        } catch {}
+      }
+      if (suspicious) {
+        details.visible_hermes_mounts.push(mp)
+        agg.add(
+          'FAIL',
+          `key holder mount namespace exposes Hermes home mount ${mp} (violates I2)`,
+          'remove Hermes data volume mount from the key-holder container'
+        )
+      }
+    }
+  }
+
+  return agg.emit('p2p.state.isolation', 'key-holder', 'state dir isolated outside Hermes home; no duplicate local seeds', details)
+}
+
+function checkConfig ({ bootstrapRaw, stState, stDoc, fresh }) {
+  const agg = makeAgg()
+  let bootList = []
+  let wantSha = null
+  try {
+    bootList = parseBootstrapList(bootstrapRaw)
+    wantSha = configSha(bootList)
+  } catch (e) {
+    agg.add('FAIL', `malformed bootstrap configuration (${e.message})`, 'fix HERMES_P2P_BOOTSTRAP (comma-separated host:port)')
+    return { check: agg.emit('p2p.config', 'key-holder', 'config ok', { bootstrap_error: e.message }), bootList: [], wantSha: null }
+  }
+
+  if (fresh && stState === 'ok' && stDoc && wantSha && stDoc.config_sha !== wantSha) {
+    agg.add('WARN', 'status.json config_sha does not match configured bootstrap list', 'restart the hermes-p2p sidecar to apply bootstrap changes')
+  }
+  return {
+    check: agg.emit('p2p.config', 'key-holder', `bootstrap config valid (${bootList.length} node(s))`, { bootstrap: bootList, config_sha: wantSha }),
+    bootList,
+    wantSha
+  }
+}
+
+function checkRuntime ({ stState, stDoc, ageS, fresh }) {
+  const agg = makeAgg()
+  const details = { status_file: stState, status_age_s: ageS, status_fresh: fresh, pid: stDoc?.pid ?? null, connections: stDoc?.connections ?? 0 }
+
+  if (stState !== 'ok' || !stDoc) {
+    agg.add('WARN', `status.json is ${stState} (sidecar may not be running)`, 'start the hermes-p2p sidecar')
+    return agg.emit('p2p.runtime', 'key-holder', 'runtime ok', details)
+  }
+  if (!fresh) {
+    agg.add('WARN', `status.json is stale (${ageS !== null ? `${ageS}s old` : 'invalid timestamp'})`, 'inspect hermes-p2p sidecar logs')
+  } else {
+    const nullShas = ['allow_sha', 'redeemed_sha', 'revoked_sha'].filter(k => k in stDoc && stDoc[k] === null)
+    if (nullShas.length > 0) {
+      agg.add('FAIL', `sidecar status.json reports ${nullShas.join(', ')}=null (failing closed and denying all peers)`, 'check p2p.state and sidecar logs')
+    }
+  }
+  return agg.emit('p2p.runtime', 'key-holder', `sidecar running (pid ${stDoc.pid}, status ${ageS}s old, ${stDoc.connections ?? 0} connection(s))`, details)
+}
+
+function checkDht ({ bootList, wantSha, stState, stDoc, fresh, noNet, probeFn }) {
+  if (bootList.length === 0) {
+    return { id: 'p2p.dht', group: 'key-holder', status: 'FAIL', summary: 'cannot probe DHT: bootstrap config invalid', hint: 'fix HERMES_P2P_BOOTSTRAP', details: {} }
+  }
+
+  const statusUsable = fresh && stState === 'ok' && stDoc && stDoc.config_sha === wantSha && Array.isArray(stDoc.nodes) && stDoc.nodes.length > 0
+  const sNodes = statusUsable ? stDoc.nodes : []
+  const sOk = sNodes.filter(n => n && n.ok).length
+  const sTot = sNodes.length
+  const rtts = sNodes.filter(n => n && n.ok && typeof n.rtt_ms === 'number').map(n => n.rtt_ms)
+  const avgRtt = rtts.length > 0 ? Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length) : null
+
+  const probe = noNet ? null : probeFn(bootList)
+  const pOk = probe ? (probe.reachable || 0) : null
+  const pTot = probe ? (probe.total || bootList.length) : null
+  const probeLabel = probe ? `active probe: ${pOk}/${pTot} answered` : 'active probe skipped (--no-net)'
+
+  const details = {
+    status_fresh: statusUsable,
+    sidecar_dht: stDoc?.dht ?? null,
+    announced: stDoc?.announced ?? null,
+    sidecar_reachable: statusUsable ? sOk : null,
+    sidecar_total: statusUsable ? sTot : null,
+    avg_rtt_ms: avgRtt,
+    probe_skipped: noNet,
+    probe_reachable: pOk,
+    probe_total: pTot,
+    holepunch_caveat: 'Bootstrap reachability is necessary but not sufficient — HyperDHT holepunch/relay traffic also needs outbound UDP to arbitrary ports.'
+  }
+
+  if (statusUsable) {
+    const allPending = sNodes.every(n => n && n.error === 'pending')
+    if ((stDoc.dht === 'starting' && sOk === 0) || allPending) {
+      return { id: 'p2p.dht', group: 'key-holder', status: 'WARN', summary: `sidecar still starting (initial DHT probe pending; ${probeLabel})`, hint: 're-run hermes-p2p doctor in a few seconds, or run: hermes-p2p probe', details }
+    }
+    if (sOk === 0) {
+      const msg = (pOk !== null && pOk > 0)
+        ? `sidecar reached 0/${sTot} bootstrap nodes, but ${probeLabel} (container/sandbox UDP block?)`
+        : `0/${sTot} bootstrap nodes answered (sidecar and ${probeLabel})`
+      return { id: 'p2p.dht', group: 'key-holder', status: 'FAIL', summary: msg, hint: UDP_CAVEAT_HINT, details }
+    }
+    const rttTxt = avgRtt !== null ? `, avg ${avgRtt}ms` : ''
+    if (stDoc.dht === 'ok' && stDoc.announced === true) {
+      return { id: 'p2p.dht', group: 'key-holder', status: 'OK', summary: `${sOk}/${sTot} bootstrap nodes answered${rttTxt} (announced=true; ${probeLabel})`, hint: '', details }
+    }
+    return {
+      id: 'p2p.dht',
+      group: 'key-holder',
+      status: 'WARN',
+      summary: `sidecar DHT not announced (dht=${stDoc.dht}, announced=${stDoc.announced}; ${sOk}/${sTot} answered${rttTxt}; ${probeLabel})`,
+      hint: UDP_CAVEAT_HINT,
+      details
+    }
+  }
+
+  if (noNet) {
+    return { id: 'p2p.dht', group: 'key-holder', status: 'SKIP', summary: 'no fresh sidecar status and active probe skipped (--no-net)', hint: '', details }
+  }
+  if (pOk === 0) {
+    return { id: 'p2p.dht', group: 'key-holder', status: 'FAIL', summary: `no fresh sidecar status; ${probeLabel}`, hint: UDP_CAVEAT_HINT, details }
+  }
+  return { id: 'p2p.dht', group: 'key-holder', status: 'WARN', summary: `no fresh sidecar status (sidecar stopped or stale); ${probeLabel}`, hint: 'start the hermes-p2p sidecar', details }
+}
+
+function checkDevices ({ eff, inv, stState, stDoc, fresh }) {
+  const agg = makeAgg()
+  const details = {
+    effective_ok: eff.ok,
+    paired: eff.entries.length,
+    revoked: eff.revoked.keys.size,
+    pending_invites: inv.pending.length,
+    expired_invites: inv.expired.length
+  }
+
+  if (!eff.ok) {
+    agg.add('FAIL', `authorization failing closed (${eff.errors.join('; ')})`, 'fix authorization files reported by p2p.state')
+  } else if (eff.entries.length === 0) {
+    agg.add('WARN', 'no paired device keys yet', 'hermes-p2p invite (or: hermes-p2p pair <64-hex-pubkey> [label])')
+  }
+
+  if (fresh && stState === 'ok' && stDoc && eff.ok) {
+    const pendingSync = []
+    if (eff.allow.sha256 && stDoc.allow_sha !== eff.allow.sha256) pendingSync.push('allow')
+    if ('redeemed_sha' in stDoc && eff.redeemed.sha256 && stDoc.redeemed_sha !== eff.redeemed.sha256) pendingSync.push('redeemed')
+    if ('revoked_sha' in stDoc && eff.revoked.sha256 && stDoc.revoked_sha !== eff.revoked.sha256) pendingSync.push('revoked')
+    if (pendingSync.length > 0) {
+      details.pending_sync = pendingSync
+      agg.add('WARN', `sidecar has not yet reloaded ${pendingSync.join(', ')} changes`, 'wait ~2s and re-run doctor')
+    }
+  }
+
+  const invTxt = inv.pending.length > 0 ? `, ${inv.pending.length} pending invite(s)` : ''
+  return agg.emit('p2p.devices', 'key-holder', `${eff.entries.length} paired device(s), ${eff.revoked.keys.size} revoked${invTxt}`, details)
+}
+
+function checkTicketer ({ instanceCfg, stState, stDoc, keyholderOnly }) {
+  const agg = makeAgg()
+  const details = {
+    tickets_state: stDoc?.tickets ?? null,
+    last_error: stDoc?.last_error ?? null
+  }
+
+  // Host-visible Hermes home checks (home mode go-w & gateway.sock.path pointer outside mount)
+  const hermesHome = (!keyholderOnly && instanceCfg && instanceCfg.HERMES_HOME) ? instanceCfg.HERMES_HOME : null
+  if (hermesHome) {
+    try {
+      const hst = fs.lstatSync(hermesHome)
+      if (hst.isDirectory() && !hst.isSymbolicLink()) {
+        const hmode = hst.mode & 0o777
+        details.hermes_home_mode = hmode.toString(8).padStart(4, '0')
+        if ((hmode & 0o022) !== 0) {
+          agg.add(
+            'FAIL',
+            `HERMES_HOME (${hermesHome}) has mode ${hmode.toString(8).padStart(4, '0')} (group/world-writable; upstream ticket broker refuses it)`,
+            `chmod go-w ${hermesHome}`
+          )
+        }
+        const ptrPath = path.join(hermesHome, 'gateway.sock.path')
+        try {
+          const { data } = openRegularReadSafe(ptrPath, { label: ptrPath, expectedUid: null, maxBytes: 4096, maxNlink: 1 })
+          const target = data.toString('utf8').trim()
+          if (target) {
+            details.gateway_sock_pointer = target
+            const normHome = path.resolve(hermesHome)
+            const normTarget = path.resolve(target)
+            if (normTarget !== normHome && !normTarget.startsWith(normHome + '/')) {
+              const modeHint = instanceCfg.MODE === 'docker'
+                ? 'Docker ticketer only mounts HERMES_HOME; move Hermes home to a shorter path on a Linux filesystem supporting Unix sockets (do not broaden mounts to /tmp)'
+                : 'verify the gateway control socket directory is readable by the gateway user (and ticketer unit does not enable PrivateTmp)'
+              agg.add(
+                'FAIL',
+                `gateway.sock.path points outside HERMES_HOME (${target.slice(0, 80)}): control socket unreachable from ticketer`,
+                modeHint
+              )
+            }
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if (stState !== 'ok' || !stDoc) {
+    agg.add('WARN', 'cannot verify ticketer relay state (status.json missing/invalid)', 'start the hermes-p2p and hermes-p2p-ticketer services')
+    return agg.emit('p2p.ticketer', 'relay-reported', 'ticketer ok', details)
+  }
+
+  const tState = stDoc.tickets
+  const lastErr = String(stDoc.last_error || '')
+  if (tState === 'unsupported') {
+    agg.add('FAIL', 'upstream Hermes does not support `hermes gateway tickets` protocol v1', 'upgrade Hermes to a version supporting gateway tickets protocol v1')
+  } else if (tState === 'error') {
+    let hint = 'inspect hermes-p2p-ticketer logs and verify Hermes gateway is running'
+    if (/unsafe_control_permissions|home_mode_unsafe/.test(lastErr)) {
+      hint = 'HERMES_HOME is group/world-writable — fix with: chmod go-w <HERMES_HOME>'
+    } else if (/unsafe_control_peer|uid_mismatch/.test(lastErr)) {
+      hint = 'ticketer UID does not match the running Hermes gateway UID (SO_PEERCRED refusal)'
+    } else if (/unsafe_control_pointer|invalid_control_pointer|socket_unreachable/.test(lastErr)) {
+      hint = 'gateway control socket pointer is unreachable from the ticketer (check gateway.sock.path)'
+    }
+    agg.add('WARN', `ticketer relay error (${lastErr || 'unreachable'})`, hint)
+  } else if (tState !== 'ok') {
+    agg.add('WARN', `ticketer relay state is ${tState || 'unknown'} (not ready yet)`, 'wait a few seconds or inspect ticketer logs')
+  }
+
+  return agg.emit('p2p.ticketer', 'relay-reported', `ticket relay protocol 1 ready (api_port=${stDoc.api_port})`, details)
+}
+
+async function checkGateway ({ instanceCfg, stState, stDoc, fresh, noNet, tcpCheckFn }) {
+  const agg = makeAgg()
+  const apiPort = stDoc?.api_port ?? null
+  const details = { api_port: apiPort }
+
+  if (stState !== 'ok' || !stDoc) {
+    agg.add('WARN', 'gateway loopback port unknown (status.json unavailable)', 'ensure Hermes gateway and hermes-p2p services are running')
+    return agg.emit('p2p.gateway', 'relay-reported', 'gateway ok', details)
+  }
+
+  if (String(stDoc.last_error || '').includes('loopback watchdog')) {
+    const hint = instanceCfg?.MODE === 'docker'
+      ? 'Hermes container was likely recreated; run: hermes-p2p reconcile'
+      : 'verify the Hermes gateway is listening on loopback'
+    agg.add('FAIL', 'loopback watchdog tripped (gateway loopback unreachable)', hint)
+  }
+
+  if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) {
+    if (stDoc.tickets === 'ok') {
+      agg.add('FAIL', `invalid gateway api_port reported (${apiPort})`, 'inspect hermes-p2p logs')
+    } else {
+      agg.add('WARN', 'gateway api_port not reported yet (waiting for ticketer hello)', 'verify Hermes gateway is running')
+    }
+    return agg.emit('p2p.gateway', 'relay-reported', 'gateway ok', details)
+  }
+
+  if (!noNet && fresh && stDoc.tickets === 'ok') {
+    const conn = await tcpCheckFn('127.0.0.1', apiPort)
+    details.loopback_reachable = conn.ok
+    if (!conn.ok) {
+      const hint = instanceCfg?.MODE === 'docker'
+        ? 'if Hermes container was recreated, run: hermes-p2p reconcile'
+        : 'verify the Hermes gateway is listening on 127.0.0.1:' + apiPort
+      agg.add('WARN', `127.0.0.1:${apiPort} not reachable from this process (${conn.error})`, hint)
+    }
+  }
+
+  return agg.emit('p2p.gateway', 'relay-reported', `gateway loopback port ${apiPort} reported ok`, details)
+}
+
+export async function runDoctor ({
+  instanceName = 'default',
+  stateDir,
+  configDir = process.env.HERMES_P2P_CONFIG_DIR || '/etc/hermes-p2p',
+  instanceCfg = null,
+  bootstrapRaw = '',
+  noNet = false,
+  keyholderOnly = false,
+  forbiddenHomes = [],
+  mountinfoText = undefined,
+  isContainer = undefined,
+  execFn = defaultExec,
+  probeFn = defaultProbeDht,
+  tcpCheckFn = tcpConnectCheck
+} = {}) {
+  const seed = inspectSeed(stateDir)
+  const eff = readEffectiveDevices(stateDir, { serverPk: seed.public_key })
+  const inv = readInvites(stateDir, { redeemedIds: new Set(Object.keys(eff.redeemed.records)) })
+  const { state: stState, doc: stDoc } = readStatusJson(stateDir)
+
+  let ageS = null
+  let fresh = false
+  if (stState === 'ok' && stDoc) {
+    const ts = parseIsoTs(stDoc.ts)
+    if (ts !== null) {
+      ageS = Math.round(Math.max(0, (Date.now() / 1000) - ts) * 10) / 10
+      fresh = ageS <= STATUS_FRESH_SECS
+    }
+  }
+
+  const checks = []
+  checks.push(checkHostInstall({ instanceName, instanceCfg, execFn, keyholderOnly }))
+  checks.push(checkState({ stateDir, seed, eff, inv }))
+  checks.push(checkStateIsolation({ instanceName, stateDir, seed, instanceCfg, configDir, mountinfoText, isContainer, keyholderOnly, forbiddenHomes }))
+  const cfgRes = checkConfig({ bootstrapRaw, stState, stDoc, fresh })
+  checks.push(cfgRes.check)
+  checks.push(checkRuntime({ stState, stDoc, ageS, fresh }))
+  checks.push(checkDht({ bootList: cfgRes.bootList, wantSha: cfgRes.wantSha, stState, stDoc, fresh, noNet, probeFn }))
+  checks.push(checkDevices({ eff, inv, stState, stDoc, fresh }))
+  checks.push(checkTicketer({ instanceCfg, stState, stDoc, keyholderOnly }))
+  checks.push(await checkGateway({ instanceCfg, stState, stDoc, fresh, noNet, tcpCheckFn }))
+
+  const summary = { ok: 0, warn: 0, fail: 0, skip: 0, info: 0 }
+  for (const c of checks) {
+    const key = c.status.toLowerCase()
+    if (key in summary) summary[key]++
+  }
+
+  return {
+    schema_version: SCHEMA_VERSION,
+    instance: instanceName,
+    ok: summary.fail === 0,
+    summary,
+    checks
+  }
+}
+
+export function formatDoctorHuman (report) {
+  const lines = [`hermes-p2p doctor (instance: ${report.instance})`]
+  const groups = ['host', 'key-holder', 'relay-reported']
+  for (const g of groups) {
+    const items = report.checks.filter(c => c.group === g)
+    if (items.length === 0) continue
+    lines.push(`\n[${g}]`)
+    for (const c of items) {
+      lines.push(`  ${c.status.padEnd(4)}  ${c.id.padEnd(20)}  ${c.summary}`)
+      if (c.hint) lines.push(`        hint: ${c.hint}`)
+    }
+  }
+  const s = report.summary
+  lines.push(`\nSummary: ${s.ok} ok, ${s.warn} warn, ${s.fail} fail, ${s.skip} skip, ${s.info} info`)
+  return lines.join('\n')
+}
