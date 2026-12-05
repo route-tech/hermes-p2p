@@ -873,8 +873,558 @@ run_docker_install() {
   log "Next: create an invite code with: ${SHIM_PATH} --instance ${INSTANCE} invite"
 }
 
+# ============================================================================
+# VPS / SYSTEMD MODE (D10, D11, D12)
+# ============================================================================
+
+check_elf_deps() {
+  if [ "${HERMES_P2P_SKIP_ELF_CHECK:-0}" = "1" ]; then
+    return 0
+  fi
+  if ! command -v ldd >/dev/null 2>&1; then
+    die "ldd not found; cannot verify glibc >= 2.33"
+  fi
+  ldd_out="$(ldd --version 2>&1 || true)"
+  case "$ldd_out" in
+    *musl*)
+      die "musl/Alpine Linux is unsupported (udx-native requires glibc >= 2.33)"
+      ;;
+  esac
+  glibc_ver="$(printf '%s\n' "$ldd_out" | head -n 1 | grep -Eo '[0-9]+\.[0-9]+' | tail -n 1 || true)"
+  if [ -n "$glibc_ver" ]; then
+    g_maj="${glibc_ver%%.*}"
+    g_min="${glibc_ver#*.}"
+    if [ "$g_maj" -lt 2 ] || { [ "$g_maj" -eq 2 ] && [ "$g_min" -lt 33 ]; }; then
+      die "glibc ${glibc_ver} is too old (requires glibc >= 2.33 for sodium-native; e.g. Debian 12+ or Ubuntu 22.04+)"
+    fi
+  fi
+
+  # Verify libstdc++ CXXABI_1.3.13 and libatomic.so.1 (measured ELF deps of bundled Node + addons)
+  libstdcxx=""
+  libatomic=""
+  if command -v ldconfig >/dev/null 2>&1; then
+    libstdcxx="$(ldconfig -p 2>/dev/null | awk '/libstdc\+\+\.so\.6 / { print $NF; exit }' || true)"
+    libatomic="$(ldconfig -p 2>/dev/null | awk '/libatomic\.so\.1 / { print $NF; exit }' || true)"
+  fi
+  if [ -n "$libstdcxx" ] && [ -r "$libstdcxx" ]; then
+    if ! grep -qa 'CXXABI_1\.3\.13' "$libstdcxx" 2>/dev/null; then
+      die "libstdc++ (${libstdcxx}) lacks CXXABI_1.3.13 (upgrade OS to Debian 12+ or Ubuntu 22.04+)"
+    fi
+  fi
+  if [ -z "$libatomic" ]; then
+    for cand in /usr/lib/*/libatomic.so.1 /lib/*/libatomic.so.1 /usr/lib64/libatomic.so.1; do
+      if [ -e "$cand" ]; then
+        libatomic="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -z "$libatomic" ]; then
+    die "libatomic.so.1 not found (install libatomic1)"
+  fi
+}
+
+systemd_preflight() {
+  is_effective_root || die "VPS/systemd installation requires root privileges (run with sudo)"
+  [ -d "${ROOT_DIR}/run/systemd/system" ] || die "systemd PID 1 is required (${ROOT_DIR}/run/systemd/system not found)"
+
+  raw_arch="${HERMES_P2P_TEST_ARCH:-$(uname -m)}"
+  case "$raw_arch" in
+    x86_64|amd64) ARCH="amd64" ;;
+    aarch64|arm64) ARCH="arm64" ;;
+    *) die "unsupported architecture '${raw_arch}' (supported: amd64, arm64)" ;;
+  esac
+
+  if [ -n "${HERMES_P2P_FLOCK_BIN:-}" ]; then
+    FLOCK_BIN="$HERMES_P2P_FLOCK_BIN"
+  elif [ -x "/usr/bin/flock" ]; then
+    FLOCK_BIN="/usr/bin/flock"
+  else
+    FLOCK_BIN="$(command -v flock 2>/dev/null || true)"
+  fi
+  if [ -z "$FLOCK_BIN" ] || [ ! -x "$FLOCK_BIN" ]; then
+    die "required dependency /usr/bin/flock (util-linux) not found"
+  fi
+
+  if [ -n "${HERMES_P2P_RUNUSER_BIN:-}" ]; then
+    RUNUSER_BIN="$HERMES_P2P_RUNUSER_BIN"
+  elif [ -x "/usr/sbin/runuser" ]; then
+    RUNUSER_BIN="/usr/sbin/runuser"
+  else
+    RUNUSER_BIN="$(command -v runuser 2>/dev/null || true)"
+  fi
+  if [ -z "$RUNUSER_BIN" ] || [ ! -x "$RUNUSER_BIN" ]; then
+    die "required dependency runuser (util-linux) not found"
+  fi
+
+  check_elf_deps
+}
+
+systemd_paths_init() {
+  OPT_BASE="${ROOT_DIR}${PREFIX:-/opt/hermes-p2p}"
+  VAR_BASE="${ROOT_DIR}/var/lib/hermes-p2p"
+  STATE_DIR="${VAR_BASE}/${INSTANCE}"
+  ETC_DIR="${ROOT_DIR}/etc/hermes-p2p"
+  ENV_FILE="${ETC_DIR}/${INSTANCE}.env"
+  UNIT_DIR="${ROOT_DIR}/etc/systemd/system"
+  TMPFILES_DIR="${ROOT_DIR}/etc/tmpfiles.d"
+  BIN_LINK="${ROOT_DIR}/usr/local/bin/hermes-p2p"
+  KH_USER="hermes-p2p-${INSTANCE}"
+  IPC_GROUP="hermes-p2p-ipc-${INSTANCE}"
+  PROC_ROOT="${HERMES_P2P_PROC_DIR:-/proc}"
+}
+
+maybe_chown() {
+  # Under fake-root non-root tests, skip real chown when kernel UID is non-zero.
+  if [ "$(id -u)" -eq 0 ]; then
+    chown "$1" "$2"
+  fi
+}
+
+parse_unit_env_val() {
+  unit_file="$1"
+  var_name="$2"
+  grep -E "^Environment=" "$unit_file" 2>/dev/null \
+    | sed 's/^Environment=//' \
+    | tr ' ' '\n' \
+    | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" \
+    | sed -n "s/^${var_name}=//p" \
+    | head -n 1
+}
+
+parse_unit_exec_bin() {
+  unit_file="$1"
+  grep -E "^ExecStart=" "$unit_file" 2>/dev/null \
+    | head -n 1 \
+    | sed 's/^ExecStart=//; s/^-//' \
+    | awk '{ print $1 }'
+}
+
+systemd_discover_candidates() {
+  # Emits lines: scope|user|hermes_home|hermes_bin|unit
+  # 1. System units: /etc/systemd/system/hermes-gateway*.service
+  for uf in "${ROOT_DIR}"/etc/systemd/system/hermes-gateway*.service; do
+    [ -f "$uf" ] || continue
+    uname_unit="$(basename "$uf")"
+    u_user="$(systemctl show "$uname_unit" -p User --value 2>/dev/null || true)"
+    if [ -z "$u_user" ]; then
+      u_user="$(sed -n 's/^User=//p' "$uf" | head -n 1)"
+    fi
+    [ -n "$u_user" ] || u_user="root"
+    u_home="$(parse_unit_env_val "$uf" "HERMES_HOME")"
+    u_bin="$(parse_unit_exec_bin "$uf")"
+    if [ -z "$u_home" ]; then
+      pw_home="$(getent passwd "$u_user" 2>/dev/null | cut -d: -f6 || true)"
+      [ -n "$pw_home" ] && u_home="${pw_home}/.hermes"
+    fi
+    [ -n "$u_bin" ] || u_bin="/usr/local/bin/hermes"
+    printf 'system|%s|%s|%s|%s\n' "$u_user" "$u_home" "$u_bin" "$uname_unit"
+  done
+
+  # 2. User units: /home/*/.config/systemd/user/hermes-gateway*.service ($SUDO_USER first)
+  user_homes_order=""
+  if [ -n "${SUDO_USER:-}" ] && [ -d "${ROOT_DIR}/home/${SUDO_USER}" ]; then
+    user_homes_order="${ROOT_DIR}/home/${SUDO_USER}"
+  fi
+  for hd in "${ROOT_DIR}"/home/*; do
+    [ -d "$hd" ] || continue
+    if [ "$hd" != "${ROOT_DIR}/home/${SUDO_USER:-}" ]; then
+      user_homes_order="${user_homes_order}
+${hd}"
+    fi
+  done
+  printf '%s\n' "$user_homes_order" | while IFS= read -r hd; do
+    [ -n "$hd" ] || continue
+    u_name="$(basename "$hd")"
+    for uf in "${hd}"/.config/systemd/user/hermes-gateway*.service; do
+      [ -f "$uf" ] || continue
+      uname_unit="$(basename "$uf")"
+      u_home="$(parse_unit_env_val "$uf" "HERMES_HOME")"
+      [ -n "$u_home" ] || u_home="/home/${u_name}/.hermes"
+      u_bin="$(parse_unit_exec_bin "$uf")"
+      [ -n "$u_bin" ] || u_bin="/home/${u_name}/.local/bin/hermes"
+      printf 'user|%s|%s|%s|%s\n' "$u_name" "$u_home" "$u_bin" "$uname_unit"
+    done
+  done
+
+  # 3. Running `gateway run` processes (read ONLY HERMES_HOME from /proc/<pid>/environ; never print environ!)
+  for pdir in "${PROC_ROOT}"/[0-9]*; do
+    [ -r "${pdir}/cmdline" ] || continue
+    cmd_flat="$(tr '\0' ' ' < "${pdir}/cmdline" 2>/dev/null || true)"
+    case "$cmd_flat" in
+      *hermes*gateway*run*)
+        p_bin="$(printf '%s\n' "$cmd_flat" | awk '{ print $1 }')"
+        p_uid="$(awk '/^Uid:/ { print $2; exit }' "${pdir}/status" 2>/dev/null || true)"
+        p_user=""
+        if [ -n "$p_uid" ]; then
+          p_user="$(getent passwd "$p_uid" 2>/dev/null | cut -d: -f1 || true)"
+        fi
+        [ -n "$p_user" ] || continue
+        p_home=""
+        if [ -r "${pdir}/environ" ]; then
+          p_home="$(tr '\0' '\n' < "${pdir}/environ" 2>/dev/null | sed -n 's/^HERMES_HOME=//p' | head -n 1 || true)"
+        fi
+        if [ -z "$p_home" ]; then
+          pw_h="$(getent passwd "$p_user" 2>/dev/null | cut -d: -f6 || true)"
+          [ -n "$pw_h" ] && p_home="${pw_h}/.hermes"
+        fi
+        printf 'manual|%s|%s|%s|\n' "$p_user" "$p_home" "$p_bin"
+        ;;
+    esac
+  done
+}
+
+systemd_resolve_gateway() {
+  if [ -n "$GATEWAY_USER" ] && [ -n "$HERMES_HOME_ARG" ] && [ -n "$HERMES_BIN_ARG" ]; then
+    GW_SCOPE="${GATEWAY_SCOPE:-manual}"
+    GW_USER="$GATEWAY_USER"
+    HERMES_HOME_VAL="$HERMES_HOME_ARG"
+    HERMES_BIN_VAL="$HERMES_BIN_ARG"
+    GW_UNIT="$GATEWAY_UNIT"
+  else
+    raw_cands="$(systemd_discover_candidates | awk '!seen[$0]++')"
+    picked="$(select_candidate "$raw_cands" "Hermes gateway")"
+    GW_SCOPE="$(printf '%s\n' "$picked" | cut -d'|' -f1)"
+    GW_USER="$(printf '%s\n' "$picked" | cut -d'|' -f2)"
+    HERMES_HOME_VAL="$(printf '%s\n' "$picked" | cut -d'|' -f3)"
+    HERMES_BIN_VAL="$(printf '%s\n' "$picked" | cut -d'|' -f4)"
+    GW_UNIT="$(printf '%s\n' "$picked" | cut -d'|' -f5)"
+    [ -n "$GATEWAY_USER" ] && GW_USER="$GATEWAY_USER"
+    [ -n "$HERMES_HOME_ARG" ] && HERMES_HOME_VAL="$HERMES_HOME_ARG"
+    [ -n "$HERMES_BIN_ARG" ] && HERMES_BIN_VAL="$HERMES_BIN_ARG"
+    [ -n "$GATEWAY_SCOPE" ] && GW_SCOPE="$GATEWAY_SCOPE"
+    [ -n "$GATEWAY_UNIT" ] && GW_UNIT="$GATEWAY_UNIT"
+  fi
+
+  [ -n "$GW_USER" ] || die "could not determine gateway user; pass --gateway-user USER"
+  [ -n "$HERMES_HOME_VAL" ] || die "could not determine HERMES_HOME; pass --hermes-home DIR"
+  [ -n "$HERMES_BIN_VAL" ] || die "could not determine hermes binary; pass --hermes-bin PATH"
+
+  # D10: Root gateway -> FAIL unless --allow-root-gateway is explicitly set!
+  gw_uid="$(getent passwd "$GW_USER" 2>/dev/null | cut -d: -f3 || true)"
+  if [ "$GW_USER" = "root" ] || [ "$gw_uid" = "0" ]; then
+    if [ "$ALLOW_ROOT_GATEWAY" -ne 1 ]; then
+      die "Hermes gateway runs as root; refusing install (pass --allow-root-gateway to override — key-holder isolation I2 will be void)"
+    fi
+    warn "RUNNING WITH ROOT GATEWAY (--allow-root-gateway): key-holder isolation (I2) is VOID!"
+  fi
+
+  GW_HOME="$(getent passwd "$GW_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "$GW_HOME" ] || GW_HOME="$(dirname "$HERMES_HOME_VAL")"
+
+  if [ "$GW_SCOPE" = "user" ] && command -v loginctl >/dev/null 2>&1; then
+    linger_val="$(loginctl show-user "$GW_USER" -p Linger --value 2>/dev/null || true)"
+    if [ -n "$linger_val" ] && [ "$linger_val" != "yes" ]; then
+      warn "systemd linger is disabled for --user gateway '${GW_USER}' (Linger=${linger_val}); enable with: loginctl enable-linger ${GW_USER}"
+    fi
+  fi
+}
+
+systemd_check_gateway_capability() {
+  # D11: NEVER run gateway-user-writable executables as root — always runuser + env -i.
+  probe_json="$("$RUNUSER_BIN" -u "$GW_USER" -- env -i \
+    HOME="$GW_HOME" \
+    HERMES_HOME="$HERMES_HOME_VAL" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    "$HERMES_BIN_VAL" gateway tickets --probe --json 2>/dev/null || true)"
+  if ! printf '%s' "$probe_json" | grep -Eq '"protocol"[[:space:]]*:[[:space:]]*1'; then
+    die "Hermes binary (${HERMES_BIN_VAL}) failed 'gateway tickets --probe' protocol 1 check as user '${GW_USER}'"
+  fi
+
+  # Separate bounded Unix-socket connectivity check as gateway user (non-fatal if gateway is down)
+  # shellcheck disable=SC2016
+  sock_ok="$("$RUNUSER_BIN" -u "$GW_USER" -- env -i \
+    HOME="$GW_HOME" \
+    HERMES_HOME="$HERMES_HOME_VAL" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    sh -c '
+      h="$HERMES_HOME"
+      if [ -S "$h/gateway.sock" ]; then echo OK; exit 0; fi
+      if [ -f "$h/gateway.sock.path" ]; then
+        ptr="$(cat "$h/gateway.sock.path" 2>/dev/null || true)"
+        if [ -n "$ptr" ] && [ -S "$ptr" ]; then echo OK; exit 0; fi
+      fi
+      echo DOWN
+    ' 2>/dev/null || echo DOWN)"
+  if [ "$sock_ok" != "OK" ]; then
+    warn "Hermes gateway control socket is not active yet; install will complete with tickets: error (start gateway and run: hermes-p2p doctor)"
+  fi
+}
+
+systemd_stage_and_activate_release() {
+  dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/hermes-p2p-dl.XXXXXX")"
+  trap 'rm -rf "$dl_tmp"' EXIT
+
+  tar_name="hermes-p2p-v${VERSION}-linux-${ARCH}.tar.gz"
+  if [ -n "$TARBALL_PATH" ]; then
+    tb_file="$TARBALL_PATH"
+    tb_base="$(basename "$tb_file")"
+    sums_file="$SHA256SUMS_PATH"
+    [ -n "$sums_file" ] || sums_file="$(dirname "$tb_file")/SHA256SUMS"
+  else
+    command -v curl >/dev/null 2>&1 || die "curl not found (or pass --tarball and --sha256sums)"
+    tb_file="${dl_tmp}/${tar_name}"
+    tb_base="$tar_name"
+    sums_file="${dl_tmp}/SHA256SUMS"
+    log "Downloading ${tar_name} and SHA256SUMS from ${RELEASE_BASE_URL}/v${VERSION}/"
+    curl -fsSL "${RELEASE_BASE_URL}/v${VERSION}/${tar_name}" -o "$tb_file" || die "failed to download ${tar_name}"
+    curl -fsSL "${RELEASE_BASE_URL}/v${VERSION}/SHA256SUMS" -o "$sums_file" || die "failed to download SHA256SUMS"
+  fi
+
+  [ -f "$tb_file" ] || die "tarball not found: ${tb_file}"
+  [ -f "$sums_file" ] || die "SHA256SUMS file not found: ${sums_file}"
+
+  # Verify SHA256 BEFORE unpacking anything (D11)
+  want_sha="$(awk -v f="$tb_base" '$2 == f || $2 == "*"f { print $1; exit }' "$sums_file")"
+  [ -n "$want_sha" ] || die "no checksum entry for ${tb_base} in ${sums_file}"
+  got_sha="$(sha256sum "$tb_file" | awk '{ print $1 }')"
+  if [ "$got_sha" != "$want_sha" ]; then
+    die "SHA256 checksum mismatch for ${tb_base} (expected ${want_sha}, got ${got_sha})"
+  fi
+  log "SHA256 verified (${tb_base})"
+
+  mkdir -p "${OPT_BASE}/releases"
+  staging_dir="${OPT_BASE}/releases/${VERSION}.staging.$$"
+  mkdir -p "$staging_dir"
+  if ! tar -xzf "$tb_file" -C "$staging_dir"; then
+    rm -rf "$staging_dir"
+    die "failed to extract ${tb_file}"
+  fi
+
+  # Handle either top-level files or single top-level directory inside tarball
+  if [ ! -f "${staging_dir}/src/server.mjs" ]; then
+    sub_match="$(find "$staging_dir" -mindepth 2 -maxdepth 2 -name src -type d | head -n 1 || true)"
+    if [ -n "$sub_match" ]; then
+      inner="$(dirname "$sub_match")"
+      mv "$inner" "${staging_dir}.inner"
+      rm -rf "$staging_dir"
+      mv "${staging_dir}.inner" "$staging_dir"
+    fi
+  fi
+  [ -f "${staging_dir}/src/server.mjs" ] || { rm -rf "$staging_dir"; die "release archive missing src/server.mjs"; }
+
+  # Locate bundled Node binary (or explicit --node-bin override for tests)
+  if [ -n "$NODE_BIN_ARG" ]; then
+    STAGED_NODE="$NODE_BIN_ARG"
+  elif [ -x "${staging_dir}/node/bin/node" ]; then
+    STAGED_NODE="${staging_dir}/node/bin/node"
+  else
+    rm -rf "$staging_dir"
+    die "release archive missing bundled node/bin/node"
+  fi
+
+  # Mandatory --smoke-test gate BEFORE switching `current` symlink (D11)!
+  if ! "$STAGED_NODE" "${staging_dir}/src/server.mjs" --smoke-test >&2; then
+    rm -rf "$staging_dir"
+    die "bundled --smoke-test FAILED for release ${VERSION}; previous release left untouched"
+  fi
+  log "Smoke-test gate passed for release ${VERSION}"
+
+  final_rel="${OPT_BASE}/releases/${VERSION}"
+  if [ -d "$final_rel" ]; then
+    rm -rf "${final_rel}.old.$$"
+    mv "$final_rel" "${final_rel}.old.$$"
+    mv "$staging_dir" "$final_rel"
+    rm -rf "${final_rel}.old.$$"
+  else
+    mv "$staging_dir" "$final_rel"
+  fi
+
+  # Preserve previous release target for rollback (D11)
+  if [ -L "${OPT_BASE}/current" ]; then
+    prev_target="$(readlink "${OPT_BASE}/current")"
+    if [ "$prev_target" != "$final_rel" ]; then
+      ln -sfn "$prev_target" "${OPT_BASE}/previous"
+    fi
+  fi
+
+  # Atomically switch `current` symlink
+  tmp_link="${OPT_BASE}/.current.tmp.$$"
+  ln -s "$final_rel" "$tmp_link"
+  mv -Tf "$tmp_link" "${OPT_BASE}/current"
+
+  mkdir -p "$(dirname "$BIN_LINK")"
+  ln -sfn "${OPT_BASE}/current/bin/hermes-p2p" "$BIN_LINK"
+
+  rm -rf "$dl_tmp"
+  trap - EXIT
+}
+
+systemd_provision_instance() {
+  # D10: Per-instance key-holder user & per-instance IPC group.
+  # NEVER add $GW_USER to $IPC_GROUP!
+  if ! getent group "$IPC_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$IPC_GROUP"
+  fi
+  if ! getent passwd "$KH_USER" >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$KH_USER"
+  fi
+
+  # State directories: /var/lib/hermes-p2p (0711 root) and /var/lib/hermes-p2p/<inst> (0700 keyholder)
+  mkdir -p "$VAR_BASE"
+  chmod 0711 "$VAR_BASE"
+  maybe_chown "root:root" "$VAR_BASE"
+
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
+  maybe_chown "${KH_USER}:${KH_USER}" "$STATE_DIR"
+
+  # Root-owned instance config (D5: used by root runuser re-exec; contains NO secrets)
+  mkdir -p "$ETC_DIR"
+  chmod 0755 "$ETC_DIR"
+  maybe_chown "root:root" "$ETC_DIR"
+  cat > "$ENV_FILE" <<EOF
+INSTANCE=${INSTANCE}
+MODE=systemd
+KEYHOLDER_USER=${KH_USER}
+IPC_GROUP=${IPC_GROUP}
+STATE_DIR=/var/lib/hermes-p2p/${INSTANCE}
+IPC_DIR=/run/hermes-p2p/${INSTANCE}
+GATEWAY_USER=${GW_USER}
+GATEWAY_SCOPE=${GW_SCOPE}
+GATEWAY_UNIT=${GW_UNIT}
+ALLOW_ROOT_GATEWAY=${ALLOW_ROOT_GATEWAY}
+HERMES_HOME=${HERMES_HOME_VAL}
+HERMES_BIN=${HERMES_BIN_VAL}
+HERMES_P2P_BOOTSTRAP=${BOOTSTRAP}
+EOF
+  chmod 0644 "$ENV_FILE"
+  maybe_chown "root:root" "$ENV_FILE"
+
+  # Tmpfiles rule for setgid 2750 IPC dir (D10)
+  mkdir -p "$TMPFILES_DIR"
+  cat > "${TMPFILES_DIR}/hermes-p2p-${INSTANCE}.conf" <<EOF
+d /run/hermes-p2p 0755 root root -
+d /run/hermes-p2p/${INSTANCE} 2750 ${GW_USER} ${IPC_GROUP} -
+EOF
+  chmod 0644 "${TMPFILES_DIR}/hermes-p2p-${INSTANCE}.conf"
+
+  # Install base systemd template units from active release
+  mkdir -p "$UNIT_DIR"
+  cp "${OPT_BASE}/current/deploy/systemd/hermes-p2p@.service" "${UNIT_DIR}/hermes-p2p@.service"
+  cp "${OPT_BASE}/current/deploy/systemd/hermes-p2p-ticketer@.service" "${UNIT_DIR}/hermes-p2p-ticketer@.service"
+  chmod 0644 "${UNIT_DIR}/hermes-p2p@.service" "${UNIT_DIR}/hermes-p2p-ticketer@.service"
+
+  # Per-instance drop-in for key-holder: InaccessiblePaths=<HERMES_HOME> (D10)
+  kh_dropin_dir="${UNIT_DIR}/hermes-p2p@${INSTANCE}.service.d"
+  mkdir -p "$kh_dropin_dir"
+  cat > "${kh_dropin_dir}/override.conf" <<EOF
+[Service]
+InaccessiblePaths=${HERMES_HOME_VAL}
+EOF
+  chmod 0644 "${kh_dropin_dir}/override.conf"
+
+  # Per-instance drop-in for ticketer: User=<gwuser>, ExecStartPre=+install 2750, clean env (D10)
+  tk_dropin_dir="${UNIT_DIR}/hermes-p2p-ticketer@${INSTANCE}.service.d"
+  mkdir -p "$tk_dropin_dir"
+  tk_net_override=""
+  if [ "$TICKETER_NETWORK" = "container" ]; then
+    tk_net_override="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
+  fi
+  cat > "${tk_dropin_dir}/override.conf" <<EOF
+[Service]
+User=${GW_USER}
+ExecStartPre=+/usr/bin/install -d -m 2750 -o ${GW_USER} -g ${IPC_GROUP} /run/hermes-p2p/%i
+Environment=HERMES_HOME=${HERMES_HOME_VAL}
+Environment=HOME=${GW_HOME}
+Environment=HERMES_BIN=${HERMES_BIN_VAL}
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+${tk_net_override}
+EOF
+  chmod 0644 "${tk_dropin_dir}/override.conf"
+
+  if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create "${TMPFILES_DIR}/hermes-p2p-${INSTANCE}.conf" || true
+  fi
+  systemctl daemon-reload
+
+  # Generate server.seed once as the key-holder user (never overwrites existing seed!)
+  if [ -n "$NODE_BIN_ARG" ]; then
+    key_node="$NODE_BIN_ARG"
+  else
+    key_node="${OPT_BASE}/current/node/bin/node"
+  fi
+  PUBKEY="$("$RUNUSER_BIN" -u "$KH_USER" -- env -i \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    HOME="/tmp" \
+    "$key_node" "${OPT_BASE}/current/src/cli.mjs" --state "$STATE_DIR" key)"
+  log "Server P2P public key: ${PUBKEY}"
+
+  systemctl enable --now "hermes-p2p-ticketer@${INSTANCE}.service" "hermes-p2p@${INSTANCE}.service"
+  log "Installed systemd services for instance '${INSTANCE}'."
+  log "Next: create an invite code with: hermes-p2p --instance ${INSTANCE} invite"
+}
+
+systemd_uninstall() {
+  systemctl disable --now "hermes-p2p@${INSTANCE}.service" "hermes-p2p-ticketer@${INSTANCE}.service" >/dev/null 2>&1 || true
+  rm -rf "${UNIT_DIR}/hermes-p2p@${INSTANCE}.service.d" "${UNIT_DIR}/hermes-p2p-ticketer@${INSTANCE}.service.d"
+  rm -f "${TMPFILES_DIR}/hermes-p2p-${INSTANCE}.conf" "$ENV_FILE"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  if [ "$PURGE_STATE" -eq 1 ]; then
+    if [ "$CONFIRM_INSTANCE" != "$INSTANCE" ]; then
+      if [ -t 0 ] && [ -r /dev/tty ]; then
+        printf 'Type instance name (%s) to confirm deleting P2P state %s: ' "$INSTANCE" "$STATE_DIR" >/dev/tty
+        IFS= read -r typed </dev/tty || die "confirmation aborted"
+        [ "$typed" = "$INSTANCE" ] || die "confirmation mismatch; state directory preserved"
+      else
+        usage_err "--purge-state requires --confirm-instance ${INSTANCE}"
+      fi
+    fi
+    rm -rf "$STATE_DIR"
+    log "Uninstalled instance '${INSTANCE}' and purged state directory ${STATE_DIR}."
+  else
+    log "Uninstalled instance '${INSTANCE}' (state directory ${STATE_DIR} preserved)."
+  fi
+}
+
+systemd_upgrade() {
+  systemd_stage_and_activate_release
+  # Refresh unit templates from the newly activated release
+  cp "${OPT_BASE}/current/deploy/systemd/hermes-p2p@.service" "${UNIT_DIR}/hermes-p2p@.service"
+  cp "${OPT_BASE}/current/deploy/systemd/hermes-p2p-ticketer@.service" "${UNIT_DIR}/hermes-p2p-ticketer@.service"
+  systemctl daemon-reload
+  for ef in "${ETC_DIR}"/*.env; do
+    [ -f "$ef" ] || continue
+    inst="$(basename "$ef" .env)"
+    systemctl restart "hermes-p2p-ticketer@${inst}.service" "hermes-p2p@${inst}.service"
+  done
+  log "Upgraded to release ${VERSION} (previous release preserved for rollback at ${OPT_BASE}/previous)."
+}
+
 run_systemd_install() {
-  die "systemd mode is implemented in the VPS step"
+  systemd_preflight
+  systemd_paths_init
+
+  if [ "$ACTION" = "uninstall" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      log "[dry-run] would stop/disable units for instance '${INSTANCE}' (purge=${PURGE_STATE})"
+      return 0
+    fi
+    systemd_uninstall
+    return 0
+  fi
+
+  if [ "$ACTION" = "upgrade" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      log "[dry-run] would verify SHA256 + --smoke-test release ${VERSION}, switch current, and restart package units"
+      return 0
+    fi
+    systemd_upgrade
+    return 0
+  fi
+
+  systemd_resolve_gateway
+  systemd_check_gateway_capability
+
+  log "VPS target: instance=${INSTANCE} scope=${GW_SCOPE} gw_user=${GW_USER} hermes_home=${HERMES_HOME_VAL} hermes_bin=${HERMES_BIN_VAL}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "[dry-run] would verify SHA256 + --smoke-test release ${VERSION}, create ${KH_USER}/${IPC_GROUP}, install units & drop-ins, generate seed, and enable services"
+    return 0
+  fi
+
+  systemd_stage_and_activate_release
+  systemd_provision_instance
 }
 
 main() {

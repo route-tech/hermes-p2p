@@ -410,13 +410,29 @@ export async function main (argv = process.argv.slice(2)) {
 
   // D5: Privileges drop by exec, never in process — when invoked as root for a state-touching command,
   // re-exec as the configured KEYHOLDER_USER from the root-owned instance config BEFORE opening any state file.
+  // D12: For systemd backup/restore invoked as root, quiesce hermes-p2p@<inst>.service around the re-exec!
   const euid = typeof process.geteuid === 'function' ? process.geteuid() : null
   const forceRootTest = process.env.HERMES_P2P_TEST_FORCE_ROOT === '1'
   if ((euid === 0 || forceRootTest) && KEYHOLDER_COMMANDS.has(opts.cmd)) {
+    const instName = opts.instance || 'default'
+    let quiescedUnit = null
+    if (opts.cmd === 'backup' || opts.cmd === 'restore') {
+      try {
+        const cfg = readRootInstanceConfig(instName, { configDir: opts.configDir, requireRootOwned: !forceRootTest }).values
+        if (cfg.MODE === 'systemd') {
+          const unit = `hermes-p2p@${instName}.service`
+          const st = spawnSync('systemctl', ['is-active', unit], { encoding: 'utf8' })
+          if (st.status === 0 && st.stdout.trim() === 'active') {
+            spawnSync('systemctl', ['stop', unit], { stdio: 'inherit' })
+            quiescedUnit = unit
+          }
+        }
+      } catch {}
+    }
     try {
       const reexec = maybeReexecAsKeyHolder({
         euid: forceRootTest ? 0 : euid,
-        instanceName: opts.instance || 'default',
+        instanceName: instName,
         configDir: opts.configDir,
         scriptPath: fileURLToPath(import.meta.url),
         rawArgs: argv,
@@ -426,6 +442,10 @@ export async function main (argv = process.argv.slice(2)) {
     } catch (e) {
       console.error(`hermes-p2p: privilege drop refused: ${e.message}`)
       return 1
+    } finally {
+      if (quiescedUnit) {
+        spawnSync('systemctl', ['start', quiescedUnit], { stdio: 'inherit' })
+      }
     }
   }
 
