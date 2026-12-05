@@ -1,0 +1,827 @@
+#!/usr/bin/env node
+// hermes-p2p CLI (D3, D4, D5, D12, D14).
+//
+// Exit codes:
+//   0  success (doctor: no FAIL)
+//   1  runtime / state / safety / lock error (or doctor FAIL)
+//   2  CLI usage / invalid arguments / ambiguous selection
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+import {
+  STATUS_FRESH_SECS,
+  UsageError,
+  configSha,
+  createInvite,
+  createOrReadKey,
+  createStateBackup,
+  inspectSeed,
+  maybeReexecAsKeyHolder,
+  pairDevice,
+  parseBootstrapList,
+  parseIsoTs,
+  parseTtlSecs,
+  readEffectiveDevices,
+  readInvites,
+  readRootInstanceConfig,
+  readStatusJson,
+  restoreStateBackup,
+  revokeInvite,
+  sanitizeNameHint,
+  unpairDevice,
+  validateInstanceName
+} from './state.mjs'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const REPO = path.resolve(HERE, '..')
+const PROBE_MJS = path.join(HERE, 'probe.mjs')
+const SCHEMA_VERSION = 1
+
+function readPackageVersion () {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'))
+    return pkg.version || '1.0.0-rc.1'
+  } catch {
+    return '1.0.0-rc.1'
+  }
+}
+
+const PKG_VERSION = readPackageVersion()
+
+const KEYHOLDER_COMMANDS = new Set([
+  'key',
+  'pair',
+  'unpair',
+  'list',
+  'status',
+  'invite',
+  'invite-revoke',
+  'probe',
+  'backup',
+  'restore'
+])
+
+function printHelp () {
+  console.log(`hermes-p2p ${PKG_VERSION} — standalone HyperDHT P2P access sidecar for Hermes
+
+Usage:
+  hermes-p2p [global options] <command> [command options]
+
+Global options:
+  --instance, -i NAME   Instance name (default: default)
+  --state DIR           Explicit P2P state directory (tests / power users)
+  --config-dir DIR      Instance config directory (default: /etc/hermes-p2p)
+  --json                Emit machine-readable JSON (schema_version: 1)
+  -h, --help            Show help
+  -V, --version         Show version
+
+Commands:
+  key                                      Print (or create once) the server P2P public key
+  invite [--label L] [--ttl 10m] [--bootstrap LIST] [--name-hint NAME]
+                                           Create a single-use pairing invite (code on stdout only)
+  invite-revoke <id> [--wait SECS]         Revoke a pending invite (or its redeemed device)
+  pair <64-hex-pubkey> [label]             Pair a device public key manually
+  unpair <64-hex-pubkey|label> [--wait S]  Unpair and revoke a paired device
+  list                                     List paired devices and pending invites (read-only)
+  status                                   Show passive P2P status (read-only, zero network)
+  probe [--bootstrap LIST] [--timeout MS]  Active HyperDHT bootstrap UDP reachability probe
+  doctor [--no-net]                        Run host, key-holder, and relay diagnostics
+  backup <file.tar>                        Create 0600 owner-equivalent backup of auth state
+  restore <file.tar> [--force]             Validate and restore auth state from backup
+  reconcile                                Re-pin Docker container network after Hermes recreate
+  upgrade [--version VER]                  Upgrade release (preserves previous version for rollback)
+  uninstall [--purge-state] [--yes]        Uninstall instance services (keeps state by default)
+  version                                  Print version information
+
+Exit codes:
+  0  Success (doctor: no FAIL)
+  1  Runtime, state, filesystem safety, lock, or doctor FAIL error
+  2  CLI usage, invalid arguments, or ambiguous selection`)
+}
+
+function formatTtlHuman (secs) {
+  const s = Math.max(0, Math.trunc(secs))
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600)
+    const rem = s % 3600
+    const m = Math.floor(rem / 60)
+    const r = rem % 60
+    if (m) return `${h}h${m}m`
+    return r ? `${h}h0m${r}s` : `${h}h`
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60)
+    const r = s % 60
+    return r ? `${m}m${r}s` : `${m}m`
+  }
+  return `${s}s`
+}
+
+function listeningMap (stState, stDoc) {
+  if (stState !== 'ok' || !stDoc) return {}
+  const ts = parseIsoTs(stDoc.ts)
+  if (ts === null || ((Date.now() / 1000) - ts) > STATUS_FRESH_SECS) return {}
+  const out = {}
+  if (Array.isArray(stDoc.pending_invites)) {
+    for (const item of stDoc.pending_invites) {
+      if (item && typeof item === 'object' && typeof item.id === 'string') {
+        out[item.id] = Boolean(item.listening)
+      }
+    }
+  }
+  return out
+}
+
+function formatPendingInvites (invPending, lmap) {
+  return invPending.map(p => {
+    const ignored = p.ignored_reason || null
+    const listening = ignored ? false : Boolean(lmap[p.id])
+    const state = ignored ? `ignored: ${ignored}` : (listening ? 'listening' : 'pending')
+    const entry = {
+      id: p.id,
+      label: p.label,
+      expires_at: p.expires_at,
+      remaining_s: p.remaining_s,
+      listening,
+      state
+    }
+    if (ignored) entry.ignored_reason = ignored
+    return entry
+  })
+}
+
+function formatExpiredInvites (invExpired) {
+  return invExpired.map(p => {
+    const entry = { id: p.id, label: p.label, expires_at: p.expires_at }
+    if (p.ignored_reason) entry.ignored_reason = p.ignored_reason
+    return entry
+  })
+}
+
+function parseArgv (argv) {
+  const opts = {
+    instance: null,
+    state: null,
+    configDir: process.env.HERMES_P2P_CONFIG_DIR || '/etc/hermes-p2p',
+    asJson: false,
+    help: false,
+    version: false,
+    cmd: null,
+    cmdArgs: []
+  }
+
+  const VALUE_FLAGS = new Set([
+    '--instance', '-i', '--state', '--config-dir',
+    '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version'
+  ])
+  const cmdFlags = {}
+  const positionals = []
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '--') {
+      for (let j = i + 1; j < argv.length; j++) positionals.push(argv[j])
+      break
+    }
+    if (a === '-h' || a === '--help') {
+      opts.help = true
+      continue
+    }
+    if (a === '-V') {
+      opts.version = true
+      continue
+    }
+    if (a === '--version' && opts.cmd !== 'upgrade') {
+      opts.version = true
+      continue
+    }
+    if (a === '--json') {
+      opts.asJson = true
+      continue
+    }
+    if (a === '--instance' || a === '-i') {
+      if (i + 1 >= argv.length) throw new UsageError(`${a} requires a value`)
+      opts.instance = validateInstanceName(argv[++i])
+      continue
+    }
+    if (a.startsWith('--instance=')) {
+      opts.instance = validateInstanceName(a.slice('--instance='.length))
+      continue
+    }
+    if (a === '--state') {
+      if (i + 1 >= argv.length) throw new UsageError('--state requires a directory path')
+      opts.state = argv[++i]
+      continue
+    }
+    if (a.startsWith('--state=')) {
+      opts.state = a.slice('--state='.length)
+      continue
+    }
+    if (a === '--config-dir') {
+      if (i + 1 >= argv.length) throw new UsageError('--config-dir requires a directory path')
+      opts.configDir = argv[++i]
+      continue
+    }
+    if (a.startsWith('--config-dir=')) {
+      opts.configDir = a.slice('--config-dir='.length)
+      continue
+    }
+    if (a === '--no-net' || a === '--force' || a === '--purge-state' || a === '--yes' || a === '--all' || a === '--dry-run' || a === '--keyholder-only') {
+      cmdFlags[a.slice(2)] = true
+      continue
+    }
+    if (VALUE_FLAGS.has(a)) {
+      if (i + 1 >= argv.length) throw new UsageError(`${a} requires a value`)
+      cmdFlags[a.slice(2)] = argv[++i]
+      continue
+    }
+    if (a.startsWith('--') && a.includes('=')) {
+      const eq = a.indexOf('=')
+      const fk = a.slice(2, eq)
+      const fv = a.slice(eq + 1)
+      if (VALUE_FLAGS.has('--' + fk)) {
+        cmdFlags[fk] = fv
+        continue
+      }
+      throw new UsageError(`unknown option: --${fk}`)
+    }
+    if (a.startsWith('-') && a.length > 1) {
+      throw new UsageError(`unknown option: ${a}`)
+    }
+    if (opts.cmd === null) {
+      opts.cmd = a
+    } else {
+      positionals.push(a)
+    }
+  }
+
+  opts.cmdFlags = cmdFlags
+  opts.cmdArgs = positionals
+  return opts
+}
+
+function resolveStateContext (opts) {
+  let instanceCfg = null
+  const instanceName = opts.instance || 'default'
+  try {
+    instanceCfg = readRootInstanceConfig(instanceName, { configDir: opts.configDir, requireRootOwned: false }).values
+  } catch {}
+
+  let stateDir = opts.state || process.env.HERMES_P2P_STATE || null
+  if (!stateDir) {
+    if (instanceCfg && instanceCfg.STATE_DIR) {
+      stateDir = instanceCfg.STATE_DIR
+    } else {
+      stateDir = path.join('/var/lib/hermes-p2p', instanceName)
+    }
+  }
+
+  const forbiddenHomes = []
+  if (instanceCfg && instanceCfg.HERMES_HOME) forbiddenHomes.push(instanceCfg.HERMES_HOME)
+  if (process.env.HERMES_HOME) forbiddenHomes.push(process.env.HERMES_HOME)
+
+  const bootstrapRaw = opts.cmdFlags.bootstrap ?? process.env.HERMES_P2P_BOOTSTRAP ?? (instanceCfg && instanceCfg.HERMES_P2P_BOOTSTRAP) ?? ''
+
+  return {
+    instanceName,
+    explicitInstance: opts.instance !== null,
+    explicitState: opts.state !== null,
+    stateDir,
+    instanceCfg,
+    forbiddenHomes,
+    bootstrapRaw
+  }
+}
+
+function parseWaitSecs (raw, fallback = 5.0) {
+  if (raw === undefined || raw === null) return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0 || n > 300) {
+    throw new UsageError(`invalid --wait value: ${JSON.stringify(raw)}`)
+  }
+  return n
+}
+
+async function cmdDoctor (opts, ctx) {
+  const { runDoctor, formatDoctorHuman } = await import('./doctor.mjs')
+  const report = await runDoctor({
+    instanceName: ctx.instanceName,
+    stateDir: ctx.stateDir,
+    configDir: opts.configDir,
+    instanceCfg: ctx.instanceCfg,
+    bootstrapRaw: ctx.bootstrapRaw,
+    noNet: Boolean(opts.cmdFlags['no-net']),
+    keyholderOnly: Boolean(opts.cmdFlags['keyholder-only'])
+  })
+  if (opts.asJson) {
+    console.log(JSON.stringify(report, null, 2))
+  } else {
+    console.log(formatDoctorHuman(report))
+  }
+  return report.ok ? 0 : 1
+}
+
+function cmdProbe (opts, ctx) {
+  const probeArgs = [PROBE_MJS]
+  const rawBoot = ctx.bootstrapRaw
+  if (rawBoot && rawBoot.trim()) {
+    probeArgs.push('--bootstrap', rawBoot)
+  }
+  if (opts.cmdFlags.timeout !== undefined) {
+    probeArgs.push('--timeout', String(opts.cmdFlags.timeout))
+  }
+  const r = spawnSync(process.execPath, probeArgs, { encoding: 'utf8' })
+  if (r.error) {
+    console.error(`hermes-p2p: probe failed: ${r.error.message}`)
+    return 1
+  }
+  if (opts.asJson) {
+    if (r.stdout.trim()) {
+      try {
+        const doc = JSON.parse(r.stdout)
+        console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...doc }, null, 2))
+      } catch {
+        process.stdout.write(r.stdout)
+      }
+    } else if (r.stderr.trim()) {
+      process.stderr.write(r.stderr)
+    }
+    return r.status ?? 1
+  }
+  if (r.stdout.trim()) {
+    try {
+      const doc = JSON.parse(r.stdout)
+      console.log(doc.verdict || r.stdout.trim())
+      for (const n of (doc.nodes || [])) {
+        const state = n.ok ? `ok (${n.rtt_ms}ms)` : `fail (${n.error || 'timeout'})`
+        console.log(`  ${n.node} [${n.host || '-'}]: ${state}`)
+      }
+    } catch {
+      process.stdout.write(r.stdout)
+    }
+  }
+  if (r.stderr.trim()) process.stderr.write(r.stderr)
+  return r.status ?? 1
+}
+
+function runHostLifecycleScript (subcmd, opts, ctx) {
+  const mode = (ctx.instanceCfg && ctx.instanceCfg.MODE) || null
+  const msg = {
+    reconcile: 'reconcile is supported for Docker-mode installations via the installed host shim (see docs/docker.md)',
+    upgrade: 'upgrade is managed by the installed host shim or install.sh (see docs/vps.md and docs/docker.md)',
+    uninstall: 'uninstall is managed by the installed host shim or install.sh --uninstall (see docs/vps.md and docs/docker.md)'
+  }
+  if (mode === 'systemd' && subcmd === 'reconcile') {
+    if (opts.asJson) {
+      console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ok: true, mode: 'systemd', message: 'reconcile is a no-op for systemd installations' }, null, 2))
+    } else {
+      console.log('reconcile: not needed for systemd installations')
+    }
+    return 0
+  }
+  console.error(`hermes-p2p ${subcmd}: ${msg[subcmd]}`)
+  return 1
+}
+
+export async function main (argv = process.argv.slice(2)) {
+  let opts
+  try {
+    opts = parseArgv(argv)
+  } catch (e) {
+    console.error(`hermes-p2p: ${e.message}`)
+    return 2
+  }
+
+  if (opts.version || opts.cmd === 'version') {
+    if (opts.asJson) {
+      console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, name: 'hermes-p2p', version: PKG_VERSION, node: process.version }, null, 2))
+    } else {
+      console.log(`hermes-p2p ${PKG_VERSION}`)
+    }
+    return 0
+  }
+
+  if (opts.help || !opts.cmd) {
+    printHelp()
+    return opts.help ? 0 : 2
+  }
+
+  // D5: Privileges drop by exec, never in process — when invoked as root for a state-touching command,
+  // re-exec as the configured KEYHOLDER_USER from the root-owned instance config BEFORE opening any state file.
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : null
+  const forceRootTest = process.env.HERMES_P2P_TEST_FORCE_ROOT === '1'
+  if ((euid === 0 || forceRootTest) && KEYHOLDER_COMMANDS.has(opts.cmd)) {
+    try {
+      const reexec = maybeReexecAsKeyHolder({
+        euid: forceRootTest ? 0 : euid,
+        instanceName: opts.instance || 'default',
+        configDir: opts.configDir,
+        scriptPath: fileURLToPath(import.meta.url),
+        rawArgs: argv,
+        requireRootConfig: !forceRootTest
+      })
+      if (reexec.reexeced) return reexec.status
+    } catch (e) {
+      console.error(`hermes-p2p: privilege drop refused: ${e.message}`)
+      return 1
+    }
+  }
+
+  const ctx = resolveStateContext(opts)
+
+  try {
+    switch (opts.cmd) {
+      case 'key': {
+        const { publicKey, created } = createOrReadKey(ctx.stateDir, { forbiddenHomes: ctx.forbiddenHomes })
+        if (opts.asJson) {
+          console.log(JSON.stringify({
+            schema_version: SCHEMA_VERSION,
+            instance: ctx.instanceName,
+            public_key: publicKey,
+            created
+          }, null, 2))
+        } else {
+          console.log(publicKey)
+        }
+        return 0
+      }
+
+      case 'pair': {
+        if (opts.cmdArgs.length < 1 || opts.cmdArgs.length > 2) {
+          throw new UsageError('usage: hermes-p2p pair <64-hex-pubkey> [label]')
+        }
+        const [pubkey, label = ''] = opts.cmdArgs
+        const res = pairDevice(ctx.stateDir, pubkey, label, { forbiddenHomes: ctx.forbiddenHomes })
+        if (opts.asJson) {
+          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
+          return 0
+        }
+        const prefix = res.key.slice(0, 8)
+        const lbl = res.label ? ` (${res.label})` : ''
+        if (res.action === 'already_paired') {
+          console.log(`already paired: ${prefix}...${lbl}`)
+        } else if (res.action === 'updated') {
+          console.log(`updated label: ${prefix}...${lbl}`)
+        } else if (res.unrevoked) {
+          console.log(`paired (unrevoked): ${prefix}...${lbl} (sidecar reloads within ~2 s)`)
+        } else {
+          console.log(`paired: ${prefix}...${lbl} (sidecar reloads allow.txt within ~2 s)`)
+        }
+        return 0
+      }
+
+      case 'unpair': {
+        if (opts.cmdArgs.length !== 1) {
+          throw new UsageError('usage: hermes-p2p unpair <64-hex-pubkey|label> [--wait SECS]')
+        }
+        const waitSecs = parseWaitSecs(opts.cmdFlags.wait, 5.0)
+        const res = unpairDevice(ctx.stateDir, opts.cmdArgs[0], { waitSecs })
+        if (opts.asJson) {
+          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
+          return 0
+        }
+        const prefix = res.key.slice(0, 8)
+        const lbl = res.label ? ` (${res.label})` : ''
+        if (res.acked) {
+          console.log(`unpaired: ${prefix}...${lbl} — revoked (sidecar reloaded allowlist; active streams closed)`)
+        } else {
+          console.log(`unpaired: ${prefix}...${lbl} — pending (sidecar not running / not yet reloaded)`)
+        }
+        return 0
+      }
+
+      case 'invite': {
+        if (opts.cmdArgs.length > 0) {
+          throw new UsageError('usage: hermes-p2p invite [--label L] [--ttl 10m] [--bootstrap LIST] [--name-hint NAME]')
+        }
+        let bootList = null
+        if (ctx.bootstrapRaw && ctx.bootstrapRaw.trim()) {
+          bootList = parseBootstrapList(ctx.bootstrapRaw)
+        }
+        const ttlRaw = opts.cmdFlags.ttl !== undefined ? opts.cmdFlags.ttl : '10m'
+        const ttlSecs = parseTtlSecs(ttlRaw)
+        const nameHintRaw = opts.cmdFlags['name-hint'] !== undefined
+          ? opts.cmdFlags['name-hint']
+          : (ctx.explicitInstance ? ctx.instanceName : null)
+        const nameHint = nameHintRaw ? sanitizeNameHint(nameHintRaw) : null
+
+        const res = createInvite(ctx.stateDir, {
+          label: opts.cmdFlags.label !== undefined ? opts.cmdFlags.label : null,
+          ttlSecs,
+          nameHint,
+          bootstrap: bootList
+        })
+
+        const warnings = []
+        const { state: stState, doc: stDoc } = readStatusJson(ctx.stateDir)
+        if (stState !== 'ok' || !stDoc) {
+          warnings.push('P2P sidecar does not appear to be running (status.json is missing/invalid).')
+        } else {
+          const ts = parseIsoTs(stDoc.ts)
+          if (ts === null || ((Date.now() / 1000) - ts) > STATUS_FRESH_SECS) {
+            warnings.push('P2P sidecar status.json is stale (sidecar may not be running).')
+          } else if (stDoc.dht !== 'ok' || stDoc.announced !== true) {
+            warnings.push(
+              `P2P sidecar DHT is ${stDoc.dht || '?'} (announced=${stDoc.announced}); clients may not be able to reach this server (outbound UDP blocked?).`
+            )
+          }
+        }
+
+        if (opts.asJson) {
+          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res, warnings }, null, 2))
+          return 0
+        }
+
+        // D3: Invite code goes to stdout ONLY; all metadata/warnings go to stderr.
+        for (const w of warnings) console.error(`WARNING: ${w}`)
+        const expIso = new Date(res.expires_at * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+        const instFlag = ctx.explicitInstance ? `--instance ${ctx.instanceName} ` : ''
+        console.error(`Invite created: id=${res.id} label=${res.label} expires=${expIso} (in ${formatTtlHuman(res.ttl_secs)})`)
+        console.error('Security: an unused code is a live bearer capability until it expires or is revoked;')
+        console.error('a redeemed code grants persistent owner access until unpaired.')
+        console.error(`Revoke: hermes-p2p ${instFlag}invite-revoke ${res.id}`)
+        console.log(res.code)
+        return 0
+      }
+
+      case 'invite-revoke': {
+        if (opts.cmdArgs.length !== 1) {
+          throw new UsageError('usage: hermes-p2p invite-revoke <32-hex-invite-id> [--wait SECS]')
+        }
+        const waitSecs = parseWaitSecs(opts.cmdFlags.wait, 5.0)
+        const res = revokeInvite(ctx.stateDir, opts.cmdArgs[0], { waitSecs })
+        if (opts.asJson) {
+          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
+          return 0
+        }
+        if (res.was_redeemed) {
+          const prefix = res.device_key.slice(0, 8)
+          const lbl = res.device_label ? ` (${res.device_label})` : ''
+          if (res.already_revoked) {
+            console.log(`invite ${res.id}: already redeemed by ${prefix}...${lbl} (device was already revoked)`)
+          } else if (res.device_acked) {
+            console.log(`invite ${res.id}: already redeemed by ${prefix}...${lbl} — revoked device key (sidecar reloaded; active streams closed)`)
+          } else {
+            console.log(`invite ${res.id}: already redeemed by ${prefix}...${lbl} — device key revocation pending (sidecar not running / not yet reloaded)`)
+          }
+          return 0
+        }
+        if (res.invite_acked) {
+          console.log(`invite revoked: ${res.id} — listener closed`)
+        } else {
+          console.log(
+            `invite revoked: ${res.id} — deleted (sidecar not running / not yet reloaded; ` +
+            `re-run invite-revoke ${res.id} once the sidecar is up to catch any concurrent redemption)`
+          )
+        }
+        return 0
+      }
+
+      case 'list': {
+        const seed = inspectSeed(ctx.stateDir)
+        const eff = readEffectiveDevices(ctx.stateDir, { serverPk: seed.public_key })
+        if (!eff.ok) {
+          for (const err of eff.errors) console.error(`hermes-p2p: ${err}`)
+          return 1
+        }
+        const al = eff.allow
+        const red = eff.redeemed
+        const rev = eff.revoked
+        const { state: stState, doc: stDoc } = readStatusJson(ctx.stateDir)
+        const lmap = listeningMap(stState, stDoc)
+        const inv = readInvites(ctx.stateDir, { redeemedIds: new Set(Object.keys(red.records)) })
+
+        const pairedOut = eff.entries.map(e => {
+          const item = { key: e.key, label: e.label, source: e.source }
+          if (e.invite_id !== undefined) item.invite_id = e.invite_id
+          if (e.redeemed_at !== undefined) item.redeemed_at = e.redeemed_at
+          return item
+        })
+        const pendingOut = formatPendingInvites(inv.pending, lmap)
+        const expiredOut = formatExpiredInvites(inv.expired)
+
+        if (opts.asJson) {
+          console.log(JSON.stringify({
+            schema_version: SCHEMA_VERSION,
+            paired: pairedOut,
+            pending_invites: pendingOut,
+            expired_invites: expiredOut,
+            revoked_count: rev.keys.size,
+            bad_lines: al.bad_lines,
+            allow_sha: al.sha256,
+            redeemed_sha: red.sha256,
+            revoked_sha: rev.sha256
+          }, null, 2))
+          return 0
+        }
+
+        if (pairedOut.length === 0) {
+          console.log('No paired devices.')
+        } else {
+          for (const e of pairedOut) {
+            if (e.label) console.log(`${e.key}  # ${e.label} [${e.source}]`)
+            else console.log(`${e.key}  # [${e.source}]`)
+          }
+        }
+        if (pendingOut.length > 0) {
+          console.log('Pending invites:')
+          for (const p of pendingOut) {
+            if (p.ignored_reason) {
+              console.log(`  ${p.id}  label=${p.label}  remaining=${formatTtlHuman(p.remaining_s)}  listening=no  [IGNORED: ${p.ignored_reason}]`)
+            } else {
+              console.log(`  ${p.id}  label=${p.label}  remaining=${formatTtlHuman(p.remaining_s)}  listening=${p.listening ? 'yes' : 'no'}`)
+            }
+          }
+        }
+        if (expiredOut.length > 0) {
+          console.log('Expired invites:')
+          for (const p of expiredOut) {
+            console.log(`  ${p.id}  label=${p.label}  (expired)`)
+          }
+        }
+        if (al.bad_lines > 0) {
+          console.error(`WARNING: allow.txt has ${al.bad_lines} invalid line(s)`)
+        }
+        return 0
+      }
+
+      case 'status': {
+        let bootList = []
+        let wantCfgSha = null
+        let bootError = null
+        try {
+          bootList = parseBootstrapList(ctx.bootstrapRaw)
+          wantCfgSha = configSha(bootList)
+        } catch (e) {
+          bootError = e.message
+        }
+
+        const seed = inspectSeed(ctx.stateDir)
+        const eff = readEffectiveDevices(ctx.stateDir, { serverPk: seed.public_key })
+        const al = eff.allow
+        const red = eff.redeemed
+        const rev = eff.revoked
+        const { state: stState, doc: stDoc } = readStatusJson(ctx.stateDir)
+        const lmap = listeningMap(stState, stDoc)
+        const inv = readInvites(ctx.stateDir, { redeemedIds: new Set(Object.keys(red.records)) })
+
+        let ageS = null
+        let fresh = false
+        if (stState === 'ok' && stDoc) {
+          const ts = parseIsoTs(stDoc.ts)
+          if (ts !== null) {
+            ageS = Math.round(Math.max(0, (Date.now() / 1000) - ts) * 10) / 10
+            fresh = ageS <= STATUS_FRESH_SECS
+          }
+        }
+
+        const pendingOut = formatPendingInvites(inv.pending, lmap)
+        const expiredOut = formatExpiredInvites(inv.expired)
+
+        const doc = {
+          schema_version: SCHEMA_VERSION,
+          version: PKG_VERSION,
+          instance: ctx.instanceName,
+          public_key: seed.public_key,
+          seed_state: seed.state,
+          effective_ok: eff.ok,
+          auth_errors: eff.errors,
+          paired: eff.entries.length,
+          revoked: rev.keys.size,
+          bad_lines: al.bad_lines,
+          allow_sha: al.sha256,
+          redeemed_sha: red.sha256,
+          revoked_sha: rev.sha256,
+          pending_invites: pendingOut,
+          expired_invites: expiredOut,
+          bootstrap: bootList,
+          bootstrap_error: bootError,
+          config_sha: wantCfgSha,
+          status_file: stState,
+          status_age_s: ageS,
+          status_fresh: fresh,
+          sidecar: stDoc
+        }
+
+        if (opts.asJson) {
+          console.log(JSON.stringify(doc, null, 2))
+          return 0
+        }
+
+        console.log(`instance:     ${ctx.instanceName}`)
+        console.log(`public_key:   ${seed.public_key || '(not generated: run hermes-p2p key)'}`)
+        if (!['ok', 'missing', 'dir_missing'].includes(seed.state)) {
+          console.log(`seed_state:   ${seed.state} (${seed.error})`)
+        }
+        if (!eff.ok) {
+          console.log(`auth_state:   FAIL-CLOSED (${eff.errors.join('; ')})`)
+        }
+        const revTxt = rev.keys.size ? `, ${rev.keys.size} revoked` : ''
+        const badTxt = al.bad_lines ? `, ${al.bad_lines} bad line(s)` : ''
+        console.log(`paired:       ${eff.entries.length}${revTxt}${badTxt}`)
+        if (pendingOut.length > 0 || expiredOut.length > 0) {
+          console.log(`invites:      ${pendingOut.length} pending, ${expiredOut.length} expired`)
+          for (const p of pendingOut) {
+            if (p.ignored_reason) {
+              console.log(`              ${p.id}  label=${p.label}  remaining=${formatTtlHuman(p.remaining_s)}  listening=no  [IGNORED: ${p.ignored_reason}]`)
+            } else {
+              console.log(`              ${p.id}  label=${p.label}  remaining=${formatTtlHuman(p.remaining_s)}  listening=${p.listening ? 'yes' : 'no'}`)
+            }
+          }
+          for (const p of expiredOut) {
+            console.log(`              ${p.id}  label=${p.label}  (expired)`)
+          }
+        }
+        if (bootError) console.log(`bootstrap:    INVALID (${bootError})`)
+        else console.log(`bootstrap:    ${bootList.join(', ')}`)
+
+        if (stState !== 'ok' || !stDoc) {
+          console.log(`sidecar:      no status (${stState})`)
+          return 0
+        }
+        const ageTxt = ageS !== null ? `${ageS}s ago` : 'unknown age'
+        const staleTxt = fresh ? '' : ' [STALE]'
+        const nodes = Array.isArray(stDoc.nodes) ? stDoc.nodes : []
+        const okNodes = nodes.filter(n => n && typeof n === 'object' && n.ok).length
+        console.log(`status_ts:    ${stDoc.ts || '?'} (${ageTxt}${staleTxt})`)
+        console.log(`dht:          ${stDoc.dht || '?'} (announced=${stDoc.announced}, bootstrap ${okNodes}/${nodes.length})`)
+        console.log(`tickets:      ${stDoc.tickets || '?'} (api_port=${stDoc.api_port})`)
+        console.log(`connections:  ${stDoc.connections ?? 0}`)
+        if (wantCfgSha && stDoc.config_sha !== wantCfgSha) {
+          console.log('config_sync:  MISMATCH (restart instance to apply bootstrap changes)')
+        }
+        const syncPending = []
+        if (al.sha256 !== null && stDoc.allow_sha !== al.sha256) syncPending.push('allow')
+        if ('redeemed_sha' in stDoc && red.sha256 !== null && stDoc.redeemed_sha !== red.sha256) syncPending.push('redeemed')
+        if ('revoked_sha' in stDoc && rev.sha256 !== null && stDoc.revoked_sha !== rev.sha256) syncPending.push('revoked')
+        if (syncPending.length > 0) console.log(`allow_sync:   pending reload (${syncPending.join(', ')})`)
+        if (stDoc.last_error) console.log(`last_error:   ${stDoc.last_error}`)
+        return 0
+      }
+
+      case 'probe':
+        return cmdProbe(opts, ctx)
+
+      case 'doctor':
+        return await cmdDoctor(opts, ctx)
+
+      case 'backup': {
+        if (opts.cmdArgs.length !== 1) {
+          throw new UsageError('usage: hermes-p2p backup <archive.tar>')
+        }
+        const res = createStateBackup(ctx.stateDir, opts.cmdArgs[0], { instanceName: ctx.instanceName })
+        if (opts.asJson) {
+          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
+        } else {
+          console.log(`Backup written: ${res.archive} (mode 0600, OWNER-EQUIVALENT SECRET)`)
+          console.error('WARNING: This archive contains server.seed (owner-equivalent secret). Store encrypted and never run the same identity on two hosts.')
+        }
+        return 0
+      }
+
+      case 'restore': {
+        if (opts.cmdArgs.length !== 1) {
+          throw new UsageError('usage: hermes-p2p restore <archive.tar> [--force]')
+        }
+        const res = restoreStateBackup(ctx.stateDir, opts.cmdArgs[0], {
+          force: Boolean(opts.cmdFlags.force),
+          forbiddenHomes: ctx.forbiddenHomes
+        })
+        if (opts.asJson) {
+          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
+        } else {
+          console.log(`Restored identity ${res.public_key} (${res.paired_allow} allow, ${res.redeemed_count} redeemed, ${res.revoked_count} revoked)`)
+          if (res.recovery_dir) console.log(`Previous state preserved at: ${res.recovery_dir}`)
+          console.error(`WARNING: ${res.warning}`)
+        }
+        return 0
+      }
+
+      case 'reconcile':
+      case 'upgrade':
+      case 'uninstall':
+        return runHostLifecycleScript(opts.cmd, opts, ctx)
+
+      default:
+        throw new UsageError(`unknown command: ${opts.cmd} (run --help)`)
+    }
+  } catch (e) {
+    console.error(`hermes-p2p: ${e.message}`)
+    if (e instanceof UsageError) return 2
+    return 1
+  }
+}
+
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+  }
+})()
+if (isEntrypoint) {
+  main().then(code => process.exit(code))
+}

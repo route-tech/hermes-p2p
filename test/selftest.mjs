@@ -29,7 +29,8 @@ const SERVER_MJS = path.join(SRC_DIR, 'server.mjs')
 const RELAY_MJS = path.join(SRC_DIR, 'ticket-relay.mjs')
 const CLIENT_MJS = path.join(SRC_DIR, 'client.mjs')
 const PROBE_MJS = path.join(SRC_DIR, 'probe.mjs')
-const P2P_PY = process.env.HERMES_REPO ? path.join(process.env.HERMES_REPO, 'lib', 'p2p.py') : ''
+const CLI_MJS = path.join(SRC_DIR, 'cli.mjs')
+const BIN_CLI = path.join(REPO, 'bin', 'hermes-p2p')
 
 const passed = []
 const failed = []
@@ -782,32 +783,29 @@ async function startTicketRelay (sockPath, hermesBinPath, extraEnv = {}, extraAr
 
 try {
   // 1. --smoke-test
-  console.log('== smoke-test & Python/Node cross-checks')
+  console.log('== smoke-test & CLI/DHT cross-checks')
   const smoke = spawnSync(process.execPath, [SERVER_MJS, '--smoke-test'], { encoding: 'utf8', timeout: 10000 })
   ok(smoke.status === 0 && smoke.stdout.includes('smoke-test ok'), 'server.mjs --smoke-test exits 0')
 
-  // 2. Cross-check Python Ed25519 (lib/p2p.py) == DHT.keyPair on a hex-text seed
+  // 2. Cross-check Node CLI Ed25519 (node:crypto) == DHT.keyPair on a hex-text seed
   const stateDir = path.join(tmp, 'srv-state')
-  const pyKey = spawnSync('python3', ['-I', P2P_PY, '--state', stateDir, 'key'], { encoding: 'utf8', timeout: 10000 })
+  const pyKey = spawnSync(process.execPath, [CLI_MJS, '--state', stateDir, 'key'], { encoding: 'utf8', timeout: 10000 })
   const serverPubHex = pyKey.stdout.trim()
   const serverSeedHex = fs.readFileSync(path.join(stateDir, 'server.seed'), 'utf8').trim()
   const nodePubHex = b4a.toString(DHT.keyPair(b4a.from(serverSeedHex, 'hex')).publicKey, 'hex')
-  ok(pyKey.status === 0 && serverPubHex === nodePubHex, 'Python lib/p2p.py Ed25519 pubkey == DHT.keyPair(seed)')
+  ok(pyKey.status === 0 && serverPubHex === nodePubHex, 'CLI node:crypto Ed25519 pubkey == DHT.keyPair(seed)')
 
   // 3. Start loopback hyperdht testnet (3 nodes)
   tn = await createTestnet(3, { host: '127.0.0.1' })
   const bootstrapStr = tn.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
 
-  // 4. Cross-check Python dht-rpc PING against a real hyperdht/testnet node!
-  const pyPing = await runCmd('python3', [
-    '-c',
-    `import importlib.util, json, sys; spec = importlib.util.spec_from_file_location("p2p", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(json.dumps(m.ping_bootstrap_nodes([sys.argv[2]], timeout=1.5)))`,
-    P2P_PY,
-    `${tn.bootstrap[0].host}:${tn.bootstrap[0].port}`
+  // 4. Cross-check bin/hermes-p2p probe --json against a real hyperdht/testnet node!
+  const cliProbe = await runCmd(BIN_CLI, [
+    'probe', '--bootstrap', `${tn.bootstrap[0].host}:${tn.bootstrap[0].port}`, '--timeout', '1500', '--json'
   ])
-  const pyPingRes = pyPing.status === 0 ? JSON.parse(pyPing.stdout) : []
-  ok(pyPingRes.length === 1 && pyPingRes[0].ok === true && typeof pyPingRes[0].rtt_ms === 'number',
-    'Python dht-rpc PING answered by real hyperdht/testnet node')
+  const cliProbeDoc = cliProbe.status === 0 ? JSON.parse(cliProbe.stdout) : null
+  ok(cliProbe.status === 0 && cliProbeDoc?.ok === true && cliProbeDoc?.nodes?.length === 1 && typeof cliProbeDoc.nodes[0].rtt_ms === 'number',
+    'bin/hermes-p2p probe --json answered by real hyperdht/testnet node')
 
   // 5. probe.mjs against testnet node vs silent UDP port
   silentUdp = dgram.createSocket('udp4')
@@ -870,9 +868,9 @@ try {
   const pairedHex = b4a.toString(pairedKp.publicKey, 'hex')
   const unpairedKp = DHT.keyPair(crypto.randomBytes(32))
 
-  // Pair via lib/p2p.py
-  const pairRes = spawnSync('python3', ['-I', P2P_PY, '--state', stateDir, 'pair', pairedHex, 'test-client'], { encoding: 'utf8' })
-  ok(pairRes.status === 0, 'paired test client via lib/p2p.py')
+  // Pair via src/cli.mjs
+  const pairRes = spawnSync(process.execPath, [CLI_MJS, '--state', stateDir, 'pair', pairedHex, 'test-client'], { encoding: 'utf8' })
+  ok(pairRes.status === 0, 'paired test client via src/cli.mjs')
 
   const srv = spawnManaged(process.execPath, [SERVER_MJS, '--state', stateDir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
@@ -1285,9 +1283,9 @@ try {
     "import { setDefaultHighWaterMark } from 'node:stream'\nsetDefaultHighWaterMark(false, 24 * 1024 * 1024)\n"
   )
   const hcDir = path.join(tmp, 'hc-state')
-  const hcPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', hcDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const hcPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', hcDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const hcPubBuf = b4a.from(hcPubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', hcDir, 'pair', pairedHex, 'hc-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', hcDir, 'pair', pairedHex, 'hc-cli'], { encoding: 'utf8' })
   const hcSrv = spawnManaged(
     process.execPath,
     ['--import', hcPreload, SERVER_MJS, '--state', hcDir, '--bootstrap', bootstrapStr],
@@ -1487,7 +1485,7 @@ try {
     // 4. Unpair during a delayed successful WS AND REST mint (after revocation ack!) never reaches gateway
     const revKp = DHT.keyPair(crypto.randomBytes(32))
     const revHex = b4a.toString(revKp.publicKey, 'hex')
-    await runCmd('python3', ['-I', P2P_PY, '--state', stateDir, 'pair', revHex, 'rev-mid-mint'])
+    await runCmd(process.execPath, [CLI_MJS, '--state', stateDir, 'pair', revHex, 'rev-mid-mint'])
     await waitFor(() => JSON.parse(fs.readFileSync(statusPath, 'utf8')).paired === 2, 4000)
 
     fs.writeFileSync(ctrlFile, JSON.stringify({ mode: 'ok', apiOrigin: `http://127.0.0.1:${gw2.port}`, instanceId: 'inst-2', mintDelayMs: 900 }))
@@ -1507,7 +1505,7 @@ try {
     })
 
     await sleep(150) // Both requests are now awaiting the 900ms delayed mint
-    const unpMid = await runCmd('python3', ['-I', P2P_PY, '--state', stateDir, 'unpair', 'rev-mid-mint', '--wait', '4'])
+    const unpMid = await runCmd(process.execPath, [CLI_MJS, '--state', stateDir, 'unpair', 'rev-mid-mint', '--wait', '4'])
     await sleep(950) // Let the delayed mint finish — neither upgrade nor REST may reach gw2!
     wsRevStream.destroy()
     restRevStream.destroy()
@@ -1526,7 +1524,7 @@ try {
   const cliKeyRes = spawnSync(process.execPath, [CLIENT_MJS, '--key', '--state', clientStateDir], { encoding: 'utf8', timeout: 10000 })
   const bridgePubHex = cliKeyRes.stdout.trim()
   ok(cliKeyRes.status === 0 && /^[0-9a-f]{64}$/.test(bridgePubHex), 'client.mjs --key creates 0600 seed and prints pubkey')
-  spawnSync('python3', ['-I', P2P_PY, '--state', stateDir, 'pair', bridgePubHex, 'mac-bridge'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', stateDir, 'pair', bridgePubHex, 'mac-bridge'], { encoding: 'utf8' })
   await waitFor(() => {
     const st = JSON.parse(fs.readFileSync(statusPath, 'utf8'))
     return st.paired === 2
@@ -1652,10 +1650,10 @@ try {
   // streaming response outliving P2P_HALF_CLOSE_IDLE_MS, and empty/malformed EOF slot release
   console.log('\n== repeated 413 uploads, idle half-close streaming, slot release & delayed-connect cleanup')
   const r2Dir = path.join(tmp, 'r2-state')
-  const r2PubHex = spawnSync('python3', ['-I', P2P_PY, '--state', r2Dir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const r2PubHex = spawnSync(process.execPath, [CLI_MJS, '--state', r2Dir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const r2PubBuf = b4a.from(r2PubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', r2Dir, 'pair', bridgePubHex, 'r2-bridge'], { encoding: 'utf8' })
-  spawnSync('python3', ['-I', P2P_PY, '--state', r2Dir, 'pair', pairedHex, 'r2-direct'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', r2Dir, 'pair', bridgePubHex, 'r2-bridge'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', r2Dir, 'pair', pairedHex, 'r2-direct'], { encoding: 'utf8' })
   const r2Srv = spawnManaged(process.execPath, [SERVER_MJS, '--state', r2Dir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
     P2P_HOST: '127.0.0.1',
@@ -2058,9 +2056,9 @@ try {
       const uvTicketSock = path.join(tmp, 'uv-tickets.sock')
       await startTicketRelay(uvTicketSock, uvHermes)
       const uvStateDir = path.join(tmp, 'uv-state')
-      const uvPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', uvStateDir, 'key'], { encoding: 'utf8' }).stdout.trim()
-      spawnSync('python3', ['-I', P2P_PY, '--state', uvStateDir, 'pair', bridgePubHex, 'uv-bridge'], { encoding: 'utf8' })
-      spawnSync('python3', ['-I', P2P_PY, '--state', uvStateDir, 'pair', pairedHex, 'uv-cli'], { encoding: 'utf8' })
+      const uvPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', uvStateDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+      spawnSync(process.execPath, [CLI_MJS, '--state', uvStateDir, 'pair', bridgePubHex, 'uv-bridge'], { encoding: 'utf8' })
+      spawnSync(process.execPath, [CLI_MJS, '--state', uvStateDir, 'pair', pairedHex, 'uv-cli'], { encoding: 'utf8' })
       const uvSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', uvStateDir, '--bootstrap', bootstrapStr], {
         HERMES_P2P_TICKET_SOCK: uvTicketSock,
         P2P_HOST: '127.0.0.1',
@@ -2204,9 +2202,9 @@ try {
 
   // Round 3 Finding #6: process-wide buffered JSON body budget -> 503 when exceeded, cleanly released after
   const budDir = path.join(tmp, 'bud-state')
-  const budPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', budDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const budPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', budDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const budPubBuf = b4a.from(budPubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', budDir, 'pair', pairedHex, 'bud-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', budDir, 'pair', pairedHex, 'bud-cli'], { encoding: 'utf8' })
   const budSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', budDir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
     P2P_HOST: '127.0.0.1',
@@ -2280,12 +2278,12 @@ try {
 
   // Findings #4 & #5: abort/unpair while connectToProxy is delayed leaks ZERO Unix sockets and preserves attribution
   const dlyDir = path.join(tmp, 'dly-state')
-  const dlyPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', dlyDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const dlyPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', dlyDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const dlyPubBuf = b4a.from(dlyPubHex, 'hex')
   const dlyRevKp = DHT.keyPair(crypto.randomBytes(32))
   const dlyRevHex = b4a.toString(dlyRevKp.publicKey, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', dlyDir, 'pair', pairedHex, 'dly-keep'], { encoding: 'utf8' })
-  spawnSync('python3', ['-I', P2P_PY, '--state', dlyDir, 'pair', dlyRevHex, 'dly-rev'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', dlyDir, 'pair', pairedHex, 'dly-keep'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', dlyDir, 'pair', dlyRevHex, 'dly-rev'], { encoding: 'utf8' })
   const dlySrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', dlyDir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
     P2P_HOST: '127.0.0.1',
@@ -2313,7 +2311,7 @@ try {
     dlyRevStreams.push(s)
   }
   await sleep(60)
-  await runCmd('python3', ['-I', P2P_PY, '--state', dlyDir, 'unpair', 'dly-rev', '--wait', '3'])
+  await runCmd(process.execPath, [CLI_MJS, '--state', dlyDir, 'unpair', 'dly-rev', '--wait', '3'])
   for (const s of dlyRevStreams) s.destroy()
   const dlyZero = await waitFor(() => {
     const st = JSON.parse(fs.readFileSync(dlyStatusPath, 'utf8'))
@@ -2336,8 +2334,8 @@ try {
   // Finding #15 (round 2): pair-then-unpair within one poll interval acks promptly as 'revoked' (not 'pending')
   const fastCycleKp = DHT.keyPair(crypto.randomBytes(32))
   const fastCycleHex = b4a.toString(fastCycleKp.publicKey, 'hex')
-  await runCmd('python3', ['-I', P2P_PY, '--state', stateDir, 'pair', fastCycleHex, 'fast-cycle'])
-  const fastUnp = await runCmd('python3', ['-I', P2P_PY, '--state', stateDir, 'unpair', 'fast-cycle', '--wait', '3'])
+  await runCmd(process.execPath, [CLI_MJS, '--state', stateDir, 'pair', fastCycleHex, 'fast-cycle'])
+  const fastUnp = await runCmd(process.execPath, [CLI_MJS, '--state', stateDir, 'unpair', 'fast-cycle', '--wait', '3'])
   ok(fastUnp.status === 0 && fastUnp.stdout.includes('revoked'),
     'pair-then-unpair within one poll interval acks promptly as revoked (via # rev bump)')
 
@@ -2350,9 +2348,9 @@ try {
   let wsClosedAt = null
   liveWs.stream.on('close', () => { wsClosedAt = Date.now() })
   const unpairStart = Date.now()
-  const unpairRes = await runCmd('python3', ['-I', P2P_PY, '--state', stateDir, 'unpair', 'test-client', '--wait', '4'])
+  const unpairRes = await runCmd(process.execPath, [CLI_MJS, '--state', stateDir, 'unpair', 'test-client', '--wait', '4'])
   await waitFor(() => wsClosedAt !== null, 4000)
-  ok(unpairRes.status === 0 && unpairRes.stdout.includes('revoked'), 'lib/p2p.py unpair observed sidecar allow_sha ack')
+  ok(unpairRes.status === 0 && unpairRes.stdout.includes('revoked'), 'src/cli.mjs unpair observed sidecar allow_sha ack')
   ok(wsClosedAt !== null && (wsClosedAt - unpairStart) < 4000, `live WS closed on unpair within bound (${wsClosedAt ? wsClosedAt - unpairStart : 'never'}ms)`)
 
   // 17. Unreadable allowlist denies all (fail closed)
@@ -2375,7 +2373,7 @@ try {
   // 18. Silent bootstrap -> degraded status, process stays up + Finding #14 degraded log rate-limit
   console.log('\n== degraded UDP, recovery, non-loopback origin, unsupported protocol & log hygiene')
   const degDir = path.join(tmp, 'deg-state')
-  spawnSync('python3', ['-I', P2P_PY, '--state', degDir, 'key'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', degDir, 'key'], { encoding: 'utf8' })
   const degSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', degDir, '--bootstrap', `127.0.0.1:${silentPort}`], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
     P2P_PING_TIMEOUT_MS: '300',
@@ -2402,10 +2400,10 @@ try {
   await new Promise(r => recPortSock.close(r))
 
   const recDir = path.join(tmp, 'rec-state')
-  const recKeyOut = spawnSync('python3', ['-I', P2P_PY, '--state', recDir, 'key'], { encoding: 'utf8' })
+  const recKeyOut = spawnSync(process.execPath, [CLI_MJS, '--state', recDir, 'key'], { encoding: 'utf8' })
   const recPubHex = recKeyOut.stdout.trim()
   const recClientKp = DHT.keyPair(crypto.randomBytes(32))
-  spawnSync('python3', ['-I', P2P_PY, '--state', recDir, 'pair', b4a.toString(recClientKp.publicKey, 'hex'), 'rec-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', recDir, 'pair', b4a.toString(recClientKp.publicKey, 'hex'), 'rec-cli'], { encoding: 'utf8' })
   const recSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', recDir, '--bootstrap', `127.0.0.1:${recPort}`], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
     P2P_PING_TIMEOUT_MS: '1200',
@@ -2446,7 +2444,7 @@ try {
 
   // Round 3 Finding #1: persistent listen() failure while bootstrap is reachable MUST back off (no hot loop)
   const failListenDir = path.join(tmp, 'faillisten-state')
-  spawnSync('python3', ['-I', P2P_PY, '--state', failListenDir, 'key'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', failListenDir, 'key'], { encoding: 'utf8' })
   const failListenCountFile = path.join(tmp, 'fail-listen-count.txt')
   const failListenHook = path.join(tmp, 'fail-listen-hook.mjs')
   const hyperdhtUrl = pathToFileURL(path.join(REPO, 'node_modules', 'hyperdht', 'index.js')).href
@@ -2484,7 +2482,7 @@ try {
 
   // 19. Non-loopback hello api_origin refused
   const nonLoopDir = path.join(tmp, 'nonloop-state')
-  spawnSync('python3', ['-I', P2P_PY, '--state', nonLoopDir, 'key'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', nonLoopDir, 'key'], { encoding: 'utf8' })
   const nlCtrl = path.join(tmp, 'nl-ctrl.json')
   const nlHermes = path.join(tmp, 'nl-hermes.mjs')
   fs.writeFileSync(nlCtrl, JSON.stringify({ mode: 'ok', apiOrigin: 'http://192.168.1.99:9119', instanceId: 'nl' }))
@@ -2507,7 +2505,7 @@ try {
 
   // 20. Unsupported tickets protocol -> status.tickets === 'unsupported'
   const unsupDir = path.join(tmp, 'unsup-state')
-  spawnSync('python3', ['-I', P2P_PY, '--state', unsupDir, 'key'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', unsupDir, 'key'], { encoding: 'utf8' })
   const usCtrl = path.join(tmp, 'us-ctrl.json')
   const usHermes = path.join(tmp, 'us-hermes.mjs')
   fs.writeFileSync(usCtrl, JSON.stringify({ mode: 'bad_proto', apiOrigin: `http://127.0.0.1:${gw1.port}` }))
@@ -2530,9 +2528,9 @@ try {
   // Round 7 Finding #3: mintWithSingleRetry honours retryable === false (unspawnable hermes binary
   // fails fast with 503 without retrying once).
   const noBinDir = path.join(tmp, 'nobin-state')
-  const noBinPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', noBinDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const noBinPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', noBinDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const noBinPubBuf = b4a.from(noBinPubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', noBinDir, 'pair', pairedHex, 'nobin-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', noBinDir, 'pair', pairedHex, 'nobin-cli'], { encoding: 'utf8' })
   const noBinTicketSock = path.join(tmp, 'nobin-tickets.sock')
   await startTicketRelay(noBinTicketSock, path.join(tmp, 'nonexistent-hermes-bin'))
   const noBinSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', noBinDir, '--bootstrap', bootstrapStr], {
@@ -2563,7 +2561,7 @@ try {
 
   // 20b. D12(c) loopback watchdog exits non-zero when api_origin stays unreachable
   const wdDir = path.join(tmp, 'wd-state')
-  spawnSync('python3', ['-I', P2P_PY, '--state', wdDir, 'key'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', wdDir, 'key'], { encoding: 'utf8' })
   const deadSrv = net.createServer()
   await new Promise(r => deadSrv.listen(0, '127.0.0.1', r))
   const deadPort = deadSrv.address().port
@@ -2609,7 +2607,7 @@ try {
     `invite.mjs golden vectors verified (${vecStats.valid} valid, ${vecStats.decodeOnlyValid} decode-only, ${vecStats.invalid} invalid)`)
 
   const invStateDir = path.join(tmp, 'inv-e2e-state')
-  const invPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', invStateDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const invPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', invStateDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const invPubBuf = b4a.from(invPubHex, 'hex')
   const invServerSeedHex = fs.readFileSync(path.join(invStateDir, 'server.seed'), 'utf8').trim()
   const invStatusPath = path.join(invStateDir, 'status.json')
@@ -2679,14 +2677,14 @@ try {
 
   const inviteSecretsToScan = [invServerSeedHex]
 
-  // 22a. Create invite #1 via lib/p2p.py; verify status.json + list show listening=true
-  const inv1Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', invStateDir, 'invite', '--label', 'inv-phone', '--ttl', '10m', '--bootstrap', bootstrapStr
+  // 22a. Create invite #1 via src/cli.mjs; verify status.json + list show listening=true
+  const inv1Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', invStateDir, 'invite', '--label', 'inv-phone', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const inv1Code = inv1Cli.stdout.trim()
   const inv1 = decodeInvite(inv1Code)
   inviteSecretsToScan.push(inv1Code, inv1.tB64u, inv1.t.toString('hex'), inv1.authB64u, inv1.authHex, inv1.listenerSeedHex)
-  ok(inv1Cli.status === 0 && inv1.s === invPubHex, 'created invite #1 via lib/p2p.py and decoded with invite.mjs')
+  ok(inv1Cli.status === 0 && inv1.s === invPubHex, 'created invite #1 via src/cli.mjs and decoded with invite.mjs')
 
   const inv1Listening = await waitFor(() => {
     const st = JSON.parse(fs.readFileSync(invStatusPath, 'utf8'))
@@ -2694,12 +2692,12 @@ try {
   }, 6000)
   ok(Boolean(inv1Listening), 'sidecar started invite #1 listener and reported listening=true in status.json')
 
-  const listPendingCli = await runCmd('python3', ['-I', P2P_PY, '--state', invStateDir, 'list', '--json'])
+  const listPendingCli = await runCmd(process.execPath, [CLI_MJS, '--state', invStateDir, 'list', '--json'])
   const listPendingDoc = JSON.parse(listPendingCli.stdout)
   ok(
     listPendingCli.status === 0 &&
     listPendingDoc.pending_invites.some(p => p.id === inv1.id && p.label === 'inv-phone' && p.listening === true),
-    'lib/p2p.py list --json shows pending invite with listening=true'
+    'src/cli.mjs list --json shows pending invite with listening=true'
   )
 
   // 22b. Bad wire inputs + wrong secret rate-limited (NOT burned!)
@@ -2790,8 +2788,8 @@ try {
     'replay of redeemed invite fails and replay device is rejected on main server')
 
   // 22e. Concurrent redemption: 3 devices race simultaneously -> exactly ONE wins!
-  const inv2Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', invStateDir, 'invite', '--label', 'race-dev', '--ttl', '10m', '--bootstrap', bootstrapStr
+  const inv2Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', invStateDir, 'invite', '--label', 'race-dev', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const inv2Code = inv2Cli.stdout.trim()
   const inv2 = decodeInvite(inv2Code)
@@ -2822,8 +2820,8 @@ try {
     'concurrent redemption winner has main-server access while all losers are rejected')
 
   // 22f. Expiry: short TTL (2s) invite expires and cannot be redeemed
-  const inv3Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', invStateDir, 'invite', '--label', 'short-ttl', '--ttl', '2s', '--bootstrap', bootstrapStr
+  const inv3Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', invStateDir, 'invite', '--label', 'short-ttl', '--ttl', '2s', '--bootstrap', bootstrapStr
   ])
   const inv3Code = inv3Cli.stdout.trim()
   const inv3 = decodeInvite(inv3Code)
@@ -2852,8 +2850,8 @@ try {
   )
 
   // 22g. Pending invite-revoke closes listener, acks, and blocks redemption
-  const inv4Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', invStateDir, 'invite', '--label', 'to-revoke', '--ttl', '10m', '--bootstrap', bootstrapStr
+  const inv4Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', invStateDir, 'invite', '--label', 'to-revoke', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const inv4Code = inv4Cli.stdout.trim()
   const inv4 = decodeInvite(inv4Code)
@@ -2862,7 +2860,7 @@ try {
     const st = JSON.parse(fs.readFileSync(invStatusPath, 'utf8'))
     return Array.isArray(st.pending_invites) && st.pending_invites.some(p => p.id === inv4.id && p.listening === true)
   }, 6000)
-  const revPendingCli = await runCmd('python3', ['-I', P2P_PY, '--state', invStateDir, 'invite-revoke', inv4.id, '--wait', '4'])
+  const revPendingCli = await runCmd(process.execPath, [CLI_MJS, '--state', invStateDir, 'invite-revoke', inv4.id, '--wait', '4'])
   const revPendingKp = DHT.keyPair(crypto.randomBytes(32))
   const revPendingDial = await redeemOverDht(
     inv4.listenerPublicKey, revPendingKp,
@@ -2881,7 +2879,7 @@ try {
   let invWsClosedAt = null
   liveInvWs.stream.on('close', () => { invWsClosedAt = Date.now() })
   const unpInvStart = Date.now()
-  const unpInvCli = await runCmd('python3', ['-I', P2P_PY, '--state', invStateDir, 'unpair', 'inv-phone', '--wait', '4'])
+  const unpInvCli = await runCmd(process.execPath, [CLI_MJS, '--state', invStateDir, 'unpair', 'inv-phone', '--wait', '4'])
   await waitFor(() => invWsClosedAt !== null, 4000)
   ok(
     unpInvCli.status === 0 &&
@@ -2893,7 +2891,7 @@ try {
   )
 
   // Re-pair via manual pair <key> removes from revoked.txt and restores access
-  const rePairCli = await runCmd('python3', ['-I', P2P_PY, '--state', invStateDir, 'pair', invDevHex, 'inv-phone-restored'])
+  const rePairCli = await runCmd(process.execPath, [CLI_MJS, '--state', invStateDir, 'pair', invDevHex, 'inv-phone-restored'])
   await waitFor(() => {
     const st = JSON.parse(fs.readFileSync(invStatusPath, 'utf8'))
     return st.paired === 2
@@ -2912,7 +2910,7 @@ try {
   ok(raceWinnerWs.status === 101, 'opened live WS for raceWinnerKp before invite-revoke')
   let raceWsClosedAt = null
   raceWinnerWs.stream.on('close', () => { raceWsClosedAt = Date.now() })
-  const irRedCli = await runCmd('python3', ['-I', P2P_PY, '--state', invStateDir, 'invite-revoke', inv2.id, '--wait', '4'])
+  const irRedCli = await runCmd(process.execPath, [CLI_MJS, '--state', invStateDir, 'invite-revoke', inv2.id, '--wait', '4'])
   await waitFor(() => raceWsClosedAt !== null, 4000)
   ok(
     irRedCli.status === 0 &&
@@ -3016,8 +3014,8 @@ try {
   )
 
   // Finding 3: Stranger DoS (25+ bad attempts from fresh keys + held silent idle streams) cannot block legitimate redemption
-  const f3Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', invStateDir, 'invite', '--label', 'dos-survivor', '--ttl', '10m', '--bootstrap', bootstrapStr
+  const f3Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', invStateDir, 'invite', '--label', 'dos-survivor', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const f3Code = f3Cli.stdout.trim()
   const f3 = decodeInvite(f3Code)
@@ -3064,8 +3062,8 @@ try {
 
   // Finding 2 (c) & 2 (b, poll-tick): corrupt redeemed/ must NOT start listeners for already-redeemed crash-leftovers
   // and must close existing invite listeners; missing allow.txt must close invite listeners and recover cleanly
-  const f2cCli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', invStateDir, 'invite', '--label', 'f2c-pending', '--ttl', '10m', '--bootstrap', bootstrapStr
+  const f2cCli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', invStateDir, 'invite', '--label', 'f2c-pending', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const f2c = decodeInvite(f2cCli.stdout.trim())
   await waitFor(() => {
@@ -3156,15 +3154,15 @@ try {
 
   // Finding 2 (a) & (b) inside a long poll window: synchronous auth re-read right before commit!
   const f2Dir = path.join(tmp, 'f2-longpoll-state')
-  const f2PubHex = spawnSync('python3', ['-I', P2P_PY, '--state', f2Dir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const f2PubHex = spawnSync(process.execPath, [CLI_MJS, '--state', f2Dir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const f2PubBuf = b4a.from(f2PubHex, 'hex')
   const f2StatusPath = path.join(f2Dir, 'status.json')
-  const f2Inv1Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', f2Dir, 'invite', '--label', 'f2-rev-window', '--ttl', '10m', '--bootstrap', bootstrapStr
+  const f2Inv1Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', f2Dir, 'invite', '--label', 'f2-rev-window', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const f2Inv1 = decodeInvite(f2Inv1Cli.stdout.trim())
-  const f2Inv2Cli = await runCmd('python3', [
-    '-I', P2P_PY, '--state', f2Dir, 'invite', '--label', 'f2-allow-window', '--ttl', '10m', '--bootstrap', bootstrapStr
+  const f2Inv2Cli = await runCmd(process.execPath, [
+    CLI_MJS, '--state', f2Dir, 'invite', '--label', 'f2-allow-window', '--ttl', '10m', '--bootstrap', bootstrapStr
   ])
   const f2Inv2 = decodeInvite(f2Inv2Cli.stdout.trim())
 
@@ -3315,21 +3313,21 @@ try {
     )
 
     const relStateDir = path.join(tmp, 'rel-state')
-    const relPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', relStateDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+    const relPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', relStateDir, 'key'], { encoding: 'utf8' }).stdout.trim()
     const relPubBuf = b4a.from(relPubHex, 'hex')
     const relStatusPath = path.join(relStateDir, 'status.json')
 
-    const relInvOk = decodeInvite((await runCmd('python3', [
-      '-I', P2P_PY, '--state', relStateDir, 'invite', '--label', 'relayed-phone', '--ttl', '10m', '--bootstrap', bootstrapStr
+    const relInvOk = decodeInvite((await runCmd(process.execPath, [
+      CLI_MJS, '--state', relStateDir, 'invite', '--label', 'relayed-phone', '--ttl', '10m', '--bootstrap', bootstrapStr
     ])).stdout.trim())
-    const relInvExp = decodeInvite((await runCmd('python3', [
-      '-I', P2P_PY, '--state', relStateDir, 'invite', '--label', 'relayed-exp', '--ttl', '8s', '--bootstrap', bootstrapStr
+    const relInvExp = decodeInvite((await runCmd(process.execPath, [
+      CLI_MJS, '--state', relStateDir, 'invite', '--label', 'relayed-exp', '--ttl', '8s', '--bootstrap', bootstrapStr
     ])).stdout.trim())
-    const relInvUsed = decodeInvite((await runCmd('python3', [
-      '-I', P2P_PY, '--state', relStateDir, 'invite', '--label', 'relayed-used', '--ttl', '10m', '--bootstrap', bootstrapStr
+    const relInvUsed = decodeInvite((await runCmd(process.execPath, [
+      CLI_MJS, '--state', relStateDir, 'invite', '--label', 'relayed-used', '--ttl', '10m', '--bootstrap', bootstrapStr
     ])).stdout.trim())
-    const relInvListenRace = decodeInvite((await runCmd('python3', [
-      '-I', P2P_PY, '--state', relStateDir, 'invite', '--label', 'relayed-listen-race', '--ttl', '10m', '--bootstrap', bootstrapStr
+    const relInvListenRace = decodeInvite((await runCmd(process.execPath, [
+      CLI_MJS, '--state', relStateDir, 'invite', '--label', 'relayed-listen-race', '--ttl', '10m', '--bootstrap', bootstrapStr
     ])).stdout.trim())
 
     const relSrv = spawnManaged(
@@ -3591,7 +3589,7 @@ try {
   //   (a) 10 streams held open simultaneously after each sent "\n" / bad JSON -> legit still gets {ok:true} + REST 200 (10/10 runs)
   //   (b) Burst of 14 fast idle opens -> legit still gets {ok:true} + REST 200 (10/10 runs)
   const r2DosDir = path.join(tmp, 'r2-dos-state')
-  const r2DosPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', r2DosDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const r2DosPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', r2DosDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const r2DosPubBuf = b4a.from(r2DosPubHex, 'hex')
   const r2DosStatusPath = path.join(r2DosDir, 'status.json')
   const r2DosSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', r2DosDir, '--bootstrap', bootstrapStr], {
@@ -3609,8 +3607,8 @@ try {
   }, 10000)
 
   async function mkListeningDosInvite (label) {
-    const cli = await runCmd('python3', [
-      '-I', P2P_PY, '--state', r2DosDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
+    const cli = await runCmd(process.execPath, [
+      CLI_MJS, '--state', r2DosDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
     ])
     const dec = decodeInvite(cli.stdout.trim())
     const ready = await waitFor(() => {
@@ -3876,7 +3874,7 @@ try {
   // driving real evictions while legit waits 220ms before sending -> priority (1) evicts replied
   // worker streams, NOT legit (reverts to failure under FIFO drop-oldest).
   const r3FloodDir = path.join(tmp, 'r3-flood-state')
-  const r3FloodPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', r3FloodDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const r3FloodPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', r3FloodDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const r3FloodPubBuf = b4a.from(r3FloodPubHex, 'hex')
   const r3FloodStatusPath = path.join(r3FloodDir, 'status.json')
   const r3FloodSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', r3FloodDir, '--bootstrap', bootstrapStr], {
@@ -3896,8 +3894,8 @@ try {
   let r3f2cPassed = 0
   const r3f2cFails = []
   for (let round = 0; round < 10; round++) {
-    const cli = await runCmd('python3', [
-      '-I', P2P_PY, '--state', r3FloodDir, 'invite', '--label', `r3f2c-${round}`, '--ttl', '10m', '--bootstrap', bootstrapStr
+    const cli = await runCmd(process.execPath, [
+      CLI_MJS, '--state', r3FloodDir, 'invite', '--label', `r3f2c-${round}`, '--ttl', '10m', '--bootstrap', bootstrapStr
     ])
     const inv = decodeInvite(cli.stdout.trim())
     const invReady = await waitFor(() => {
@@ -4003,7 +4001,7 @@ try {
   //   (2) oldest stream from the newcomer's peer key anywhere (preferring entry on ties),
   //   (3) oldest stream on the invite with the most evictable streams (ties -> entry, then oldest).
   const deltaIsoDir = path.join(tmp, 'delta-iso-state')
-  const deltaIsoPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', deltaIsoDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const deltaIsoPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', deltaIsoDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const deltaIsoPubBuf = b4a.from(deltaIsoPubHex, 'hex')
   const deltaIsoStatusPath = path.join(deltaIsoDir, 'status.json')
   const deltaIsoSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', deltaIsoDir, '--bootstrap', bootstrapStr], {
@@ -4022,8 +4020,8 @@ try {
   }, 10000)
 
   const mkIsoInvite = async (label) => {
-    const cli = await runCmd('python3', [
-      '-I', P2P_PY, '--state', deltaIsoDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
+    const cli = await runCmd(process.execPath, [
+      CLI_MJS, '--state', deltaIsoDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
     ])
     const inv = decodeInvite(cli.stdout.trim())
     const ready = await waitFor(() => {
@@ -4316,7 +4314,7 @@ try {
   // 8 saturated idle hog invites (8x16=128) + 1 stray on A -> fails 0/5 under 60e11db own-invite-first,
   // passes 5/5 under fair global eviction (most-loaded hog invite evicted instead of lone legit on A).
   const deltaDefDir = path.join(tmp, 'delta-def-state')
-  const deltaDefPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', deltaDefDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const deltaDefPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', deltaDefDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const deltaDefPubBuf = b4a.from(deltaDefPubHex, 'hex')
   const deltaDefStatusPath = path.join(deltaDefDir, 'status.json')
   const deltaDefSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', deltaDefDir, '--bootstrap', bootstrapStr], {
@@ -4333,8 +4331,8 @@ try {
   }, 10000)
 
   const mkDefInvite = async (label) => {
-    const cli = await runCmd('python3', [
-      '-I', P2P_PY, '--state', deltaDefDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
+    const cli = await runCmd(process.execPath, [
+      CLI_MJS, '--state', deltaDefDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
     ])
     const inv = decodeInvite(cli.stdout.trim())
     const ready = await waitFor(() => {
@@ -4441,7 +4439,7 @@ try {
     `}\n`
   )
   const deltaOkDir = path.join(tmp, 'delta-ok-state')
-  const deltaOkPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', deltaOkDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const deltaOkPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', deltaOkDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const deltaOkPubBuf = b4a.from(deltaOkPubHex, 'hex')
   const deltaOkStatusPath = path.join(deltaOkDir, 'status.json')
   const deltaOkSrv = spawnManaged(
@@ -4465,8 +4463,8 @@ try {
   }, 10000)
 
   const mkOkFlushInvite = async (label) => {
-    const cli = await runCmd('python3', [
-      '-I', P2P_PY, '--state', deltaOkDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
+    const cli = await runCmd(process.execPath, [
+      CLI_MJS, '--state', deltaOkDir, 'invite', '--label', label, '--ttl', '10m', '--bootstrap', bootstrapStr
     ])
     const inv = decodeInvite(cli.stdout.trim())
     const ready = await waitFor(() => {
@@ -4568,9 +4566,9 @@ try {
   // ---------- Socket ticketer client & relay tests (Plan B: split trust domains) ----------
   console.log('\n== socket ticketer client & relay resilience (reconnect, malformed, oversized, slow, unsupported)')
   const sockTestDir = path.join(tmp, 'sock-ticketer-state')
-  const sockTestPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', sockTestDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const sockTestPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', sockTestDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const sockTestPubBuf = b4a.from(sockTestPubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', sockTestDir, 'pair', pairedHex, 'sock-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', sockTestDir, 'pair', pairedHex, 'sock-cli'], { encoding: 'utf8' })
   const sockTestStatus = path.join(sockTestDir, 'status.json')
 
   // S1. Relay restart / automatic reconnect on same Unix socket
@@ -4610,7 +4608,7 @@ try {
 
   // S2. Unsupported `missing_cmd` stderr relayed by ticket-relay.mjs -> status.tickets === 'unsupported'
   const missCmdDir = path.join(tmp, 'misscmd-state')
-  spawnSync('python3', ['-I', P2P_PY, '--state', missCmdDir, 'key'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', missCmdDir, 'key'], { encoding: 'utf8' })
   const mcCtrl = path.join(tmp, 'mc-ctrl.json')
   const mcHermes = path.join(tmp, 'mc-hermes.mjs')
   fs.writeFileSync(mcCtrl, JSON.stringify({ mode: 'missing_cmd', apiOrigin: `http://127.0.0.1:${gw2.port}` }))
@@ -4634,9 +4632,9 @@ try {
 
   // S3. Untrusted Unix socket fuzzing: malformed JSON (pre-hello + post-hello), oversized line (> cap), and slow/silent peer
   const fuzzDir = path.join(tmp, 'fuzz-ticketer-state')
-  const fuzzPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', fuzzDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const fuzzPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', fuzzDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const fuzzPubBuf = b4a.from(fuzzPubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', fuzzDir, 'pair', pairedHex, 'fuzz-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', fuzzDir, 'pair', pairedHex, 'fuzz-cli'], { encoding: 'utf8' })
   const fuzzStatus = path.join(fuzzDir, 'status.json')
   const fuzzSock = path.join(tmp, 'fuzz-tickets.sock')
   const validHelloLine = JSON.stringify({ type: 'hello', protocol: 1, endpoint: { api_origin: `http://127.0.0.1:${gw2.port}`, instance_id: 'fuzz' } }) + '\n'
@@ -4740,9 +4738,9 @@ try {
 
   // S4. Missing Unix socket fails fast with 503 (retryable=false) without retrying synchronously
   const noSockDir = path.join(tmp, 'nosock-state')
-  const noSockPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', noSockDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const noSockPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', noSockDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const noSockPubBuf = b4a.from(noSockPubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', noSockDir, 'pair', pairedHex, 'nosock-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', noSockDir, 'pair', pairedHex, 'nosock-cli'], { encoding: 'utf8' })
   const noSockSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', noSockDir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: path.join(tmp, 'does-not-exist-tickets.sock'),
     P2P_HOST: '127.0.0.1',
@@ -4767,13 +4765,13 @@ try {
   // ---------- Pre-auth stream pool (C1 / 4a) ----------
   console.log('\n== pre-auth stream pool (C1 / 4a) & client.mjs local bearer token (C2 / 3)')
   const preDir = path.join(tmp, 'preauth-state')
-  const prePubHex = spawnSync('python3', ['-I', P2P_PY, '--state', preDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const prePubHex = spawnSync(process.execPath, [CLI_MJS, '--state', preDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const prePubBuf = b4a.from(prePubHex, 'hex')
   const preRevKp = DHT.keyPair(crypto.randomBytes(32))
   const preRevHex = b4a.toString(preRevKp.publicKey, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', preDir, 'pair', pairedHex, 'pre-cli'], { encoding: 'utf8' })
-  spawnSync('python3', ['-I', P2P_PY, '--state', preDir, 'pair', bridgePubHex, 'pre-bridge'], { encoding: 'utf8' })
-  spawnSync('python3', ['-I', P2P_PY, '--state', preDir, 'pair', preRevHex, 'pre-rev'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', preDir, 'pair', pairedHex, 'pre-cli'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', preDir, 'pair', bridgePubHex, 'pre-bridge'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', preDir, 'pair', preRevHex, 'pre-rev'], { encoding: 'utf8' })
   const preStatusPath = path.join(preDir, 'status.json')
   const preSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', preDir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
@@ -4818,12 +4816,12 @@ try {
   // C1.2: Per-peer & global pre-auth pool caps tested with a LONG (30s) first-byte deadline
   // so deadline expiry cannot mask a broken cap (review 9a + nit 12).
   const capDir = path.join(tmp, 'preauth-cap-state')
-  const capPubHex = spawnSync('python3', ['-I', P2P_PY, '--state', capDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const capPubHex = spawnSync(process.execPath, [CLI_MJS, '--state', capDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const capPubBuf = b4a.from(capPubHex, 'hex')
   const capPeer2Kp = DHT.keyPair(crypto.randomBytes(32))
   const capPeer2Hex = b4a.toString(capPeer2Kp.publicKey, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', capDir, 'pair', pairedHex, 'cap-peer1'], { encoding: 'utf8' })
-  spawnSync('python3', ['-I', P2P_PY, '--state', capDir, 'pair', capPeer2Hex, 'cap-peer2'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', capDir, 'pair', pairedHex, 'cap-peer1'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', capDir, 'pair', capPeer2Hex, 'cap-peer2'], { encoding: 'utf8' })
   const capStatusPath = path.join(capDir, 'status.json')
   const capSrv = spawnManaged(process.execPath, [SERVER_MJS, '--state', capDir, '--bootstrap', bootstrapStr], {
     HERMES_P2P_TICKET_SOCK: mainTicketSock,
@@ -4944,7 +4942,7 @@ try {
   })
   let revPreClosed = revPreSock.destroyed
   revPreSock.once('close', () => { revPreClosed = true })
-  await runCmd('python3', ['-I', P2P_PY, '--state', preDir, 'unpair', 'pre-rev', '--wait', '3'])
+  await runCmd(process.execPath, [CLI_MJS, '--state', preDir, 'unpair', 'pre-rev', '--wait', '3'])
   const revPreClosedOk = await waitFor(() => revPreClosed, 2000)
   ok(Boolean(revPreClosedOk), 'C1: unpair revokes and closes silent streams waiting in pre-auth pool')
 
@@ -5500,9 +5498,9 @@ try {
   // tickets (space, comma, tab, >512 chars) on BOTH REST and WS must return 502 cleanly without reaching gw2
   // or crashing server.mjs; subsequent valid REST & WS tickets succeed.
   const rogueDir = path.join(tmp, 'rogue-ticketer-state')
-  const roguePubHex = spawnSync('python3', ['-I', P2P_PY, '--state', rogueDir, 'key'], { encoding: 'utf8' }).stdout.trim()
+  const roguePubHex = spawnSync(process.execPath, [CLI_MJS, '--state', rogueDir, 'key'], { encoding: 'utf8' }).stdout.trim()
   const roguePubBuf = b4a.from(roguePubHex, 'hex')
-  spawnSync('python3', ['-I', P2P_PY, '--state', rogueDir, 'pair', pairedHex, 'rogue-client'], { encoding: 'utf8' })
+  spawnSync(process.execPath, [CLI_MJS, '--state', rogueDir, 'pair', pairedHex, 'rogue-client'], { encoding: 'utf8' })
   const rogueSockPath = path.join(tmp, 'rogue-ticketer.sock')
   const rogueQueue = [
     // REST bad tickets: control chars, >0xFF, AND Node-header-valid TICKET_RE violations
