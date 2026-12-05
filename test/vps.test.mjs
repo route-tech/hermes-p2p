@@ -15,6 +15,10 @@ const UNIT_KH = path.join(REPO, 'deploy', 'systemd', 'hermes-p2p@.service')
 const UNIT_TK = path.join(REPO, 'deploy', 'systemd', 'hermes-p2p-ticketer@.service')
 const TMPFILES_TMPL = path.join(REPO, 'deploy', 'systemd', 'hermes-p2p.tmpfiles.conf')
 
+function testPath (prefixDir) {
+  return `${prefixDir}:${process.env.PATH || '/usr/local/bin:/usr/bin:/bin'}`
+}
+
 function makeTestReleaseTarball (dir, version, arch, { smokeFail = false, evilSymlink = false } = {}) {
   const stage = path.join(dir, `stage-${version}-${evilSymlink ? 'evil' : 'ok'}`)
   fs.mkdirSync(path.join(stage, 'src'), { recursive: true })
@@ -257,6 +261,7 @@ test('systemd template units enforce D10 hardening invariants (no EnvironmentFil
   assert.match(tk, /^NoNewPrivileges=yes$/m)
   assert.match(tk, /^UMask=0077$/m)
   assert.match(tk, /^RestrictAddressFamilies=AF_UNIX$/m)
+  assert.ok(!/^EnvironmentFile=/m.test(tk), 'ticketer unit must NOT use EnvironmentFile= which overrides escaped drop-in Environment=')
   assert.ok(!/^PrivateTmp=/m.test(tk))
   assert.ok(!/^ProtectHome=/m.test(tk))
   assert.ok(!/^SupplementaryGroups=/m.test(tk))
@@ -312,7 +317,7 @@ test('VPS fake-root install on STOCK Hermes (quoted ExecStart + running /proc de
     fs.writeFileSync(path.join(fakeProc, '6666', 'environ'), '')
 
     const env = cleanTestEnv({
-      PATH: `${vps.stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      PATH: testPath(vps.stubBin),
       HERMES_P2P_TEST_EUID: '0',
       HERMES_P2P_TEST_ARCH: 'x86_64',
       HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
@@ -422,7 +427,7 @@ test('VPS safety gates: stale dead socket fails connect check, python -m proc de
     fs.writeFileSync(path.join(fakeProc, '4242', 'environ'), `HERMES_HOME=${hermesHome}\0OPENAI_API_KEY=SUPER_SECRET_PROC_ENV_777\0`)
 
     const env = cleanTestEnv({
-      PATH: `${vps.stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      PATH: testPath(vps.stubBin),
       HERMES_P2P_TEST_EUID: '0',
       HERMES_P2P_TEST_ARCH: 'x86_64',
       HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
@@ -486,6 +491,328 @@ test('VPS safety gates: stale dead socket fails connect check, python -m proc de
     ], { encoding: 'utf8', env })
     assert.equal(rMulti.status, 2)
     assert.match(rMulti.stderr, /multiple Hermes gateway candidates/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('VPS custom --prefix lifecycle (reconcile/upgrade/rollback swap), hardened umask 027, launcher -I -c detection, and no-CTTY TIOCSTI defense', () => {
+  // 1. Static grep audit: every runuser call site in install.sh MUST go through run_as_user_no_ctty()!
+  const installSrc = fs.readFileSync(INSTALL_SH, 'utf8')
+  const runuserLines = installSrc.split('\n').map((l, i) => ({ line: i + 1, text: l }))
+    .filter(x => x.text.includes('RUNUSER_BIN') && !x.text.trim().startsWith('#'))
+  const helperStart = installSrc.indexOf('run_as_user_no_ctty() {')
+  const helperEnd = installSrc.indexOf('\nresolve_persisted_prefix() {', helperStart)
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'run_as_user_no_ctty helper must exist')
+  const helperBody = installSrc.slice(helperStart, helperEnd)
+  assert.ok(helperBody.includes('"$SETSID_BIN"'), 'run_as_user_no_ctty must use setsid')
+  assert.ok(helperBody.includes('</dev/null'), 'run_as_user_no_ctty must redirect stdin from /dev/null')
+  assert.ok(helperBody.includes('"$RUNUSER_BIN" -u "$_target_user" -- env -i'), 'run_as_user_no_ctty must use runuser -- env -i')
+  for (const hit of runuserLines) {
+    const isPreflight = hit.text.includes('RUNUSER_BIN=') || hit.text.includes('[ -z "$RUNUSER_BIN" ]') || hit.text.includes('HERMES_P2P_RUNUSER_BIN')
+    const isInHelper = helperBody.includes(hit.text)
+    assert.ok(isPreflight || isInHelper, `unexpected direct RUNUSER_BIN use outside run_as_user_no_ctty at install.sh:${hit.line}: ${hit.text}`)
+  }
+
+  const tmp = mkTempDir('p2p-vps-r2-')
+  try {
+    const rel1 = makeTestReleaseTarball(tmp, '1.0.0-rc.1', 'amd64')
+    const rel2 = makeTestReleaseTarball(tmp, '1.0.0-rc.2', 'amd64')
+    const gwHome = path.join(tmp, 'dana-home')
+    const hermesHome = path.join(gwHome, '.hermes')
+    const fakeRepo = path.join(tmp, 'hermes-checkout')
+    fs.mkdirSync(hermesHome, { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.join(fakeRepo, '.hermes', 'bin'), { recursive: true, mode: 0o755 })
+
+    const vps = makeFakeVpsEnv(tmp, {
+      users: { dana: { uid: 1004, home: gwHome } }
+    })
+
+    // Gateway binary under repo/.hermes/bin/hermes that ASSERTS IT HAS NO CONTROLLING TERMINAL AND NO TTY FDS!
+    const ttyMarker = path.join(tmp, 'tty-check.txt')
+    const launcherHermes = path.join(fakeRepo, '.hermes', 'bin', 'hermes')
+    fs.writeFileSync(launcherHermes, `#!/bin/sh
+if [ "$1" = "gateway" ] && [ "$2" = "tickets" ] && [ "$3" = "--probe" ]; then
+  if [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; then
+    echo "HAS_TTY_FD" > ${JSON.stringify(ttyMarker)}
+    exit 91
+  fi
+  if (exec </dev/tty) 2>/dev/null; then
+    echo "HAS_CTTY" > ${JSON.stringify(ttyMarker)}
+    exit 92
+  fi
+  echo "NO_CTTY_AND_NO_TTY_FDS" > ${JSON.stringify(ttyMarker)}
+  printf '{"protocol":1}\\n'
+  exit 0
+fi
+exit 1
+`, { mode: 0o755 })
+    fs.chmodSync(launcherHermes, 0o755)
+
+    // Seed /proc with upstream _launchers.py `python3 -I -c "... sys.path.insert(0, '<repo>') ... import hermes_bootstrap ..." gateway run`!
+    const fakeProc = path.join(tmp, 'proc')
+    fs.mkdirSync(path.join(fakeProc, '7777'), { recursive: true })
+    const bootstrapCode = `import os, sys, runpy; sys.path.insert(0, '${fakeRepo}'); import hermes_bootstrap; runpy.run_module('hermes_cli.main', run_name='__main__')`
+    fs.writeFileSync(
+      path.join(fakeProc, '7777', 'cmdline'),
+      `/usr/bin/python3\0-I\0-c\0${bootstrapCode}\0gateway\0run\0`
+    )
+    fs.writeFileSync(path.join(fakeProc, '7777', 'status'), 'Name:\tpython3\nUid:\t1004\t1004\t1004\t1004\n')
+    fs.writeFileSync(path.join(fakeProc, '7777', 'environ'), `HERMES_HOME=${hermesHome}\0`)
+
+    const env = cleanTestEnv({
+      PATH: testPath(vps.stubBin),
+      HERMES_P2P_TEST_EUID: '0',
+      HERMES_P2P_TEST_ARCH: 'x86_64',
+      HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
+      HERMES_P2P_SKIP_ELF_CHECK: '1',
+      HERMES_P2P_PROC_DIR: fakeProc
+    })
+
+    // 2. Run install.sh INSIDE A REAL PTY (via python3 pty.fork) with hardened `umask 027` AND custom `--prefix /srv/custom`!
+    const pyBin = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3'
+    const ptyRunner = `
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.umask(0o027)
+    os.execvp("sh", ["sh"] + sys.argv[1:])
+out = bytearray()
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+        if not chunk: break
+        out.extend(chunk)
+    except OSError:
+        break
+_, status = os.waitpid(pid, 0)
+os.close(fd)
+sys.stdout.buffer.write(out)
+sys.exit(os.waitstatus_to_exitcode(status))
+`
+    const rPtyInst = spawnSync(pyBin, [
+      '-c', ptyRunner,
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'cust1', '--prefix', '/srv/custom',
+      '--version', '1.0.0-rc.1', '--tarball', rel1.tarPath, '--sha256sums', rel1.sumsPath,
+      '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rPtyInst.status, 0, rPtyInst.stdout + rPtyInst.stderr)
+    assert.equal(fs.readFileSync(ttyMarker, 'utf8').trim(), 'NO_CTTY_AND_NO_TTY_FDS', 'gateway binary must NEVER receive controlling terminal or tty fds')
+
+    // Hardened umask 027 must be normalized to 022 so release prefix is 0755 (world-traversable for nobody/keyholder)
+    const customPrefixDir = path.join(vps.fakeRoot, 'srv', 'custom')
+    assert.equal(fs.lstatSync(customPrefixDir).mode & 0o777, 0o755)
+    assert.equal(fs.lstatSync(path.join(customPrefixDir, 'releases', '1.0.0-rc.1')).mode & 0o777, 0o755)
+
+    // 3. Lifecycle commands WITHOUT passing --prefix MUST honor persisted INSTALL_PREFIX=/srv/custom!
+    const installedBin = path.join(vps.fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
+    const rRec = spawnSync(installedBin, ['--instance', 'cust1', 'reconcile', '--root', vps.fakeRoot], { encoding: 'utf8', env })
+    assert.equal(rRec.status, 0, rRec.stdout + rRec.stderr)
+    assert.match(rRec.stderr, /Reconciled systemd units/)
+    assert.ok(fs.readFileSync(path.join(vps.fakeRoot, 'etc', 'systemd', 'system', 'hermes-p2p@.service'), 'utf8').includes('/srv/custom/current/node/bin/node'))
+
+    // Upgrade without --version or --tarball on same version -> exit 2 (no silent reinstall!)
+    const rNoopUpg = spawnSync(installedBin, ['--instance', 'cust1', 'upgrade', '--root', vps.fakeRoot], { encoding: 'utf8', env })
+    assert.equal(rNoopUpg.status, 2)
+    assert.match(rNoopUpg.stderr, /already running release/)
+
+    // Upgrade to 1.0.0-rc.2 WITHOUT --prefix -> installs into /srv/custom/releases/1.0.0-rc.2!
+    const rUpg = spawnSync(installedBin, [
+      '--instance', 'cust1', 'upgrade', '--version', '1.0.0-rc.2',
+      '--tarball', rel2.tarPath, '--sha256sums', rel2.sumsPath, '--root', vps.fakeRoot
+    ], { encoding: 'utf8', env })
+    assert.equal(rUpg.status, 0, rUpg.stdout + rUpg.stderr)
+    assert.ok(fs.readlinkSync(path.join(customPrefixDir, 'current')).endsWith('/srv/custom/releases/1.0.0-rc.2'))
+    assert.ok(fs.readlinkSync(path.join(customPrefixDir, 'previous')).endsWith('/srv/custom/releases/1.0.0-rc.1'))
+    assert.equal(fs.existsSync(path.join(vps.fakeRoot, 'opt', 'hermes-p2p')), false, 'must NEVER touch /opt/hermes-p2p for custom-prefix install')
+
+    // First rollback -> back to 1.0.0-rc.1 AND swaps `previous` to 1.0.0-rc.2!
+    const rRb1 = spawnSync(installedBin, ['--instance', 'cust1', 'rollback', '--root', vps.fakeRoot], { encoding: 'utf8', env })
+    assert.equal(rRb1.status, 0, rRb1.stdout + rRb1.stderr)
+    assert.ok(fs.readlinkSync(path.join(customPrefixDir, 'current')).endsWith('/srv/custom/releases/1.0.0-rc.1'))
+    assert.ok(fs.readlinkSync(path.join(customPrefixDir, 'previous')).endsWith('/srv/custom/releases/1.0.0-rc.2'))
+
+    // Second rollback -> cleanly toggles back to 1.0.0-rc.2!
+    const rRb2 = spawnSync(installedBin, ['--instance', 'cust1', 'rollback', '--root', vps.fakeRoot], { encoding: 'utf8', env })
+    assert.equal(rRb2.status, 0, rRb2.stdout + rRb2.stderr)
+    assert.ok(fs.readlinkSync(path.join(customPrefixDir, 'current')).endsWith('/srv/custom/releases/1.0.0-rc.2'))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('real scripts/build-tarball.sh artifact (including npm .bin symlinks) passes install.sh validation & fake-root install; escaping symlinks, traversal, corrupt tar, and awk errors fail closed', () => {
+  const tmp = mkTempDir('p2p-real-tarball-')
+  try {
+    // 1. Build a local fake Node tarball with the exact official Node layout (bin/node + LICENSE)
+    const nodeVer = '26.12.1'
+    const nodeBase = `node-v${nodeVer}-linux-x64`
+    const fakeNodeStage = path.join(tmp, 'node-src', nodeBase)
+    fs.mkdirSync(path.join(fakeNodeStage, 'bin'), { recursive: true })
+    fs.writeFileSync(path.join(fakeNodeStage, 'bin', 'node'), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 })
+    fs.chmodSync(path.join(fakeNodeStage, 'bin', 'node'), 0o755)
+    fs.writeFileSync(path.join(fakeNodeStage, 'LICENSE'), 'Node.js Fake Test License\n', { mode: 0o644 })
+
+    const nodeTarName = `${nodeBase}.tar.xz`
+    const nodeTarPath = path.join(tmp, nodeTarName)
+    assert.equal(spawnSync('tar', ['-cJf', nodeTarPath, '-C', path.join(tmp, 'node-src'), nodeBase]).status, 0)
+    const nodeSha = crypto.createHash('sha256').update(fs.readFileSync(nodeTarPath)).digest('hex')
+    const nodeSumsPath = path.join(tmp, 'NODE_SHASUMS256.txt')
+    fs.writeFileSync(nodeSumsPath, `${nodeSha}  ${nodeTarName}\n`)
+    const nodeSigPath = path.join(tmp, 'NODE_SHASUMS256.txt.sig')
+    fs.writeFileSync(nodeSigPath, 'FAKE-DETACHED-SIG\n')
+
+    // Read first real vendored fingerprint from scripts/node-release-keys/FINGERPRINTS
+    const firstFpr = fs.readFileSync(path.join(REPO, 'scripts', 'node-release-keys', 'FINGERPRINTS'), 'utf8')
+      .split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('#'))
+    assert.match(firstFpr, /^[0-9A-F]{40}$/)
+
+    // Stub ONLY curl (serving our local fake Node tarball + sums + sig) and gpg (emitting VALIDSIG for firstFpr)
+    const buildStubBin = path.join(tmp, 'build-stub-bin')
+    fs.mkdirSync(buildStubBin, { recursive: true })
+    fs.writeFileSync(path.join(buildStubBin, 'curl'), `#!/usr/bin/env node
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+const out = args[args.indexOf('-o') + 1]
+const url = args.find(a => a.startsWith('https://'))
+if (url.endsWith('/SHASUMS256.txt')) fs.copyFileSync(${JSON.stringify(nodeSumsPath)}, out)
+else if (url.endsWith('/SHASUMS256.txt.sig')) fs.copyFileSync(${JSON.stringify(nodeSigPath)}, out)
+else if (url.endsWith(${JSON.stringify('/' + nodeTarName)})) fs.copyFileSync(${JSON.stringify(nodeTarPath)}, out)
+else { console.error('unexpected curl url: ' + url); process.exit(22) }
+`, { mode: 0o755 })
+    fs.chmodSync(path.join(buildStubBin, 'curl'), 0o755)
+    fs.writeFileSync(path.join(buildStubBin, 'gpg'), `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--verify" ]; then
+    printf '[GNUPG:] VALIDSIG %s 2026-12-05 1796400000 0 4 0 1 10 00 %s\\n' ${JSON.stringify(firstFpr)} ${JSON.stringify(firstFpr)}
+    exit 0
+  fi
+done
+exit 0
+`, { mode: 0o755 })
+    fs.chmodSync(path.join(buildStubBin, 'gpg'), 0o755)
+
+    // Pre-seed npm offline cache OR copy repo node_modules? Wait: let real npm ci --omit=dev --ignore-scripts run
+    // (using --offline if cache is present, otherwise normal npm ci).
+    const outDir = path.join(tmp, 'dist')
+    const rBuild = spawnSync('sh', [
+      path.join(REPO, 'scripts', 'build-tarball.sh'),
+      '--version', '1.0.0-rc.1',
+      '--arch', 'amd64',
+      '--node-version', nodeVer,
+      '--out-dir', outDir
+    ], {
+      encoding: 'utf8',
+      env: cleanTestEnv({
+        PATH: `${buildStubBin}:/usr/local/bin:/usr/bin:/bin`,
+        HOME: process.env.HOME || tmp
+      }),
+      timeout: 60000
+    })
+    assert.equal(rBuild.status, 0, rBuild.stdout + rBuild.stderr)
+
+    const builtTarName = 'hermes-p2p-v1.0.0-linux-amd64.tar.gz'.replace('1.0.0', '1.0.0-rc.1')
+    const builtTar = path.join(outDir, builtTarName)
+    assert.ok(fs.existsSync(builtTar), 'build-tarball.sh must produce tarball')
+
+    // Confirm the real built tarball actually contains npm's normal relative .bin symlink!
+    const builtList = spawnSync('tar', ['-tzvf', builtTar], { encoding: 'utf8' }).stdout
+    assert.match(builtList, /node_modules\/\.bin\/hyperdht -> \.\.\/hyperdht\/bin\.js/, 'real build must contain npm .bin relative symlink')
+
+    const builtSha = crypto.createHash('sha256').update(fs.readFileSync(builtTar)).digest('hex')
+    const builtSums = path.join(outDir, 'SHA256SUMS')
+    fs.writeFileSync(builtSums, `${builtSha}  ${builtTarName}\n`)
+
+    // 2. Run REAL install.sh validation + fake-root install on that exact built tarball!
+    const gwHome = path.join(tmp, 'eve-home')
+    const hermesHome = path.join(gwHome, '.hermes')
+    fs.mkdirSync(hermesHome, { recursive: true, mode: 0o700 })
+    const vps = makeFakeVpsEnv(tmp, { users: { eve: { uid: 1005, home: gwHome } } })
+    const instEnv = cleanTestEnv({
+      PATH: testPath(vps.stubBin),
+      HERMES_P2P_TEST_EUID: '0',
+      HERMES_P2P_TEST_ARCH: 'x86_64',
+      HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
+      HERMES_P2P_SKIP_ELF_CHECK: '1'
+    })
+
+    const rRealInstall = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'realbuild', '--version', '1.0.0-rc.1',
+      '--gateway-user', 'eve', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', builtTar, '--sha256sums', builtSums, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: instEnv })
+    assert.equal(rRealInstall.status, 0, rRealInstall.stdout + rRealInstall.stderr)
+    assert.match(rRealInstall.stderr, /Smoke-test gate passed/)
+
+    // 3. Escaping relative symlink (./node_modules/.bin/evil -> ../../../etc/passwd) MUST be rejected!
+    const escStage = path.join(tmp, 'esc-stage')
+    fs.mkdirSync(path.join(escStage, 'node_modules', '.bin'), { recursive: true })
+    fs.symlinkSync('../../../etc/passwd', path.join(escStage, 'node_modules', '.bin', 'evil'))
+    const escTar = path.join(tmp, 'esc.tar.gz')
+    assert.equal(spawnSync('tar', ['--owner=0', '--group=0', '--numeric-owner', '-czf', escTar, '-C', escStage, '.']).status, 0)
+    const escSums = path.join(tmp, 'ESC_SUMS')
+    fs.writeFileSync(escSums, `${crypto.createHash('sha256').update(fs.readFileSync(escTar)).digest('hex')}  esc.tar.gz\n`)
+    const rEsc = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'systemd', '--gateway-user', 'eve', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', escTar, '--sha256sums', escSums, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: instEnv })
+    assert.equal(rEsc.status, 1)
+    assert.match(rEsc.stderr, /UNSAFE_SYMLINK_TARGET/)
+
+    // 4. Corrupt tarball MUST fail closed (never ignore tar exit code!)
+    const corruptTar = path.join(tmp, 'corrupt.tar.gz')
+    fs.writeFileSync(corruptTar, 'NOT_A_VALID_GZIP_TARBALL')
+    const corruptSums = path.join(tmp, 'CORRUPT_SUMS')
+    fs.writeFileSync(corruptSums, `${crypto.createHash('sha256').update(fs.readFileSync(corruptTar)).digest('hex')}  corrupt.tar.gz\n`)
+    const rCorrupt = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'systemd', '--gateway-user', 'eve', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', corruptTar, '--sha256sums', corruptSums, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: instEnv })
+    assert.equal(rCorrupt.status, 1)
+    assert.match(rCorrupt.stderr, /failed to inspect release tarball/)
+
+    // 5. Path traversal entry (../escape.txt) and absolute path (/etc/evil) MUST be caught under mawk & BusyBox awk!
+    const travTar = path.join(tmp, 'trav.tar.gz')
+    const travSrc = path.join(tmp, 'trav-src')
+    fs.mkdirSync(path.join(travSrc, 'sub'), { recursive: true })
+    fs.writeFileSync(path.join(travSrc, 'escape.txt'), 'boom\n')
+    assert.equal(spawnSync('tar', ['-P', '-czf', travTar, '-C', path.join(travSrc, 'sub'), '../escape.txt']).status, 0)
+    const travSums = path.join(tmp, 'TRAV_SUMS')
+    fs.writeFileSync(travSums, `${crypto.createHash('sha256').update(fs.readFileSync(travTar)).digest('hex')}  trav.tar.gz\n`)
+    const rTrav = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'systemd', '--gateway-user', 'eve', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', travTar, '--sha256sums', travSums, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: instEnv })
+    assert.equal(rTrav.status, 1)
+    assert.match(rTrav.stderr, /UNSAFE_PATH/)
+
+    // 6. Broken awk binary on PATH MUST fail closed (never silently accept archive!)
+    const badAwkBin = path.join(tmp, 'bad-awk-bin')
+    fs.mkdirSync(badAwkBin, { recursive: true })
+    fs.writeFileSync(path.join(badAwkBin, 'awk'), `#!/bin/sh
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    *strip_meta_fields*) exit 2 ;;
+  esac
+fi
+exec /usr/bin/awk "$@"
+`, { mode: 0o755 })
+    fs.chmodSync(path.join(badAwkBin, 'awk'), 0o755)
+    const rAwkFail = spawnSync('/bin/sh', [
+      INSTALL_SH, '--mode', 'systemd', '--gateway-user', 'eve', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', builtTar, '--sha256sums', builtSums, '--root', vps.fakeRoot, '--yes'
+    ], {
+      encoding: 'utf8',
+      env: cleanTestEnv({
+        PATH: `${badAwkBin}:${testPath(vps.stubBin)}`,
+        HERMES_P2P_TEST_EUID: '0',
+        HERMES_P2P_TEST_ARCH: 'x86_64',
+        HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
+        HERMES_P2P_SKIP_ELF_CHECK: '1'
+      })
+    })
+    assert.equal(rAwkFail.status, 1, 'broken awk in validate_release_tarball must fail closed')
+    assert.match(rAwkFail.stderr, /awk validator failed/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

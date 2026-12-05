@@ -4,22 +4,33 @@
 #
 # Release-time placeholders (D18): substituted by scripts/release-vars.sh on tags.
 set -eu
+umask 022
 
-RELEASE_BASE_URL="${HERMES_P2P_RELEASE_BASE_URL:-@@RELEASE_BASE_URL@@}"
-DEFAULT_IMAGE="${HERMES_P2P_IMAGE:-@@IMAGE@@}"
-DEFAULT_VERSION="@@VERSION@@"
-case "$DEFAULT_VERSION" in
-  '@@'*) DEFAULT_VERSION="1.0.0-rc.1" ;;
-esac
+NL='
+'
 
 REAL_UID="$(id -u)"
 SCRIPT_PATH_RESOLVED="$0"
 if [ -f "$0" ]; then
-  SCRIPT_PATH_RESOLVED="$(CDPATH='' cd -P -- "$(dirname "$0")" && pwd)/$(basename "$0")"
+  SCRIPT_PATH_RESOLVED="$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 fi
 IS_INSTALLED_SCRIPT=0
 case "$SCRIPT_PATH_RESOLVED" in
   /opt/hermes-p2p/*|*/releases/*|/usr/local/*|/usr/*) IS_INSTALLED_SCRIPT=1 ;;
+esac
+
+# When running as real root from an installed script, ignore ambient URL/image env overrides
+# (preventing sudoers env_keep poisoning during upgrade/reconcile); explicit CLI flags still apply.
+if [ "$REAL_UID" -eq 0 ] && [ "$IS_INSTALLED_SCRIPT" -eq 1 ]; then
+  RELEASE_BASE_URL="@@RELEASE_BASE_URL@@"
+  DEFAULT_IMAGE="@@IMAGE@@"
+else
+  RELEASE_BASE_URL="${HERMES_P2P_RELEASE_BASE_URL:-@@RELEASE_BASE_URL@@}"
+  DEFAULT_IMAGE="${HERMES_P2P_IMAGE:-@@IMAGE@@}"
+fi
+DEFAULT_VERSION="@@VERSION@@"
+case "$DEFAULT_VERSION" in
+  '@@'*) DEFAULT_VERSION="1.0.0-rc.1" ;;
 esac
 
 MODE=""
@@ -130,9 +141,27 @@ validate_numeric_id() {
 validate_no_control_chars() {
   val="$1"
   lbl="$2"
-  if printf '%s' "$val" | tr -dc '\000-\037\177' | grep -q .; then
+  case "$val" in
+    *"$NL"*) die "${lbl} contains forbidden control characters or newlines" ;;
+  esac
+  if [ "$(printf '%s' "$val" | tr -dc '\000-\037\177' | wc -c | tr -d ' ')" -gt 0 ]; then
     die "${lbl} contains forbidden control characters or newlines"
   fi
+}
+
+# Escape a string for safe inclusion inside a YAML double-quoted scalar.
+yaml_dq_escape() {
+  printf '%s' "$1" | awk '
+    BEGIN { ORS="" }
+    {
+      if (NR > 1) printf "\\n"
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      print
+    }
+  '
 }
 
 # Escape a string for safe inclusion inside a double-quoted systemd directive value.
@@ -306,6 +335,9 @@ parse_args() {
         ;;
     esac
   fi
+  if [ -n "$NODE_BIN_ARG" ] && ! test_hooks_allowed; then
+    usage_err "--node-bin is a testing-only override and is refused when running as root or from an installed release"
+  fi
   if [ -n "$GATEWAY_GID_ARG" ]; then
     validate_numeric_id "$GATEWAY_GID_ARG" "--gateway-gid"
   fi
@@ -366,10 +398,31 @@ detect_mode() {
 # ============================================================================
 
 docker_find_hermes_containers() {
-  docker ps -a --format '{{.Names}}|{{.Image}}|{{.Labels}}' 2>/dev/null \
+  # Discover candidate Hermes gateway containers:
+  # Excludes hermes-p2p managed containers and excludes companion dashboard services
+  # (e.g. upstream docker-compose.yml creates both `hermes` [gateway run] and `hermes-dashboard` [dashboard ...]).
+  # Prefers explicit gateway containers (`gateway` in command or compose service=gateway) when present.
+  docker ps -a --format '{{.Names}}|{{.Image}}|{{.Labels}}|{{.Command}}' 2>/dev/null \
     | awk -F'|' '
       $3 !~ /com\.hermes-p2p\.managed=true/ && (tolower($2) ~ /hermes/ || tolower($1) ~ /hermes/) {
-        print $1
+        name = $1
+        lbl = tolower($3)
+        cmd = tolower($4)
+        is_dash = (lbl ~ /(^|,)com\.docker\.compose\.service=dashboard(,|$)/) || (cmd ~ /dashboard/ && cmd !~ /gateway/) || (tolower(name) ~ /[-_]dashboard$/ && cmd !~ /gateway/)
+        if (is_dash) next
+        is_gw = (lbl ~ /(^|,)com\.docker\.compose\.service=gateway(,|$)/) || (cmd ~ /gateway/)
+        if (is_gw) {
+          gw[++n_gw] = name
+        } else {
+          other[++n_other] = name
+        }
+      }
+      END {
+        if (n_gw > 0) {
+          for (i = 1; i <= n_gw; i++) print gw[i]
+        } else {
+          for (i = 1; i <= n_other; i++) print other[i]
+        }
       }
     '
 }
@@ -491,38 +544,40 @@ docker_inspect_target() {
   fi
   [ -n "$HERMES_HOME_MOUNT" ] || die "resolved empty Hermes home mount source for '$TARGET_NAME'"
 
-  # Detect REAL gateway UID:GID (D9: never trust .Config.User, never silently guess 10000).
-  # Verify with a constrained one-shot check in the pinned Hermes image (network none, RO mount).
-  probe_rc=0
-  DETECTED_PROBE="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
+  # Detect REAL gateway UID:GID strictly from verified credentials (D9):
+  #   1. Stat of live gateway control Unix socket (S_ISSOCK, non-symlink) via :ro home mount, AND/OR
+  #   2. Constrained one-shot in the pinned Hermes image (network none, NO home mount, ONLY non-secret
+  #      HERMES_UID/HERMES_GID/PUID/PGID env) executing the image privilege-drop logic and reporting `id -u`:`id -g`.
+  # NEVER treats directory metadata or unverified baked passwd entries as verification. Fails closed unless --gateway-uid.
+  TARGET_CONFIG_USER="$(docker inspect --format '{{.Config.User}}' "$target" 2>/dev/null || true)"
+
+  sock_probe_rc=0
+  SOCK_PROBE="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
     --entrypoint /bin/sh \
     -v "${HERMES_HOME_MOUNT}:${HERMES_MOUNT_DST}:ro" \
     "$HERMES_IMAGE_DIGEST" \
     -c '
       home="$1"
       mount_dst="$2"
-      if [ -f "$home/gateway.sock.path" ]; then
+      sock_p="$home/gateway.sock"
+      if [ -f "$home/gateway.sock.path" ] && [ ! -L "$home/gateway.sock.path" ]; then
         ptr="$(cat "$home/gateway.sock.path" 2>/dev/null || true)"
         case "$ptr" in
-          ""|"$mount_dst"|"$mount_dst"/*) ;;
-          *) printf "SOCK_PTR_OUTSIDE=%s\n" "$ptr" ;;
+          "") ;;
+          "$mount_dst"|"$mount_dst"/*) sock_p="$ptr" ;;
+          *) printf "SOCK_PTR_OUTSIDE=%s\n" "$ptr"; sock_p="" ;;
         esac
       fi
-      if [ -d "$home" ]; then
-        ug="$(stat -c "%u:%g" "$home" 2>/dev/null || true)"
+      if [ -n "$sock_p" ] && [ -S "$sock_p" ] && [ ! -L "$sock_p" ]; then
+        ug="$(stat -c "%u:%g" "$sock_p" 2>/dev/null || true)"
         case "$ug" in
           0:*) ;;
-          [0-9]*:[0-9]*) printf "HOME_UID_GID=%s\n" "$ug" ;;
+          [0-9]*:[0-9]*) printf "SOCK_UID_GID=%s\n" "$ug" ;;
         esac
       fi
-      u="$(id -u hermes 2>/dev/null || true)"
-      g="$(id -g hermes 2>/dev/null || true)"
-      if [ -n "$u" ] && [ -n "$g" ] && [ "$u" != "0" ]; then
-        printf "USER_UID_GID=%s:%s\n" "$u" "$g"
-      fi
-    ' -- "$HERMES_HOME_CTR" "$HERMES_MOUNT_DST" 2>/dev/null)" || probe_rc=$?
+    ' -- "$HERMES_HOME_CTR" "$HERMES_MOUNT_DST" 2>/dev/null)" || sock_probe_rc=$?
 
-  SOCK_PTR_OUTSIDE="$(printf '%s\n' "$DETECTED_PROBE" | sed -n 's/^SOCK_PTR_OUTSIDE=//p' | head -n 1)"
+  SOCK_PTR_OUTSIDE="$(printf '%s\n' "$SOCK_PROBE" | sed -n 's/^SOCK_PTR_OUTSIDE=//p' | head -n 1)"
   if [ -n "$SOCK_PTR_OUTSIDE" ]; then
     warn "gateway.sock.path points outside ${HERMES_MOUNT_DST} (${SOCK_PTR_OUTSIDE}); ticketer cannot reach a host/tmp fallback socket. Move Hermes home to a shorter path on a Linux filesystem supporting Unix sockets (never broaden mounts)."
   fi
@@ -531,15 +586,10 @@ docker_inspect_target() {
     GATEWAY_UID="$GATEWAY_UID_ARG"
     GATEWAY_GID="${GATEWAY_GID_ARG:-$GATEWAY_UID_ARG}"
   else
-    if [ "$probe_rc" -ne 0 ]; then
-      die "one-shot UID verification in Hermes image '${HERMES_IMAGE_DIGEST}' failed (exit ${probe_rc}); pass --gateway-uid UID[:GID] to override"
+    if [ "$sock_probe_rc" -ne 0 ]; then
+      die "one-shot socket/home probe in Hermes image '${HERMES_IMAGE_DIGEST}' failed (exit ${sock_probe_rc}); pass --gateway-uid UID[:GID] to override"
     fi
-    HOME_UG="$(printf '%s\n' "$DETECTED_PROBE" | sed -n 's/^HOME_UID_GID=//p' | head -n 1)"
-    USER_UG="$(printf '%s\n' "$DETECTED_PROBE" | sed -n 's/^USER_UID_GID=//p' | head -n 1)"
-    # Legacy stub compatibility: accept UID_GID if emitted
-    if [ -z "$HOME_UG" ]; then
-      HOME_UG="$(printf '%s\n' "$DETECTED_PROBE" | sed -n 's/^UID_GID=//p' | head -n 1)"
-    fi
+    SOCK_UG="$(printf '%s\n' "$SOCK_PROBE" | sed -n 's/^SOCK_UID_GID=//p' | head -n 1)"
 
     if [ -n "$ENV_UID" ]; then
       validate_numeric_id "$ENV_UID" "HERMES_UID/PUID"
@@ -550,22 +600,102 @@ docker_inspect_target() {
       fi
     fi
 
-    if [ -n "$HOME_UG" ]; then
-      home_u="${HOME_UG%%:*}"
-      home_g="${HOME_UG#*:}"
-      if [ -n "$ENV_UID" ] && [ "$ENV_UID" != "$home_u" ]; then
-        die "detected gateway UID mismatch: container env specifies UID ${ENV_UID}, but ${HERMES_HOME_CTR} is owned by UID ${home_u}; pass --gateway-uid UID[:GID] explicitly"
-      fi
-      GATEWAY_UID="$home_u"
-      GATEWAY_GID="$home_g"
-    elif [ -n "$ENV_UID" ]; then
-      GATEWAY_UID="$ENV_UID"
-      GATEWAY_GID="$ENV_GID"
-    elif [ -n "$USER_UG" ]; then
-      GATEWAY_UID="${USER_UG%%:*}"
-      GATEWAY_GID="${USER_UG#*:}"
+    # Constrained one-shot executing the stock Hermes image privilege-drop logic (NO mounts, NO network, NO secrets).
+    drop_probe_rc=0
+    if [ -n "$TARGET_CONFIG_USER" ]; then
+      DROP_PROBE="$(docker run --rm --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE \
+        --security-opt no-new-privileges:true \
+        --user "$TARGET_CONFIG_USER" \
+        -e "HERMES_UID=${ENV_HERMES_UID:-}" \
+        -e "HERMES_GID=${ENV_HERMES_GID:-}" \
+        -e "PUID=${ENV_PUID:-}" \
+        -e "PGID=${ENV_PGID:-}" \
+        --entrypoint /bin/sh \
+        "$HERMES_IMAGE_DIGEST" \
+        -c '
+          cur_u="$(id -u 2>/dev/null || true)"
+          cur_g="$(id -g 2>/dev/null || true)"
+          if [ -n "$cur_u" ] && [ "$cur_u" != "0" ]; then
+            printf "DROP_UID_GID=%s:%s\n" "$cur_u" "$cur_g"
+            exit 0
+          fi
+          export PATH="/command:/package/admin/s6/command:${PATH}"
+          if ! command -v s6-setuidgid >/dev/null 2>&1; then exit 0; fi
+          if ! { [ -f /opt/hermes/docker/main-wrapper.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/main-wrapper.sh; } && \
+             ! { [ -f /opt/hermes/docker/entrypoint.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/entrypoint.sh; }; then
+            exit 0
+          fi
+          h_uid="${HERMES_UID:-${PUID:-}}"
+          h_gid="${HERMES_GID:-${PGID:-}}"
+          if [ -n "$h_uid" ] && [ "$h_uid" != "$(id -u hermes 2>/dev/null || true)" ]; then
+            usermod -u "$h_uid" hermes >/dev/null 2>&1 || exit 1
+          fi
+          if [ -n "$h_gid" ] && [ "$h_gid" != "$(id -g hermes 2>/dev/null || true)" ]; then
+            groupmod -o -g "$h_gid" hermes >/dev/null 2>&1 || true
+          fi
+          s6-setuidgid hermes /bin/sh -c '\''u="$(id -u)"; g="$(id -g)"; [ "$u" != "0" ] && printf "DROP_UID_GID=%s:%s\n" "$u" "$g"'\''
+        ' 2>/dev/null)" || drop_probe_rc=$?
     else
-      die "could not determine non-root gateway UID:GID from HERMES_UID/PUID or one-shot probe; pass --gateway-uid UID[:GID]"
+      DROP_PROBE="$(docker run --rm --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE \
+        --security-opt no-new-privileges:true \
+        -e "HERMES_UID=${ENV_HERMES_UID:-}" \
+        -e "HERMES_GID=${ENV_HERMES_GID:-}" \
+        -e "PUID=${ENV_PUID:-}" \
+        -e "PGID=${ENV_PGID:-}" \
+        --entrypoint /bin/sh \
+        "$HERMES_IMAGE_DIGEST" \
+        -c '
+          cur_u="$(id -u 2>/dev/null || true)"
+          cur_g="$(id -g 2>/dev/null || true)"
+          if [ -n "$cur_u" ] && [ "$cur_u" != "0" ]; then
+            printf "DROP_UID_GID=%s:%s\n" "$cur_u" "$cur_g"
+            exit 0
+          fi
+          export PATH="/command:/package/admin/s6/command:${PATH}"
+          if ! command -v s6-setuidgid >/dev/null 2>&1; then exit 0; fi
+          if ! { [ -f /opt/hermes/docker/main-wrapper.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/main-wrapper.sh; } && \
+             ! { [ -f /opt/hermes/docker/entrypoint.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/entrypoint.sh; }; then
+            exit 0
+          fi
+          h_uid="${HERMES_UID:-${PUID:-}}"
+          h_gid="${HERMES_GID:-${PGID:-}}"
+          if [ -n "$h_uid" ] && [ "$h_uid" != "$(id -u hermes 2>/dev/null || true)" ]; then
+            usermod -u "$h_uid" hermes >/dev/null 2>&1 || exit 1
+          fi
+          if [ -n "$h_gid" ] && [ "$h_gid" != "$(id -g hermes 2>/dev/null || true)" ]; then
+            groupmod -o -g "$h_gid" hermes >/dev/null 2>&1 || true
+          fi
+          s6-setuidgid hermes /bin/sh -c '\''u="$(id -u)"; g="$(id -g)"; [ "$u" != "0" ] && printf "DROP_UID_GID=%s:%s\n" "$u" "$g"'\''
+        ' 2>/dev/null)" || drop_probe_rc=$?
+    fi
+
+    DROP_UG=""
+    if [ "$drop_probe_rc" -eq 0 ]; then
+      DROP_UG="$(printf '%s\n' "$DROP_PROBE" | sed -n 's/^DROP_UID_GID=//p' | head -n 1)"
+    fi
+
+    if [ -n "$SOCK_UG" ] && [ -n "$DROP_UG" ]; then
+      sock_u="${SOCK_UG%%:*}"
+      sock_g="${SOCK_UG#*:}"
+      drop_u="${DROP_UG%%:*}"
+      if [ "$sock_u" != "$drop_u" ]; then
+        die "verified gateway UID mismatch: live gateway.sock is owned by UID ${sock_u}, but image privilege-drop probe reported UID ${drop_u}; pass --gateway-uid UID[:GID] explicitly"
+      fi
+      GATEWAY_UID="$sock_u"
+      GATEWAY_GID="$sock_g"
+    elif [ -n "$SOCK_UG" ]; then
+      sock_u="${SOCK_UG%%:*}"
+      sock_g="${SOCK_UG#*:}"
+      if [ -n "$ENV_UID" ] && [ "$ENV_UID" != "$sock_u" ]; then
+        die "verified gateway UID mismatch: container env specifies UID ${ENV_UID}, but live gateway.sock is owned by UID ${sock_u}; pass --gateway-uid UID[:GID] explicitly"
+      fi
+      GATEWAY_UID="$sock_u"
+      GATEWAY_GID="$sock_g"
+    elif [ -n "$DROP_UG" ]; then
+      GATEWAY_UID="${DROP_UG%%:*}"
+      GATEWAY_GID="${DROP_UG#*:}"
+    else
+      die "could not verify non-root gateway UID:GID from live gateway.sock or image privilege-drop probe; pass --gateway-uid UID[:GID]"
     fi
   fi
 
@@ -587,16 +717,33 @@ docker_write_project() {
   mkdir -p "$PROJECT_DIR"
   chmod 0755 "$PROJECT_DIR"
 
+  validate_no_control_chars "$IMAGE" "P2P image"
+  validate_no_control_chars "$HERMES_IMAGE_DIGEST" "Hermes image digest"
+  validate_no_control_chars "$HERMES_HOME_CTR" "HERMES_HOME"
+  validate_no_control_chars "$HERMES_HOME_MOUNT" "Hermes home mount source"
+  validate_no_control_chars "$HERMES_MOUNT_DST" "Hermes home mount destination"
+  validate_no_control_chars "$BOOTSTRAP" "HERMES_P2P_BOOTSTRAP"
+  validate_no_control_chars "$TARGET_NAME" "target container name"
+
+  Y_IMAGE="$(yaml_dq_escape "$IMAGE")"
+  Y_HERMES_DIGEST="$(yaml_dq_escape "$HERMES_IMAGE_DIGEST")"
+  Y_HERMES_HOME="$(yaml_dq_escape "$HERMES_HOME_CTR")"
+  Y_MOUNT_SRC="$(yaml_dq_escape "$HERMES_HOME_MOUNT")"
+  Y_MOUNT_DST="$(yaml_dq_escape "$HERMES_MOUNT_DST")"
+  Y_P2P_NET="$(yaml_dq_escape "$P2P_NET_MODE")"
+  Y_TICK_NET="$(yaml_dq_escape "$TICKETER_NET_YAML")"
+  Y_BOOT="$(yaml_dq_escape "$BOOTSTRAP")"
+
   if [ "$HERMES_MOUNT_TYPE" = "volume" ]; then
-    TICKETER_HOME_VOL_LINE="      - hermes_home:${HERMES_MOUNT_DST}"
+    TICKETER_HOME_VOL_LINE="      - \"hermes_home:${Y_MOUNT_DST}\""
     EXTRA_VOL_DECL="$(cat <<EOF
   hermes_home:
     external: true
-    name: "${HERMES_HOME_MOUNT}"
+    name: "${Y_MOUNT_SRC}"
 EOF
 )"
   else
-    TICKETER_HOME_VOL_LINE="      - ${HERMES_HOME_MOUNT}:${HERMES_MOUNT_DST}"
+    TICKETER_HOME_VOL_LINE="      - \"${Y_MOUNT_SRC}:${Y_MOUNT_DST}\""
     EXTRA_VOL_DECL=""
   fi
 
@@ -607,7 +754,7 @@ name: ${PROJECT_NAME}
 
 services:
   hermes-p2p-init:
-    image: "${IMAGE}"
+    image: "${Y_IMAGE}"
     restart: "no"
     user: "0:0"
     network_mode: none
@@ -642,13 +789,13 @@ services:
       com.hermes-p2p.role: "init"
 
   hermes-p2p-ticketer:
-    image: "${HERMES_IMAGE_DIGEST}"
+    image: "${Y_HERMES_DIGEST}"
     restart: unless-stopped
     depends_on:
       hermes-p2p-init:
         condition: service_completed_successfully
     user: "${GATEWAY_UID}:${GATEWAY_GID}"
-    network_mode: "${TICKETER_NET_YAML}"
+    network_mode: "${Y_TICK_NET}"
     cap_drop:
       - ALL
     security_opt:
@@ -657,8 +804,8 @@ services:
       - /tmp:rw,noexec,nosuid,size=8m
     environment:
       PATH: /opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/bin:/usr/bin:/bin
-      HOME: "${HERMES_HOME_CTR}"
-      HERMES_HOME: "${HERMES_HOME_CTR}"
+      HOME: "${Y_HERMES_HOME}"
+      HERMES_HOME: "${Y_HERMES_HOME}"
       HERMES_P2P_TICKET_SOCK: /run/hermes-p2p/tickets.sock
     entrypoint:
       - /usr/local/bin/node
@@ -679,13 +826,13 @@ ${TICKETER_HOME_VOL_LINE}
       com.hermes-p2p.role: "ticketer"
 
   hermes-p2p:
-    image: "${IMAGE}"
+    image: "${Y_IMAGE}"
     restart: unless-stopped
     depends_on:
       hermes-p2p-init:
         condition: service_completed_successfully
     user: "${GATEWAY_UID}:${GATEWAY_GID}"
-    network_mode: "${P2P_NET_MODE}"
+    network_mode: "${Y_P2P_NET}"
     read_only: true
     cap_drop:
       - ALL
@@ -700,7 +847,7 @@ ${TICKETER_HOME_VOL_LINE}
       HERMES_P2P_CONTAINER: "1"
       HERMES_P2P_STATE: /p2p-state
       HERMES_P2P_TICKET_SOCK: /run/hermes-p2p/tickets.sock
-      HERMES_P2P_BOOTSTRAP: "${BOOTSTRAP}"
+      HERMES_P2P_BOOTSTRAP: "${Y_BOOT}"
     entrypoint:
       - /usr/local/bin/node
       - /opt/hermes-p2p/src/server.mjs
@@ -858,20 +1005,31 @@ load_meta() {
     k="${line%%=*}"
     v="${line#*=}"
     case "$k" in
-      PROJECT_NAME|P2P_IMAGE|TARGET_CONTAINER_NAME|TARGET_CONTAINER_ID|HERMES_IMAGE_DIGEST|HERMES_HOME|HERMES_MOUNT_TYPE|HERMES_HOME_MOUNT|HERMES_MOUNT_DST|NETWORK_MODE|P2P_NETWORK_MODE|TICKETER_NETWORK|GATEWAY_UID|GATEWAY_GID|HERMES_P2P_BOOTSTRAP|STATE_VOLUME|IPC_VOLUME|RELAY_VOLUME)
-        eval "${k}=\"\$v\""
-        ;;
+      PROJECT_NAME) PROJECT_NAME="$v" ;;
+      P2P_IMAGE) P2P_IMAGE="$v" ;;
+      TARGET_CONTAINER_NAME) TARGET_CONTAINER_NAME="$v" ;;
+      TARGET_CONTAINER_ID) TARGET_CONTAINER_ID="$v" ;;
+      HERMES_IMAGE_DIGEST) HERMES_IMAGE_DIGEST="$v" ;;
+      NETWORK_MODE) NETWORK_MODE="$v" ;;
+      P2P_NETWORK_MODE) P2P_NETWORK_MODE="$v" ;;
+      GATEWAY_UID) GATEWAY_UID="$v" ;;
+      GATEWAY_GID) GATEWAY_GID="$v" ;;
+      HERMES_P2P_BOOTSTRAP) HERMES_P2P_BOOTSTRAP="$v" ;;
+      STATE_VOLUME) STATE_VOLUME="$v" ;;
+      IPC_VOLUME) IPC_VOLUME="$v" ;;
+      RELAY_VOLUME) RELAY_VOLUME="$v" ;;
     esac
   done < "$META_FILE"
 }
 
 find_role_container() {
   role="$1"
-  docker ps -a \
+  _frc_out="$(docker ps -a \
     --filter "label=com.hermes-p2p.managed=true" \
     --filter "label=com.hermes-p2p.instance=${INSTANCE}" \
     --filter "label=com.hermes-p2p.role=${role}" \
-    --format '{{.ID}}|{{.State}}' | head -n 1
+    --format '{{.ID}}|{{.State}}')" || return $?
+  printf '%s\n' "$_frc_out" | head -n 1
 }
 
 # Run a CLI command inside the running key holder (or one-shot container when stopped) WITHOUT exec.
@@ -950,33 +1108,86 @@ run_in_keyholder_cmd() {
 }
 
 quiesce_keyholder() {
-  kh_q="$(find_role_container keyholder || true)"
+  # Fail closed on docker ps errors — never assume container is stopped on query failure.
+  kh_ps_rc=0
+  kh_q="$(find_role_container keyholder)" || kh_ps_rc=$?
+  if [ "$kh_ps_rc" -ne 0 ]; then
+    printf 'hermes-p2p: failed to query key-holder container state (docker ps exit %s); aborting\n' "$kh_ps_rc" >&2
+    exit 1
+  fi
   kh_q_id="${kh_q%%|*}"
   kh_q_state="${kh_q#*|}"
   WAS_RUNNING=0
-  if [ -n "$kh_q_id" ] && { [ "$kh_q_state" = "running" ] || [ "$kh_q_state" = "restarting" ] || [ "$kh_q_state" = "paused" ]; }; then
-    WAS_RUNNING=1
-    if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" stop hermes-p2p >&2; then
-      printf 'hermes-p2p: failed to stop key-holder container before backup/restore; aborting\n' >&2
-      exit 1
-    fi
-    kh_post="$(find_role_container keyholder || true)"
-    kh_post_state="${kh_post#*|}"
-    if [ "$kh_post_state" = "running" ]; then
-      printf 'hermes-p2p: key-holder container remained running after stop; aborting\n' >&2
-      exit 1
-    fi
+  if [ -z "$kh_q_id" ]; then
+    return 0
   fi
+  case "$kh_q_state" in
+    exited|created|dead)
+      return 0
+      ;;
+    running|restarting|paused)
+      WAS_RUNNING=1
+      if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" stop hermes-p2p >&2; then
+        printf 'hermes-p2p: failed to stop key-holder container before backup/restore; aborting\n' >&2
+        exit 1
+      fi
+      kh_post_rc=0
+      kh_post="$(find_role_container keyholder)" || kh_post_rc=$?
+      if [ "$kh_post_rc" -ne 0 ]; then
+        printf 'hermes-p2p: failed to verify key-holder container stopped (docker ps exit %s); aborting\n' "$kh_post_rc" >&2
+        exit 1
+      fi
+      kh_post_state="${kh_post#*|}"
+      case "$kh_post_state" in
+        exited|dead|"") ;;
+        *)
+          printf 'hermes-p2p: key-holder container is not positively stopped (state=%s); aborting\n' "$kh_post_state" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    *)
+      printf 'hermes-p2p: cannot verify key-holder container is stopped (unexpected state=%s); aborting\n' "$kh_q_state" >&2
+      exit 1
+      ;;
+  esac
+}
+
+state_volume_has_restore_journal() {
+  docker run --rm \
+    --network none \
+    --read-only \
+    --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --user "${GATEWAY_UID}:${GATEWAY_GID}" \
+    -v "${STATE_VOLUME}:/p2p-state:ro" \
+    --entrypoint /usr/local/bin/node \
+    "$P2P_IMAGE" \
+    -e 'import fs from "node:fs"; try { fs.lstatSync("/p2p-state/.restore.journal"); process.exit(0) } catch (e) { process.exit(e.code === "ENOENT" ? 1 : 0) }' \
+    >/dev/null 2>&1
 }
 
 resume_keyholder_if_needed() {
   if [ "${WAS_RUNNING:-0}" -eq 1 ]; then
+    WAS_RUNNING=0
     if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" start hermes-p2p >&2; then
       printf 'hermes-p2p: ERROR: failed to restart key-holder container\n' >&2
       return 1
     fi
   fi
   return 0
+}
+
+TMP_ARCH_CLEANUP=""
+SKIP_RESUME_ON_EXIT=0
+cleanup_quiesced_trap() {
+  if [ -n "${TMP_ARCH_CLEANUP:-}" ]; then
+    rm -f "$TMP_ARCH_CLEANUP" 2>/dev/null || true
+    TMP_ARCH_CLEANUP=""
+  fi
+  if [ "${SKIP_RESUME_ON_EXIT:-0}" -eq 0 ]; then
+    resume_keyholder_if_needed || true
+  fi
 }
 
 SUBCMD="$(find_subcmd "$@")"
@@ -1026,8 +1237,23 @@ case "$SUBCMD" in
     live_id="$(docker inspect --format '{{.Id}}' "$TARGET_CONTAINER_NAME" 2>/dev/null || true)"
     if [ -z "$live_id" ]; then
       add_host_finding WARN "target Hermes container '${TARGET_CONTAINER_NAME}' not found" "start the Hermes container, then run: hermes-p2p --instance ${INSTANCE} reconcile"
-    elif [ "$NETWORK_MODE" != "host" ] && [ "$live_id" != "$TARGET_CONTAINER_ID" ]; then
-      add_host_finding FAIL "Hermes container '${TARGET_CONTAINER_NAME}' was recreated (pinned $(printf '%s' "$TARGET_CONTAINER_ID" | cut -c1-12) != live $(printf '%s' "$live_id" | cut -c1-12)); key-holder network namespace is stale" "hermes-p2p --instance ${INSTANCE} reconcile"
+    else
+      if [ "$NETWORK_MODE" != "host" ] && [ "$live_id" != "$TARGET_CONTAINER_ID" ]; then
+        add_host_finding FAIL "Hermes container '${TARGET_CONTAINER_NAME}' was recreated (pinned $(printf '%s' "$TARGET_CONTAINER_ID" | cut -c1-12) != live $(printf '%s' "$live_id" | cut -c1-12)); key-holder network namespace is stale" "hermes-p2p --instance ${INSTANCE} reconcile"
+      fi
+      # Also verify Hermes image digest drift (including for host-networked Hermes containers).
+      live_img_id="$(docker inspect --format '{{.Image}}' "$TARGET_CONTAINER_NAME" 2>/dev/null || true)"
+      live_img_ref="$(docker inspect --format '{{.Config.Image}}' "$TARGET_CONTAINER_NAME" 2>/dev/null || true)"
+      live_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$live_img_id" 2>/dev/null || true)"
+      if [ -z "$live_digest" ]; then
+        case "$live_img_ref" in
+          *@sha256:*) live_digest="$live_img_ref" ;;
+          *) live_digest="$live_img_id" ;;
+        esac
+      fi
+      if [ -n "$live_digest" ] && [ -n "${HERMES_IMAGE_DIGEST:-}" ] && [ "$live_digest" != "$HERMES_IMAGE_DIGEST" ]; then
+        add_host_finding FAIL "Hermes container '${TARGET_CONTAINER_NAME}' image changed (ticketer pinned ${HERMES_IMAGE_DIGEST} != live ${live_digest})" "hermes-p2p --instance ${INSTANCE} reconcile"
+      fi
     fi
 
     kh_st="$(find_role_container keyholder || true)"
@@ -1151,10 +1377,10 @@ case "$SUBCMD" in
       case "$new_ver" in
         ''|*/*|*..*|*[!0-9A-Za-z.-]*) printf 'hermes-p2p upgrade: invalid --version %s\n' "$new_ver" >&2; exit 2 ;;
       esac
-      # Strip @sha256:... or :tag from P2P_IMAGE to build repo:new_ver
+      # Strip @sha256:... and ONLY a :tag in the final path segment (preserves registry:port/repo!).
       img_repo="${P2P_IMAGE%%@*}"
-      case "$img_repo" in
-        */*:*) img_repo="${img_repo%:*}" ;;
+      img_last="${img_repo##*/}"
+      case "$img_last" in
         *:*) img_repo="${img_repo%:*}" ;;
       esac
       new_img="${img_repo}:${new_ver}"
@@ -1166,6 +1392,21 @@ case "$SUBCMD" in
         exit 1
       }
     fi
+    # Re-pin upgraded image to its immutable @sha256:... RepoDigest when available (D15, D17).
+    case "$new_img" in
+      *@sha256:*) ;;
+      *)
+        pulled_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$new_img" 2>/dev/null || true)"
+        case "$pulled_digest" in
+          *@sha256:*)
+            new_img="$pulled_digest"
+            ;;
+          *)
+            printf 'hermes-p2p upgrade: WARN: image %s has no RepoDigest (local-only image); keeping tag reference\n' "$new_img" >&2
+            ;;
+        esac
+        ;;
+    esac
     if [ "$new_img" != "$P2P_IMAGE" ]; then
       replace_literal_file "$COMPOSE_FILE" "image: \"${P2P_IMAGE}\"" "image: \"${new_img}\""
       replace_env_key "$META_FILE" "P2P_IMAGE" "$new_img"
@@ -1193,6 +1434,7 @@ case "$SUBCMD" in
         --instance=*|--state=*|--config-dir=*) ;;
         --json) want_json=1 ;;
         --stdout) archive="-" ;;
+        -) archive="-" ;;
         -*) printf 'hermes-p2p backup: unknown option %s\n' "$a" >&2; exit 2 ;;
         *)
           if [ "$seen_cmd" -eq 0 ] && [ "$a" = "backup" ]; then
@@ -1218,8 +1460,10 @@ case "$SUBCMD" in
       arch_abs="${arch_dir}/${arch_base}"
     fi
 
-    # D12: quiesce key holder (abort on stop failure — never suppress!)
+    # D12: quiesce key holder (abort on stop/query failure) and register EXIT trap
+    # so any post-stop mktemp/chmod/write failure ALWAYS restarts the key holder and cleans temps!
     quiesce_keyholder
+    trap 'cleanup_quiesced_trap' EXIT INT TERM
     rc=0
     if [ "$archive" = "-" ]; then
       docker run --rm \
@@ -1241,6 +1485,7 @@ case "$SUBCMD" in
       old_umask="$(umask)"
       umask 077
       tmp_arch="$(mktemp "${arch_dir}/.hermes-p2p-backup.tmp.XXXXXX")"
+      TMP_ARCH_CLEANUP="$tmp_arch"
       chmod 0600 "$tmp_arch"
       umask "$old_umask"
       docker run --rm \
@@ -1262,9 +1507,11 @@ case "$SUBCMD" in
         chmod 0600 "$tmp_arch"
         if [ -L "$arch_abs" ]; then
           rm -f "$tmp_arch"
+          TMP_ARCH_CLEANUP=""
           rc=1
         else
           mv -f "$tmp_arch" "$arch_abs"
+          TMP_ARCH_CLEANUP=""
           if [ "$want_json" -eq 1 ]; then
             printf '{"schema_version":1,"archive":"%s","classification":"OWNER-EQUIVALENT-SECRET"}\n' "$(json_escape "$arch_abs")"
           else
@@ -1274,8 +1521,10 @@ case "$SUBCMD" in
         fi
       else
         rm -f "$tmp_arch"
+        TMP_ARCH_CLEANUP=""
       fi
     fi
+    trap - EXIT INT TERM
     if ! resume_keyholder_if_needed; then
       [ "$rc" -ne 0 ] || rc=1
     fi
@@ -1285,6 +1534,7 @@ case "$SUBCMD" in
     load_meta
     archive=""
     force_flag=""
+    rollback_flag=""
     json_flag=""
     skip_n=0
     seen_cmd=0
@@ -1294,8 +1544,10 @@ case "$SUBCMD" in
         --instance|-i|--state|--config-dir) skip_n=1 ;;
         --instance=*|--state=*|--config-dir=*) ;;
         --force) force_flag="--force" ;;
+        --rollback) rollback_flag="--rollback" ;;
         --json) json_flag="--json" ;;
         --stdin) archive="-" ;;
+        -) archive="-" ;;
         -*) printf 'hermes-p2p restore: unknown option %s\n' "$a" >&2; exit 2 ;;
         *)
           if [ "$seen_cmd" -eq 0 ] && [ "$a" = "restore" ]; then
@@ -1303,24 +1555,49 @@ case "$SUBCMD" in
           elif [ -z "$archive" ]; then
             archive="$a"
           else
-            printf 'usage: hermes-p2p restore <file.tar|-> [--force]\n' >&2
+            printf 'usage: hermes-p2p restore <file.tar|-> [--force] | hermes-p2p restore --rollback\n' >&2
             exit 2
           fi
           ;;
       esac
     done
-    [ -n "$archive" ] || { printf 'usage: hermes-p2p restore <file.tar> [--force]\n' >&2; exit 2; }
-    if [ "$archive" != "-" ]; then
-      if [ ! -f "$archive" ] || [ -L "$archive" ]; then
-        printf 'hermes-p2p restore: archive must be an existing regular file (not a symlink): %s\n' "$archive" >&2
-        exit 1
+    if [ -n "$rollback_flag" ]; then
+      if [ -n "$archive" ]; then
+        printf 'usage: hermes-p2p restore --rollback\n' >&2
+        exit 2
+      fi
+    else
+      [ -n "$archive" ] || { printf 'usage: hermes-p2p restore <file.tar|-> [--force]\n' >&2; exit 2; }
+      if [ "$archive" != "-" ]; then
+        if [ ! -f "$archive" ] || [ -L "$archive" ]; then
+          printf 'hermes-p2p restore: archive must be an existing regular file (not a symlink): %s\n' "$archive" >&2
+          exit 1
+        fi
       fi
     fi
 
     quiesce_keyholder
+    trap 'cleanup_quiesced_trap' EXIT INT TERM
     rc=0
     # Stream archive over stdin so the key-holder container NEVER needs access to host files/paths!
-    if [ "$archive" = "-" ]; then
+    if [ -n "$rollback_flag" ]; then
+      # shellcheck disable=SC2086
+      docker run --rm \
+        --network none \
+        --read-only \
+        --cap-drop ALL \
+        --security-opt no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid,size=8m \
+        --user "${GATEWAY_UID}:${GATEWAY_GID}" \
+        -e PATH=/usr/local/bin:/usr/bin:/bin \
+        -e HOME=/tmp \
+        -e HERMES_P2P_CONTAINER=1 \
+        -e HERMES_P2P_STATE=/p2p-state \
+        -v "${STATE_VOLUME}:/p2p-state" \
+        --entrypoint /usr/local/bin/node \
+        "$P2P_IMAGE" \
+        /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" restore --rollback $json_flag || rc=$?
+    elif [ "$archive" = "-" ]; then
       # shellcheck disable=SC2086
       docker run --rm -i \
         --network none \
@@ -1355,8 +1632,15 @@ case "$SUBCMD" in
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" restore --stdin $force_flag $json_flag < "$archive" || rc=$?
     fi
-    if ! resume_keyholder_if_needed; then
-      [ "$rc" -ne 0 ] || rc=1
+    if [ "$rc" -ne 0 ] && state_volume_has_restore_journal; then
+      SKIP_RESUME_ON_EXIT=1
+      printf 'hermes-p2p: NOT restarting key-holder container because .restore.journal is present; run "hermes-p2p --instance %s restore --rollback" or re-run restore with --force\n' "$INSTANCE" >&2
+    fi
+    trap - EXIT INT TERM
+    if [ "$SKIP_RESUME_ON_EXIT" -eq 0 ]; then
+      if ! resume_keyholder_if_needed; then
+        [ "$rc" -ne 0 ] || rc=1
+      fi
     fi
     exit "$rc"
     ;;
@@ -1583,17 +1867,136 @@ systemd_preflight() {
     die "required dependency runuser (util-linux) not found"
   fi
 
+  if test_hooks_allowed && [ -n "${HERMES_P2P_SETSID_BIN:-}" ]; then
+    SETSID_BIN="$HERMES_P2P_SETSID_BIN"
+  elif [ -x "/usr/bin/setsid" ]; then
+    SETSID_BIN="/usr/bin/setsid"
+  else
+    SETSID_BIN="$(command -v setsid 2>/dev/null || true)"
+  fi
+  if [ -z "$SETSID_BIN" ] || [ ! -x "$SETSID_BIN" ]; then
+    die "required dependency setsid (util-linux) not found (needed to detach controlling terminal)"
+  fi
+  SETSID_SUPPORTS_W=0
+  if "$SETSID_BIN" -w true >/dev/null 2>&1; then
+    SETSID_SUPPORTS_W=1
+  fi
+
+  if [ -x "/usr/bin/timeout" ]; then
+    TIMEOUT_BIN="/usr/bin/timeout"
+  else
+    TIMEOUT_BIN="$(command -v timeout 2>/dev/null || true)"
+  fi
+
   SYSTEMCTL_BIN="$(resolve_systemctl_bin)"
   check_elf_deps
 }
 
+# Single helper for running ANY unprivileged/gateway-controlled program from root without
+# root's controlling terminal or tty file descriptors (TIOCSTI defense):
+# - New session via setsid (drops controlling terminal so open("/dev/tty") -> ENXIO)
+# - stdin from /dev/null
+# - stdout/stderr strictly via pipes or /dev/null (never tty fds)
+# - Bounded by timeout so a hostile/hung executable cannot stall installation
+# - Clean environment via env -i
+# Usage: run_as_user_no_ctty <timeout_secs> <user> <discard|merge> <env_kv...> <cmd> [args...]
+# Sets RUN_NO_CTTY_OUT and returns the exact child exit status.
+run_as_user_no_ctty() {
+  _tsecs="$1"; shift
+  _target_user="$1"; shift
+  _stderr_mode="$1"; shift
+  RUN_NO_CTTY_OUT=""
+  _rc=0
+  if [ "$_stderr_mode" = "merge" ]; then
+    if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
+      if [ -n "$TIMEOUT_BIN" ]; then
+        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
+      else
+        RUN_NO_CTTY_OUT="$("$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
+      fi
+    else
+      if [ -n "$TIMEOUT_BIN" ]; then
+        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
+      else
+        RUN_NO_CTTY_OUT="$("$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
+      fi
+    fi
+  else
+    if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
+      if [ -n "$TIMEOUT_BIN" ]; then
+        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
+      else
+        RUN_NO_CTTY_OUT="$("$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
+      fi
+    else
+      if [ -n "$TIMEOUT_BIN" ]; then
+        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
+      else
+        RUN_NO_CTTY_OUT="$("$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
+      fi
+    fi
+  fi
+  return "$_rc"
+}
+
+resolve_persisted_prefix() {
+  # Priority: explicit --prefix -> persisted INSTALL_PREFIX in root-owned instance config ->
+  # inferred prefix from installed <root><prefix>/releases/<ver>/libexec/install.sh -> /opt/hermes-p2p.
+  if [ -n "$PREFIX" ]; then
+    printf '%s\n' "$PREFIX"
+    return 0
+  fi
+  if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+    cfg_pfx="$(awk -F'=' '$1 == "INSTALL_PREFIX" { sub(/^[^=]*=/, ""); print; exit }' "$ENV_FILE" 2>/dev/null || true)"
+    if [ -n "$cfg_pfx" ]; then
+      printf '%s\n' "$cfg_pfx"
+      return 0
+    fi
+  fi
+  case "$SCRIPT_PATH_RESOLVED" in
+    */releases/*/libexec/install.sh)
+      inferred="${SCRIPT_PATH_RESOLVED%/releases/*/libexec/install.sh}"
+      if [ -n "$ROOT_DIR" ]; then
+        norm_root="${ROOT_DIR%/}"
+        case "$inferred" in
+          "${norm_root}"/*) inferred="${inferred#"$norm_root"}" ;;
+        esac
+      fi
+      if [ -n "$inferred" ]; then
+        printf '%s\n' "$inferred"
+        return 0
+      fi
+      ;;
+  esac
+  # Scan sibling root-owned instance configs for upgrade/rollback when --instance wasn't given
+  for ef in "${ETC_DIR}"/*.env; do
+    if [ ! -f "$ef" ] || [ -L "$ef" ]; then continue; fi
+    cfg_pfx="$(awk -F'=' '$1 == "INSTALL_PREFIX" { sub(/^[^=]*=/, ""); print; exit }' "$ef" 2>/dev/null || true)"
+    if [ -n "$cfg_pfx" ]; then
+      printf '%s\n' "$cfg_pfx"
+      return 0
+    fi
+  done
+  printf '/opt/hermes-p2p\n'
+}
+
 systemd_paths_init() {
-  INSTALL_PREFIX="${PREFIX:-/opt/hermes-p2p}"
-  OPT_BASE="${ROOT_DIR}${INSTALL_PREFIX}"
   VAR_BASE="${ROOT_DIR}/var/lib/hermes-p2p"
   STATE_DIR="${VAR_BASE}/${INSTANCE}"
   ETC_DIR="${CONFIG_DIR_ARG:-${ROOT_DIR}/etc/hermes-p2p}"
   ENV_FILE="${ETC_DIR}/${INSTANCE}.env"
+  INSTALL_PREFIX="$(resolve_persisted_prefix)"
+  validate_no_control_chars "$INSTALL_PREFIX" "INSTALL_PREFIX"
+  case "$INSTALL_PREFIX" in
+    /*) ;;
+    *) die "INSTALL_PREFIX must be an absolute path: ${INSTALL_PREFIX}" ;;
+  esac
+  case "$INSTALL_PREFIX" in
+    */../*|*/..|../*) die "INSTALL_PREFIX must not contain '..': ${INSTALL_PREFIX}" ;;
+  esac
+  INSTALL_PREFIX="${INSTALL_PREFIX%/}"
+  [ -n "$INSTALL_PREFIX" ] || die "INSTALL_PREFIX must not be '/'"
+  OPT_BASE="${ROOT_DIR}${INSTALL_PREFIX}"
   UNIT_DIR="${ROOT_DIR}/etc/systemd/system"
   TMPFILES_DIR="${ROOT_DIR}/etc/tmpfiles.d"
   BIN_LINK="${ROOT_DIR}/usr/local/bin/hermes-p2p"
@@ -1654,23 +2057,45 @@ parse_unit_env_val() {
   ' "$unit_file" 2>/dev/null
 }
 
-# Resolve hermes CLI binary from a tokenized command (handles quoted ExecStart and python -m hermes_cli...).
+# Resolve hermes CLI binary from a tokenized command (handles quoted ExecStart,
+# python -m hermes_cli..., and python -I -c "... import hermes_bootstrap ...").
 resolve_hermes_bin_from_argv() {
   argv_lines="$1"
   gw_home_hint="$2"
   argv0="$(printf '%s\n' "$argv_lines" | sed -n '1p')"
   [ -n "$argv0" ] || return 0
-  base0="$(basename "$argv0")"
+  base0="$(basename -- "$argv0")"
   case "$base0" in
     python|python[0-9]*)
-      # Look for an explicit .../hermes script argument first
+      # 1. Explicit .../hermes script argument
       found_script="$(printf '%s\n' "$argv_lines" | awk 'NR > 1 && $0 ~ /^\/.*\/hermes$/ { print; exit }')"
       if [ -n "$found_script" ]; then
         printf '%s\n' "$found_script"
         return 0
       fi
-      # Otherwise look next to the python binary (e.g. venv/bin/hermes), then ~/.local/bin/hermes, then /usr/local/bin/hermes
-      sib="$(dirname "$argv0")/hermes"
+      # 2. Source-install _launchers.py bootstrap (`python -I -c "... sys.path.insert(0, '<root>') ... import hermes_bootstrap ..."`)
+      boot_root="$(printf '%s\n' "$argv_lines" | awk '
+        prev == "-c" && ($0 ~ /hermes_bootstrap/ || $0 ~ /hermes_cli/) {
+          if (match($0, /sys\.path\.insert\(0,[[:space:]]*[\x27"][^\x27"]+[\x27"]\)/)) {
+            seg = substr($0, RSTART, RLENGTH)
+            sub(/^sys\.path\.insert\(0,[[:space:]]*[\x27"]/, "", seg)
+            sub(/[\x27"]\)$/, "", seg)
+            print seg
+            exit
+          }
+        }
+        { prev = $0 }
+      ')"
+      if [ -n "$boot_root" ]; then
+        for cand in "${boot_root}/.hermes/bin/hermes" "${boot_root}/bin/hermes" "${boot_root}/.venv/bin/hermes"; do
+          if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+          fi
+        done
+      fi
+      # 3. Sibling next to python binary (e.g. venv/bin/hermes), then ~/.local/bin/hermes, then /usr/local/bin/hermes
+      sib="$(dirname -- "$argv0")/hermes"
       if [ -x "$sib" ]; then
         printf '%s\n' "$sib"
         return 0
@@ -1691,11 +2116,29 @@ resolve_hermes_bin_from_argv() {
   esac
 }
 
-# Quote-aware parser for systemd ExecStart= lines (strips -@:+! prefixes and surrounding quotes).
+# Quote-aware parser for systemd ExecStart= lines (strips -@:+! prefixes, surrounding quotes,
+# and unescapes systemd %% -> % and $$ -> $).
 parse_unit_exec_bin() {
   unit_file="$1"
   gw_home_hint="$2"
   argv_lines="$(awk '
+    function unescape_systemd(s,    out, i, n, c, nxt) {
+      out = ""
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if ((c == "%" || c == "$") && i < n) {
+          nxt = substr(s, i + 1, 1)
+          if (nxt == c) {
+            out = out c
+            i++
+            continue
+          }
+        }
+        out = out c
+      }
+      return out
+    }
     /^ExecStart=/ {
       line = substr($0, 11)
       # Strip leading whitespace and systemd special prefixes (-, @, :, +, !)
@@ -1722,7 +2165,7 @@ parse_unit_exec_bin() {
           }
           i++
         }
-        if (tok != "") print tok
+        if (tok != "") print unescape_systemd(tok)
       }
       exit
     }
@@ -1738,7 +2181,10 @@ is_valid_candidate_bin() {
     /*) ;;
     *) return 1 ;;
   esac
-  if printf '%s' "$bin_p" | tr -dc '\000-\037\177|' | grep -q .; then
+  case "$bin_p" in
+    *"$NL"*|*"|"*) return 1 ;;
+  esac
+  if [ "$(printf '%s' "$bin_p" | tr -dc '\000-\037\177|' | wc -c | tr -d ' ')" -gt 0 ]; then
     return 1
   fi
   [ -f "$bin_p" ] && [ -x "$bin_p" ] || return 1
@@ -1747,7 +2193,7 @@ is_valid_candidate_bin() {
   b_uid="${b_info%% *}"
   b_mode="${b_info#* }"
   # Refuse world-writable executable
-  b_other="${b_mode#${b_mode%?}}"
+  b_other="${b_mode#"${b_mode%?}"}"
   case "$b_other" in
     2|3|6|7) return 1 ;;
   esac
@@ -1782,7 +2228,7 @@ systemd_discover_candidates() {
       u_bin="$(parse_unit_exec_bin "$uf" "$pw_home")"
       [ -n "$u_bin" ] || u_bin="/usr/local/bin/hermes"
       u_home="$(printf '%s' "$u_home" | sed 's|/*$||')"
-      if printf '%s%s%s%s' "$u_user" "$u_home" "$u_bin" "$uname_unit" | tr -dc '\000-\037\177|' | grep -q .; then
+      if [ "$(printf '%s%s%s%s' "$u_user" "$u_home" "$u_bin" "$uname_unit" | tr -dc '\000-\037\177|' | wc -c | tr -d ' ')" -gt 0 ]; then
         continue
       fi
       printf 'system|%s|%s|%s|%s\n' "$u_user" "$u_home" "$u_bin" "$uname_unit"
@@ -1802,18 +2248,18 @@ ${hd}"
     done
     printf '%s\n' "$user_homes_order" | while IFS= read -r hd; do
       [ -n "$hd" ] || continue
-      u_name="$(basename "$hd")"
+      u_name="$(basename -- "$hd")"
       pw_home="$(getent passwd "$u_name" 2>/dev/null | cut -d: -f6 || true)"
       [ -n "$pw_home" ] || pw_home="/home/${u_name}"
       for uf in "${hd}"/.config/systemd/user/hermes-gateway*.service; do
         [ -f "$uf" ] || continue
-        uname_unit="$(basename "$uf")"
+        uname_unit="$(basename -- "$uf")"
         u_home="$(parse_unit_env_val "$uf" "HERMES_HOME")"
         [ -n "$u_home" ] || u_home="${pw_home}/.hermes"
         u_bin="$(parse_unit_exec_bin "$uf" "$pw_home")"
         [ -n "$u_bin" ] || u_bin="${pw_home}/.local/bin/hermes"
         u_home="$(printf '%s' "$u_home" | sed 's|/*$||')"
-        if printf '%s%s%s%s' "$u_name" "$u_home" "$u_bin" "$uname_unit" | tr -dc '\000-\037\177|' | grep -q .; then
+        if [ "$(printf '%s%s%s%s' "$u_name" "$u_home" "$u_bin" "$uname_unit" | tr -dc '\000-\037\177|' | wc -c | tr -d ' ')" -gt 0 ]; then
           continue
         fi
         printf 'user|%s|%s|%s|%s\n' "$u_name" "$u_home" "$u_bin" "$uname_unit"
@@ -1823,8 +2269,8 @@ ${hd}"
     # 3. Running `gateway run` processes (parse exact NUL-separated argv; reject LF/CR/'|' injection!)
     for pdir in "${PROC_ROOT}"/[0-9]*; do
       [ -r "${pdir}/cmdline" ] || continue
-      # Reject ANY cmdline containing literal LF, CR, or '|' to make candidate injection impossible!
-      if tr -dc '\n\r|' < "${pdir}/cmdline" 2>/dev/null | grep -q .; then
+      # Reject ANY cmdline containing literal LF, CR, or '|' (wc -c catches lone LF too!).
+      if [ "$(tr -dc '\n\r|' < "${pdir}/cmdline" 2>/dev/null | wc -c | tr -d ' ')" -gt 0 ]; then
         continue
       fi
       argv_lines="$(tr '\0' '\n' < "${pdir}/cmdline" 2>/dev/null | sed '/^$/d' || true)"
@@ -1832,7 +2278,7 @@ ${hd}"
 
       # Match ONLY real Hermes gateway commands:
       #   (a) argv0 basename is hermes AND consecutive args "gateway" "run"
-      #   (b) argv0 basename is python* AND (arg ends in /hermes OR -m hermes_cli*) AND consecutive args "gateway" "run"
+      #   (b) argv0 basename is python* AND (arg ends in /hermes OR -m hermes_cli* OR -c "...hermes_bootstrap/hermes_cli...") AND consecutive args "gateway" "run"
       is_gw_proc="$(printf '%s\n' "$argv_lines" | awk '
         NR == 1 {
           a0 = $0
@@ -1841,7 +2287,7 @@ ${hd}"
           else if (b0 ~ /^python([0-9.]*)?$/) is_py = 1
         }
         NR > 1 {
-          if (is_py && ($0 ~ /^\/.*\/hermes$/ || (prev == "-m" && $0 ~ /^hermes_cli(\.|$)/))) py_hermes = 1
+          if (is_py && ($0 ~ /^\/.*\/hermes$/ || (prev == "-m" && $0 ~ /^hermes_cli(\.|$)/) || (prev == "-c" && ($0 ~ /hermes_cli/ || $0 ~ /hermes_bootstrap/)))) py_hermes = 1
           if (prev == "gateway" && $0 == "run") has_gw_run = 1
         }
         { prev = $0 }
@@ -1854,7 +2300,9 @@ ${hd}"
       uid_line="$(awk '/^Uid:/ { print $2, $3; exit }' "${pdir}/status" 2>/dev/null || true)"
       p_ruid="${uid_line%% *}"
       p_euid="${uid_line#* }"
-      [ -n "$p_ruid" ] && [ "$p_ruid" = "$p_euid" ] || continue
+      if [ -z "$p_ruid" ] || [ "$p_ruid" != "$p_euid" ]; then
+        continue
+      fi
       pw_entry="$(getent passwd "$p_ruid" 2>/dev/null || true)"
       [ -n "$pw_entry" ] || continue
       p_user="$(printf '%s\n' "$pw_entry" | cut -d: -f1)"
@@ -1876,7 +2324,7 @@ ${hd}"
         /*) ;;
         *) continue ;;
       esac
-      if printf '%s%s%s' "$p_user" "$p_home" "$p_bin" | tr -dc '\000-\037\177|' | grep -q .; then
+      if [ "$(printf '%s%s%s' "$p_user" "$p_home" "$p_bin" | tr -dc '\000-\037\177|' | wc -c | tr -d ' ')" -gt 0 ]; then
         continue
       fi
       printf 'manual|%s|%s|%s|\n' "$p_user" "$p_home" "$p_bin"
@@ -1922,6 +2370,12 @@ systemd_resolve_gateway() {
   validate_no_control_chars "$GW_USER" "gateway user"
   validate_no_control_chars "$HERMES_HOME_VAL" "HERMES_HOME"
   validate_no_control_chars "$HERMES_BIN_VAL" "HERMES_BIN"
+  if [ -n "$GW_UNIT" ]; then
+    validate_no_control_chars "$GW_UNIT" "gateway unit"
+    case "$GW_UNIT" in
+      -*|*[!A-Za-z0-9_.@:-]*) die "invalid gateway unit name: ${GW_UNIT}" ;;
+    esac
+  fi
   case "$HERMES_HOME_VAL" in /*) ;; *) die "HERMES_HOME must be an absolute path: ${HERMES_HOME_VAL}" ;; esac
   case "$HERMES_BIN_VAL" in /*) ;; *) die "HERMES_BIN must be an absolute path: ${HERMES_BIN_VAL}" ;; esac
 
@@ -1947,12 +2401,13 @@ systemd_resolve_gateway() {
 }
 
 systemd_check_gateway_capability() {
-  # D11: NEVER run gateway-user-writable executables as root — always runuser + env -i.
-  probe_json="$("$RUNUSER_BIN" -u "$GW_USER" -- env -i \
-    HOME="$GW_HOME" \
-    HERMES_HOME="$HERMES_HOME_VAL" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    "$HERMES_BIN_VAL" gateway tickets --probe --json 2>/dev/null || true)"
+  # D11: NEVER run gateway-user-writable executables as root or with root's ctty!
+  run_as_user_no_ctty 30 "$GW_USER" discard \
+    "HOME=${GW_HOME}" \
+    "HERMES_HOME=${HERMES_HOME_VAL}" \
+    "PATH=/usr/local/bin:/usr/bin:/bin" \
+    "$HERMES_BIN_VAL" gateway tickets --probe --json || true
+  probe_json="$RUN_NO_CTTY_OUT"
   if ! printf '%s' "$probe_json" | grep -Eq '"protocol"[[:space:]]*:[[:space:]]*1'; then
     die "Hermes binary (${HERMES_BIN_VAL}) failed 'gateway tickets --probe' protocol 1 check as user '${GW_USER}'"
   fi
@@ -2012,42 +2467,144 @@ function tryConnect(sockPath) {
   process.exit(0);
 })();
 '
-  sock_ok="$("$RUNUSER_BIN" -u "$GW_USER" -- env -i \
-    HOME="$GW_HOME" \
-    HERMES_HOME="$HERMES_HOME_VAL" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    "$conn_node" --input-type=module -e "$conn_script" 2>/dev/null || printf 'DOWN')"
+  if run_as_user_no_ctty 15 "$GW_USER" discard \
+    "HOME=${GW_HOME}" \
+    "HERMES_HOME=${HERMES_HOME_VAL}" \
+    "PATH=/usr/local/bin:/usr/bin:/bin" \
+    "$conn_node" --input-type=module -e "$conn_script"; then
+    sock_ok="$RUN_NO_CTTY_OUT"
+  else
+    sock_ok="DOWN"
+  fi
   if [ "$sock_ok" != "OK" ]; then
     warn "Hermes gateway control socket is not accepting connections yet; install will complete with tickets: error (start gateway and run: hermes-p2p doctor)"
   fi
 }
 
-# Validate release tarball entries BEFORE unpacking.
+# Validate release tarball entries BEFORE unpacking (portable across GNU tar, BusyBox tar,
+# gawk, Debian 12 mawk, and BusyBox awk — zero {n} ERE intervals, fails closed on tar/awk error).
+# Allows regular files (-), directories (d), and relative symlinks (l) whose resolved lexical
+# path stays strictly inside the archive root (e.g. ./node_modules/.bin/hyperdht -> ../hyperdht/bin.js).
 validate_release_tarball() {
   tb="$1"
-  bad_entries="$(tar -tzvf "$tb" 2>/dev/null | awk '
+  tar_err_file="$(mktemp "${TMPDIR:-/tmp}/hermes-p2p-tarerr.XXXXXX")"
+  tar_rc=0
+  tar_list="$(tar -tzvf "$tb" 2>"$tar_err_file")" || tar_rc=$?
+  tar_err="$(cat "$tar_err_file" 2>/dev/null || true)"
+  rm -f "$tar_err_file"
+  if [ "$tar_rc" -ne 0 ] || [ -z "$tar_list" ]; then
+    die "failed to inspect release tarball (tar exit ${tar_rc}): ${tb}"
+  fi
+  if [ -n "$tar_err" ]; then
+    die "refusing unsafe release archive entry (UNSAFE_PATH / tar warning): ${tar_err}"
+  fi
+
+  awk_rc=0
+  bad_entries="$(printf '%s\n' "$tar_list" | awk '
+    function strip_meta_fields(s,    k) {
+      sub(/^[ \t]+/, "", s)
+      for (k = 0; k < 5; k++) {
+        if (!sub(/^[^ \t]+[ \t]+/, "", s)) return ""
+      }
+      return s
+    }
+    function check_entry_path(p,    n, i, segs, norm, out) {
+      if (p == "" || substr(p, 1, 1) == "/") return ""
+      n = split(p, segs, "/")
+      out = ""
+      for (i = 1; i <= n; i++) {
+        if (segs[i] == "" || segs[i] == ".") continue
+        if (segs[i] == "..") return ""
+        out = (out == "" ? segs[i] : out "/" segs[i])
+      }
+      return (out == "" ? "." : out)
+    }
+    function check_symlink_confined(norm_name, tgt,    n_dir, d_segs, depth, n_t, t_segs, i) {
+      if (tgt == "" || substr(tgt, 1, 1) == "/") return 0
+      # Compute directory depth of norm_name (excluding the symlink basename itself)
+      n_dir = split(norm_name, d_segs, "/")
+      depth = (norm_name == "." ? 0 : n_dir - 1)
+      n_t = split(tgt, t_segs, "/")
+      for (i = 1; i <= n_t; i++) {
+        if (t_segs[i] == "" || t_segs[i] == ".") continue
+        if (t_segs[i] == "..") {
+          depth--
+          if (depth < 0) return 0
+        } else {
+          depth++
+        }
+      }
+      return (depth >= 1 ? 1 : 0)
+    }
     {
+      count++
       t = substr($1, 1, 1)
-      # Allow regular files (-), directories (d), and relative symlinks (l) within archive;
-      # refuse hardlinks (h), devices (c/b), FIFOs (p).
-      if (t != "-" && t != "d" && t != "l") { print "UNSAFE_TYPE:" $0; exit }
-      # Find path field (field 6 in GNU tar -tzvf; symlinks have " -> target")
-      line = $0
-      sub(/^([^ ]+ +){5}/, "", line)
+      # Allow regular files (-), directories (d), and confined relative symlinks (l);
+      # refuse hardlinks (h), devices (c/b), FIFOs (p), and any unknown type.
+      if (t != "-" && t != "d" && t != "l") {
+        print "UNSAFE_TYPE:" $0
+        bad = 1
+        exit 1
+      }
+      line = strip_meta_fields($0)
+      if (line == "") {
+        print "MALFORMED_LINE:" $0
+        bad = 1
+        exit 1
+      }
       if (t == "l") {
         idx = index(line, " -> ")
-        if (idx == 0) { print "BAD_SYMLINK:" line; exit }
+        if (idx == 0) {
+          print "BAD_SYMLINK:" line
+          bad = 1
+          exit 1
+        }
         name = substr(line, 1, idx - 1)
         tgt = substr(line, idx + 4)
-        if (tgt ~ /^\// || tgt ~ /(^|\/)\.\.(\/|$)/) { print "UNSAFE_SYMLINK_TARGET:" name "->" tgt; exit }
       } else {
         name = line
+        tgt = ""
       }
-      if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) { print "UNSAFE_PATH:" name; exit }
+      norm = check_entry_path(name)
+      if (norm == "") {
+        print "UNSAFE_PATH:" name
+        bad = 1
+        exit 1
+      }
+      if (t == "l") {
+        if (norm == "." || !check_symlink_confined(norm, tgt)) {
+          print "UNSAFE_SYMLINK_TARGET:" name "->" tgt
+          bad = 1
+          exit 1
+        }
+        symlinks[norm] = 1
+      }
+      all_paths[count] = norm
     }
-  ')"
-  if [ -n "$bad_entries" ]; then
-    die "refusing unsafe release archive entry: ${bad_entries}"
+    END {
+      if (bad) exit 1
+      if (count == 0) {
+        print "EMPTY_ARCHIVE"
+        exit 1
+      }
+      # Refuse any archive entry whose ancestor component is itself a symlink in the archive
+      for (idx_p = 1; idx_p <= count; idx_p++) {
+        p = all_paths[idx_p]
+        if (p == ".") continue
+        n_s = split(p, parts, "/")
+        anc = ""
+        for (j = 1; j < n_s; j++) {
+          anc = (anc == "" ? parts[j] : anc "/" parts[j])
+          if (anc in symlinks) {
+            print "SYMLINK_PARENT_TRAVERSAL:" p " via " anc
+            exit 1
+          }
+        }
+      }
+    }
+  ')" || awk_rc=$?
+  if [ "$awk_rc" -ne 0 ] || [ -n "$bad_entries" ]; then
+    die "refusing unsafe release archive entry: ${bad_entries:-awk validator failed (exit ${awk_rc})}"
   fi
 }
 
@@ -2134,12 +2691,16 @@ systemd_stage_and_activate_release() {
     die "release archive missing bundled node/bin/node"
   fi
 
-  # Mandatory --smoke-test gate BEFORE switching `current` symlink (D11); drop to nobody when real root!
+  # Mandatory --smoke-test gate BEFORE switching `current` symlink (D11); drop to nobody without ctty when real root!
   smoke_ok=0
   if [ "$REAL_UID" -eq 0 ] && getent passwd nobody >/dev/null 2>&1; then
-    if "$RUNUSER_BIN" -u nobody -- env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="/tmp" \
-      "$STAGED_NODE" "${staging_dir}/src/server.mjs" --smoke-test >&2; then
+    if run_as_user_no_ctty 30 nobody merge \
+      "PATH=/usr/local/bin:/usr/bin:/bin" "HOME=/tmp" \
+      "$STAGED_NODE" "${staging_dir}/src/server.mjs" --smoke-test; then
+      [ -z "$RUN_NO_CTTY_OUT" ] || printf '%s\n' "$RUN_NO_CTTY_OUT" >&2
       smoke_ok=1
+    else
+      [ -z "$RUN_NO_CTTY_OUT" ] || printf '%s\n' "$RUN_NO_CTTY_OUT" >&2
     fi
   else
     if "$STAGED_NODE" "${staging_dir}/src/server.mjs" --smoke-test >&2; then
@@ -2152,24 +2713,34 @@ systemd_stage_and_activate_release() {
   fi
   log "Smoke-test gate passed for release ${VERSION}"
 
+  cur_target=""
+  if [ -L "${OPT_BASE}/current" ]; then
+    cur_target="$(readlink "${OPT_BASE}/current")"
+  fi
+
+  # Never move a live release dir out from under `current`:
+  # if releases/<VERSION> already exists and is active, install into a unique sibling dir and
+  # atomically switch `current` (and `previous`) so running units never see a dangling symlink.
   final_rel="${OPT_BASE}/releases/${VERSION}"
-  if [ -d "$final_rel" ]; then
-    rm -rf "${final_rel}.old.$$"
-    mv "$final_rel" "${final_rel}.old.$$"
-    mv "$staging_dir" "$final_rel"
-    rm -rf "${final_rel}.old.$$"
+  if [ -e "$final_rel" ]; then
+    if [ "$cur_target" = "$final_rel" ]; then
+      final_rel="${OPT_BASE}/releases/${VERSION}.r.$(date +%s).$$"
+      mv "$staging_dir" "$final_rel"
+    else
+      rm -rf "${final_rel}.old.$$"
+      mv "$final_rel" "${final_rel}.old.$$"
+      mv "$staging_dir" "$final_rel"
+      rm -rf "${final_rel}.old.$$"
+    fi
   else
     mv "$staging_dir" "$final_rel"
   fi
 
   # Preserve previous release target for rollback (D11)
-  if [ -L "${OPT_BASE}/current" ]; then
-    prev_target="$(readlink "${OPT_BASE}/current")"
-    if [ "$prev_target" != "$final_rel" ]; then
-      tmp_prev="${OPT_BASE}/.previous.tmp.$$"
-      ln -s "$prev_target" "$tmp_prev"
-      mv -Tf "$tmp_prev" "${OPT_BASE}/previous"
-    fi
+  if [ -n "$cur_target" ] && [ "$cur_target" != "$final_rel" ]; then
+    tmp_prev="${OPT_BASE}/.previous.tmp.$$"
+    ln -s "$cur_target" "$tmp_prev"
+    mv -Tf "$tmp_prev" "${OPT_BASE}/previous"
   fi
 
   # Atomically switch `current` symlink
@@ -2313,16 +2884,19 @@ EOF
   fi
   "$SYSTEMCTL_BIN" daemon-reload
 
-  # Generate server.seed once as the key-holder user (pass --instance + --config-dir)
+  # Generate server.seed once as the key-holder user without root's ctty (pass --instance + --config-dir)
   if [ -n "$NODE_BIN_ARG" ]; then
     key_node="$NODE_BIN_ARG"
   else
     key_node="${OPT_BASE}/current/node/bin/node"
   fi
-  PUBKEY="$("$RUNUSER_BIN" -u "$KH_USER" -- env -i \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    HOME="/tmp" \
-    "$key_node" "${OPT_BASE}/current/src/cli.mjs" --instance "$INSTANCE" --config-dir "$ETC_DIR" --state "$STATE_DIR" key)"
+  if ! run_as_user_no_ctty 30 "$KH_USER" discard \
+    "PATH=/usr/local/bin:/usr/bin:/bin" \
+    "HOME=/tmp" \
+    "$key_node" "${OPT_BASE}/current/src/cli.mjs" --instance "$INSTANCE" --config-dir "$ETC_DIR" --state "$STATE_DIR" key; then
+    die "failed to generate/read server.seed as key-holder user '${KH_USER}'"
+  fi
+  PUBKEY="$RUN_NO_CTTY_OUT"
   log "Server P2P public key: ${PUBKEY}"
 
   # Real bounded Unix-socket connectivity check using staged Node binary
@@ -2368,12 +2942,18 @@ systemd_uninstall() {
 }
 
 systemd_upgrade() {
+  if [ "$VERSION_EXPLICIT" -eq 0 ] && [ -z "$TARBALL_PATH" ] && [ -L "${OPT_BASE}/current" ]; then
+    cur_rel_name="$(basename -- "$(readlink "${OPT_BASE}/current")")"
+    if [ "$cur_rel_name" = "$VERSION" ]; then
+      usage_err "already running release ${VERSION}; pass --version VER (or --tarball PATH) to upgrade"
+    fi
+  fi
   systemd_stage_and_activate_release
   systemd_install_unit_templates
   "$SYSTEMCTL_BIN" daemon-reload
   for ef in "${ETC_DIR}"/*.env; do
     [ -f "$ef" ] || continue
-    inst="$(basename "$ef" .env)"
+    inst="$(basename -- "$ef" .env)"
     "$SYSTEMCTL_BIN" restart "hermes-p2p-ticketer@${inst}.service" "hermes-p2p@${inst}.service"
   done
   log "Upgraded to release ${VERSION} (previous release preserved for rollback at ${OPT_BASE}/previous)."
@@ -2385,15 +2965,27 @@ systemd_rollback() {
   [ -d "$prev_rel" ] || die "previous release target does not exist: ${prev_rel}"
   [ -f "${prev_rel}/src/server.mjs" ] || die "previous release target is incomplete: ${prev_rel}"
 
+  old_cur=""
+  if [ -L "${OPT_BASE}/current" ]; then
+    old_cur="$(readlink "${OPT_BASE}/current")"
+  fi
+
   tmp_link="${OPT_BASE}/.current.tmp.$$"
   ln -s "$prev_rel" "$tmp_link"
   mv -Tf "$tmp_link" "${OPT_BASE}/current"
+
+  # Swap `previous` to point to the release we rolled back from so a subsequent rollback toggles cleanly.
+  if [ -n "$old_cur" ] && [ "$old_cur" != "$prev_rel" ] && [ -d "$old_cur" ]; then
+    tmp_prev="${OPT_BASE}/.previous.tmp.$$"
+    ln -s "$old_cur" "$tmp_prev"
+    mv -Tf "$tmp_prev" "${OPT_BASE}/previous"
+  fi
 
   systemd_install_unit_templates
   "$SYSTEMCTL_BIN" daemon-reload
   for ef in "${ETC_DIR}"/*.env; do
     [ -f "$ef" ] || continue
-    inst="$(basename "$ef" .env)"
+    inst="$(basename -- "$ef" .env)"
     "$SYSTEMCTL_BIN" restart "hermes-p2p-ticketer@${inst}.service" "hermes-p2p@${inst}.service"
   done
   log "Rolled back atomically to ${prev_rel} and restarted package units."
@@ -2416,9 +3008,14 @@ systemd_reconcile() {
       INSTALL_PREFIX) [ -n "$PREFIX" ] || INSTALL_PREFIX="$v" ;;
     esac
   done < "$ENV_FILE"
-  [ -n "${GW_USER:-}" ] && [ -n "${HERMES_HOME_VAL:-}" ] && [ -n "${HERMES_BIN_VAL:-}" ] || die "incomplete instance config in ${ENV_FILE}"
+  if [ -z "${GW_USER:-}" ] || [ -z "${HERMES_HOME_VAL:-}" ] || [ -z "${HERMES_BIN_VAL:-}" ]; then
+    die "incomplete instance config in ${ENV_FILE}"
+  fi
+  validate_no_control_chars "$INSTALL_PREFIX" "INSTALL_PREFIX"
+  INSTALL_PREFIX="${INSTALL_PREFIX%/}"
+  OPT_BASE="${ROOT_DIR}${INSTALL_PREFIX}"
   GW_HOME="$(getent passwd "$GW_USER" 2>/dev/null | cut -d: -f6 || true)"
-  [ -n "$GW_HOME" ] || GW_HOME="$(dirname "$HERMES_HOME_VAL")"
+  [ -n "$GW_HOME" ] || GW_HOME="$(dirname -- "$HERMES_HOME_VAL")"
 
   systemd_write_instance_dropins
   if command -v systemd-tmpfiles >/dev/null 2>&1; then

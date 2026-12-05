@@ -52,9 +52,19 @@ done
 check_dir() {
   target="$1"
   [ -d "$target" ] || { printf 'release-vars: directory not found: %s\n' "$target" >&2; exit 1; }
-  hits="$(grep -rnI -E '@@[A-Z][A-Z0-9_]*@@' "$target" || true)"
-  if [ -n "$hits" ]; then
-    printf 'release-vars: ERROR — unsubstituted placeholder(s) survived in %s:\n%s\n' "$target" "$hits" >&2
+  # Portable POSIX find + awk placeholder guard (works identically across BusyBox, dash, mawk, gawk).
+  # Never uses GNU grep -I or `|| true`; fails closed on ANY scanner error or surviving @@TOKEN@@.
+  scan_out=""
+  scan_rc=0
+  scan_out="$(find "$target" -type f \
+    ! -name '*.tar.gz' ! -name '*.tgz' ! -name '*.tar.xz' ! -name '*.xz' ! -name '*.gz' \
+    -exec awk '/@@[A-Z][A-Z0-9_]*@@/ { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' {} + 2>&1)" || scan_rc=$?
+  if [ "$scan_rc" -ne 0 ]; then
+    printf 'release-vars: ERROR — placeholder scanner failed (exit %s):\n%s\n' "$scan_rc" "$scan_out" >&2
+    exit 1
+  fi
+  if [ -n "$scan_out" ]; then
+    printf 'release-vars: ERROR — unsubstituted placeholder(s) survived in %s:\n%s\n' "$target" "$scan_out" >&2
     exit 1
   fi
 }
