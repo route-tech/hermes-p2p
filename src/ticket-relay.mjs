@@ -43,7 +43,8 @@ if (hasSocketModeFlag && (socketModeArg === null || socketModeArg.startsWith('-'
   console.error('ticket-relay: --socket-mode requires 0600 or 0660')
   process.exit(2)
 }
-const socketModeStr = socketModeArg ?? process.env.HERMES_P2P_SOCKET_MODE ?? '0600'
+const envSocketMode = process.env.HERMES_P2P_SOCKET_MODE || null
+const socketModeStr = socketModeArg ?? envSocketMode ?? '0600'
 const socketMode = ALLOWED_SOCKET_MODES.get(socketModeStr)
 if (socketMode === undefined) {
   console.error('ticket-relay: invalid --socket-mode (allowed: 0600, 0660)')
@@ -317,12 +318,23 @@ const server = net.createServer(sock => {
   sock.on('error', () => conn.teardown())
 })
 
+const prevUmask = process.umask(0o177)
+let umaskRestored = false
+const restoreUmask = () => {
+  if (!umaskRestored) {
+    umaskRestored = true
+    process.umask(prevUmask)
+  }
+}
+
 server.on('error', err => {
+  restoreUmask()
   console.error(`ticket-relay: server error on ${sockPath}: ${err.code || err.message}`)
   process.exit(1)
 })
 
 server.listen(sockPath, () => {
+  restoreUmask()
   try {
     fs.chmodSync(sockPath, socketMode)
   } catch (e) {

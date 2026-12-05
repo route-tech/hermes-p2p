@@ -782,7 +782,7 @@ function scheduleTicketerRespawn (delayMs) {
 }
 
 const KNOWN_TICKETER_ERROR_CODES = new Set([
-  'unsupported', 'spawn_failed',
+  'unsupported', 'spawn_failed', 'shutdown',
   'absent', 'starting', 'draining', 'incompatible', 'inaccessible', 'conflict',
   'invalid_request', 'unsupported_purpose', 'unknown_profile', 'profile_not_served',
   'profile_scope_mismatch', 'ticket_unavailable', 'stale_instance', 'ticketer_exited',
@@ -803,28 +803,6 @@ function sanitizeTicketerCode (raw, fallback = 'unknown_error') {
   return KNOWN_TICKETER_ERROR_CODES.has(raw) ? raw : fallback
 }
 
-function validateTicketSockPath () {
-  const dir = path.dirname(ticketSockPath)
-  try {
-    const dst = fs.lstatSync(dir)
-    if (dst.isSymbolicLink() || !dst.isDirectory()) {
-      return 'ticketer socket directory is not a real directory'
-    }
-  } catch (e) {
-    if (e.code !== 'ENOENT') return `ticketer socket directory unavailable (${e.code || 'error'})`
-    return null
-  }
-  try {
-    const sst = fs.lstatSync(ticketSockPath)
-    if (sst.isSymbolicLink() || !sst.isSocket()) {
-      return 'ticketer socket path is not a Unix socket'
-    }
-  } catch (e) {
-    if (e.code !== 'ENOENT') return `ticketer socket unavailable (${e.code || 'error'})`
-  }
-  return null
-}
-
 function startTicketer () {
   if (shuttingDown) return null
   if (ticketerTimer) {
@@ -832,32 +810,6 @@ function startTicketer () {
     ticketerTimer = null
   }
   const gen = ++ticketerGen
-  const sockPathErr = validateTicketSockPath()
-  if (sockPathErr) {
-    const t = {
-      gen,
-      sock: null,
-      target: null,
-      pending: new Map(),
-      seq: 0,
-      dead: true,
-      connected: false,
-      lastSockErr: sockPathErr,
-      readyDone: true,
-      helloTimer: null,
-      ready: Promise.reject(Object.assign(new Error(sockPathErr), { code: 'ticket_unavailable', gen, retryable: false }))
-    }
-    t.ready.catch(() => {})
-    ticketer = null
-    status.tickets = 'error'
-    status.apiPort = null
-    status.lastError = sockPathErr
-    writeStatus()
-    warn(`ticketer[#${gen}] ${sockPathErr}`)
-    ticketerBackoffMs = Math.min(ticketerBackoffMs * 2, 30000)
-    scheduleTicketerRespawn()
-    return t
-  }
   const sock = net.connect({ path: ticketSockPath })
   const t = {
     gen,
@@ -917,12 +869,11 @@ function startTicketer () {
       scheduleTicketerRespawn()
     }
 
-    const extractErrCode = (msg, fallback) => {
-      const raw = (typeof msg.error === 'object' && msg.error && typeof msg.error.code === 'string')
-        ? msg.error.code
-        : (typeof msg.error === 'string' ? msg.error : (typeof msg.reason_code === 'string' ? msg.reason_code : null))
-      return sanitizeTicketerCode(raw, fallback)
-    }
+    const extractErrCode = (msg, fallback) => (
+      (typeof msg.error === 'object' && msg.error && msg.error.code)
+        ? String(msg.error.code)
+        : (typeof msg.error === 'string' ? msg.error : String(msg.reason_code || fallback))
+    )
 
     const extractReasonCode = (msg) => {
       const raw = (typeof msg.error === 'object' && msg.error && typeof msg.error.reason_code === 'string')
@@ -985,7 +936,8 @@ function startTicketer () {
           if (code === 'spawn_failed') {
             return failHello('failed to spawn ticketer', 'ticket_unavailable', { retryable: false, killReason: 'spawn failed' })
           }
-          const detail = reasonCode ? `${code} (${reasonCode})` : code
+          const safeCode = sanitizeTicketerCode(code, 'error')
+          const detail = reasonCode ? `${safeCode} (${reasonCode})` : safeCode
           return failHello(`ticketer hello error: ${detail}`, 'ticket_unavailable', { killReason: 'hello error' })
         }
         return failHello('unexpected ticketer hello message', 'ticket_unavailable', { killReason: 'bad hello', quiet: true })
@@ -1002,7 +954,7 @@ function startTicketer () {
           t.pending.delete(firstKey)
           clearTimeout(p.timer)
           const code = extractErrCode(msg, 'invalid_request')
-          p.reject(Object.assign(new Error(`ticket refused: ${code}`), { code, gen }))
+          p.reject(Object.assign(new Error(`ticket refused: ${sanitizeTicketerCode(code)}`), { code, gen }))
         }
         return
       }
@@ -1017,7 +969,7 @@ function startTicketer () {
         p.reject(Object.assign(new Error('malformed ticket'), { code: 'invalid_ticket', httpStatus: 502, retryable: false, gen }))
       } else {
         const code = extractErrCode(msg, 'ticket_unavailable')
-        p.reject(Object.assign(new Error(`ticket refused: ${code}`), { code, gen }))
+        p.reject(Object.assign(new Error(`ticket refused: ${sanitizeTicketerCode(code)}`), { code, gen }))
       }
     }
 
@@ -2040,7 +1992,7 @@ async function handleProxyRequest (req, res) {
       minted = await mintWithSingleRetry(purpose, profile)
     } catch (e) {
       if (isAborted()) return
-      log('rest mint refused:', e?.code || 'error')
+      log('rest mint refused:', sanitizeTicketerCode(e?.code, 'unknown_error'))
       return sendHttpError(req, res, e?.httpStatus || 503, onErrorDetach)
     }
 
@@ -2368,7 +2320,7 @@ async function handleProxyUpgrade (req, socket, head) {
   } catch (e) {
     cleanupCancel()
     if (isAborted()) return
-    log('ws mint/target error:', e?.code || 'error')
+    log('ws mint/target error:', sanitizeTicketerCode(e?.code, 'unknown_error'))
     return sendUpgradeError(socket, e?.httpStatus || 503)
   }
 
