@@ -377,30 +377,80 @@ e2e:docker-stock-hermes:
       hermes-p2p --instance e2e uninstall --purge-state --confirm-instance e2e
       docker rm -f e2e-hermes e2e-testnet
 
-      # ---------- Variant B: host-network e2e with iptables OUTPUT egress drop (D19) ----------
+      # ---------- Variant B: host-network e2e with iptables/ip6tables OUTPUT egress drop (D19) ----------
       # Install fail-closed egress firewall in the privileged dind netns BEFORE starting host-net stock Hermes:
-      # allow ONLY loopback, Docker bridges, and established replies from local dockerd API ports (2376/2375); DROP all other egress.
+      # build a dedicated P2P_EGRESS_LOCK chain with ACCEPT rules first (loopback, Docker bridges, established
+      # replies from local dockerd API ports 2376/2375) and DROP last, then jump atomically from OUTPUT rule 1.
+      # Apply to BOTH iptables and ip6tables (failing closed if ip6tables is unavailable or fails while IPv6 is enabled).
       docker run --rm --network host --cap-add NET_ADMIN --entrypoint sh "$DOCKER_DIND_IMAGE" -eu -c '
-        iptables -I OUTPUT 1 -j DROP
-        iptables -I OUTPUT 1 -o br-+ -j ACCEPT
-        iptables -I OUTPUT 1 -o docker0 -j ACCEPT
-        iptables -I OUTPUT 1 -p tcp --sport 2376 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        iptables -I OUTPUT 1 -p tcp --sport 2375 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        iptables -I OUTPUT 1 -o lo -j ACCEPT
-        if command -v ip6tables >/dev/null 2>&1; then
-          ip6tables -I OUTPUT 1 -j DROP || true
-          ip6tables -I OUTPUT 1 -p tcp --sport 2376 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT || true
-          ip6tables -I OUTPUT 1 -p tcp --sport 2375 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT || true
-          ip6tables -I OUTPUT 1 -o lo -j ACCEPT || true
+        install_and_verify_chain() {
+          _tool="$1"
+          "$_tool" -N P2P_EGRESS_LOCK 2>/dev/null || "$_tool" -F P2P_EGRESS_LOCK
+          "$_tool" -A P2P_EGRESS_LOCK -o lo -j ACCEPT
+          "$_tool" -A P2P_EGRESS_LOCK -o docker0 -j ACCEPT
+          "$_tool" -A P2P_EGRESS_LOCK -o br-+ -j ACCEPT
+          "$_tool" -A P2P_EGRESS_LOCK -p tcp --sport 2376 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          "$_tool" -A P2P_EGRESS_LOCK -p tcp --sport 2375 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          "$_tool" -A P2P_EGRESS_LOCK -j DROP
+          "$_tool" -C OUTPUT -j P2P_EGRESS_LOCK 2>/dev/null || "$_tool" -I OUTPUT 1 -j P2P_EGRESS_LOCK
+
+          _out_first="$("$_tool" -S OUTPUT | awk '\''$1 == "-A" && $2 == "OUTPUT" { print; exit }'\'')"
+          if [ "$_out_first" != "-A OUTPUT -j P2P_EGRESS_LOCK" ]; then
+            echo "ERROR: ${_tool} OUTPUT rule 1 is not P2P_EGRESS_LOCK (got: ${_out_first})" >&2
+            exit 1
+          fi
+          _chain_rules="$("$_tool" -S P2P_EGRESS_LOCK | awk '\''$1 == "-A" && $2 == "P2P_EGRESS_LOCK"'\'')"
+          printf "%s\n" "$_chain_rules" | awk '\''
+            $0 == "-A P2P_EGRESS_LOCK -o lo -j ACCEPT" { saw_lo = NR }
+            $0 == "-A P2P_EGRESS_LOCK -o docker0 -j ACCEPT" { saw_docker0 = NR }
+            $0 == "-A P2P_EGRESS_LOCK -o br-+ -j ACCEPT" { saw_br = NR }
+            $0 == "-A P2P_EGRESS_LOCK -j DROP" { drop_nr = NR; drops++ }
+            /-j ACCEPT$/ { if (drop_nr > 0) bad_order = 1; accepts++ }
+            END {
+              if (bad_order || drops != 1 || drop_nr != NR || accepts < 5 || !saw_lo || !saw_docker0 || !saw_br || saw_lo >= drop_nr || saw_docker0 >= drop_nr || saw_br >= drop_nr) {
+                exit 1
+              }
+            }
+          '\'' || {
+            echo "ERROR: ${_tool} P2P_EGRESS_LOCK rule order invalid (ACCEPT rules must precede final DROP)" >&2
+            exit 1
+          }
+        }
+
+        install_and_verify_chain iptables
+
+        ipv6_disabled=0
+        if [ ! -d /proc/sys/net/ipv6 ]; then
+          ipv6_disabled=1
+        elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" = "1" ] \
+          && [ "$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo 0)" = "1" ] \
+          && [ ! -s /proc/net/if_inet6 ]; then
+          ipv6_disabled=1
+        fi
+        if [ "$ipv6_disabled" -eq 0 ]; then
+          if ! command -v ip6tables >/dev/null 2>&1; then
+            echo "ERROR: IPv6 is enabled in host netns but ip6tables is unavailable" >&2
+            exit 1
+          fi
+          install_and_verify_chain ip6tables
         fi
       '
-      # Verify the egress drop with a failing outbound TCP probe AND failing outbound UDP probe before starting stock Hermes!
-      if docker run --rm --network host --entrypoint /usr/local/bin/node hermes-p2p:ci -e 'import("node:net").then(({default:net})=>{const s=net.connect({host:"1.1.1.1",port:443});const t=setTimeout(()=>{s.destroy();process.exit(1)},2500);s.on("connect",()=>{clearTimeout(t);s.destroy();process.exit(0)});s.on("error",()=>{clearTimeout(t);process.exit(1)})})'; then
-        echo "ERROR: host-network egress drop verification failed (outbound TCP 1.1.1.1:443 succeeded)" >&2
+      # Verify the egress drop with fast-failing TCP + UDP probes to RFC 5737 / RFC 3849 TEST-NET addresses
+      # (192.0.2.1 and 2001:db8::1) — never touching any public host or real DHT bootstrap IP.
+      if docker run --rm --network host --entrypoint /usr/local/bin/node hermes-p2p:ci -e 'import("node:net").then(({default:net})=>{const s=net.connect({host:"192.0.2.1",port:49737,family:4});const t=setTimeout(()=>{s.destroy();process.exit(1)},1500);s.on("connect",()=>{clearTimeout(t);s.destroy();process.exit(0)});s.on("error",()=>{clearTimeout(t);process.exit(1)})})'; then
+        echo "ERROR: host-network egress drop verification failed (outbound IPv4 TCP 192.0.2.1:49737 succeeded)" >&2
         exit 1
       fi
-      if docker run --rm --network host --entrypoint /usr/local/bin/node hermes-p2p:ci /opt/hermes-p2p/src/probe.mjs --bootstrap 88.99.3.86:49737 --timeout 1500 >/dev/null 2>&1; then
-        echo "ERROR: host-network egress drop verification failed (outbound UDP bootstrap probe succeeded)" >&2
+      if docker run --rm --network host --entrypoint /usr/local/bin/node hermes-p2p:ci /opt/hermes-p2p/src/probe.mjs --bootstrap 192.0.2.1:49737 --timeout 1500 >/dev/null 2>&1; then
+        echo "ERROR: host-network egress drop verification failed (outbound IPv4 UDP 192.0.2.1:49737 succeeded)" >&2
+        exit 1
+      fi
+      if docker run --rm --network host --entrypoint /usr/local/bin/node hermes-p2p:ci -e 'import("node:net").then(({default:net})=>{const s=net.connect({host:"2001:db8::1",port:49737,family:6});const t=setTimeout(()=>{s.destroy();process.exit(1)},1500);s.on("connect",()=>{clearTimeout(t);s.destroy();process.exit(0)});s.on("error",()=>{clearTimeout(t);process.exit(1)})})'; then
+        echo "ERROR: host-network egress drop verification failed (outbound IPv6 TCP [2001:db8::1]:49737 succeeded)" >&2
+        exit 1
+      fi
+      if docker run --rm --network host --entrypoint /usr/local/bin/node hermes-p2p:ci -e 'import("node:dgram").then(({default:dgram})=>{const s=dgram.createSocket("udp6");const t=setTimeout(()=>{s.close();process.exit(1)},1000);s.on("message",()=>{clearTimeout(t);s.close();process.exit(0)});s.on("error",()=>{clearTimeout(t);s.close();process.exit(1)});s.send(Buffer.from([0]),49737,"2001:db8::1",(err)=>{if(err){clearTimeout(t);s.close();process.exit(1)}})})'; then
+        echo "ERROR: host-network egress drop verification failed (outbound IPv6 UDP [2001:db8::1]:49737 succeeded)" >&2
         exit 1
       fi
       docker volume create e2e-hermes-host-home

@@ -234,7 +234,11 @@ test('supply chain: vendored Node release keys, build-tarball.sh hardening, Dock
   assert.ok(!ci.includes("host:'0.0.0.0'") && !ci.includes('host: "0.0.0.0"'), 'CI e2e testnet must not bind 0.0.0.0')
   assert.ok(ci.includes('(.sidecar.ts // "") > $prev'), 'CI e2e must wait for fresh status.json after reconcile')
   assert.ok(ci.includes('.ws_roundtrip == true'), 'CI e2e must assert real WS frame round trip')
-  assert.ok(ci.includes('iptables -I OUTPUT 1 -j DROP'), 'CI host-network e2e must install fail-closed iptables OUTPUT DROP')
+  assert.ok(ci.includes('P2P_EGRESS_LOCK'), 'CI host-network e2e must use dedicated P2P_EGRESS_LOCK chain')
+  assert.ok(ci.includes('install_and_verify_chain iptables') && ci.includes('install_and_verify_chain ip6tables'), 'CI host-network e2e must install and verify both iptables and ip6tables chains')
+  assert.ok(!/ip6tables[^\n]*\|\|\s*true/.test(ci), 'CI host-network e2e must NEVER ignore ip6tables failures with || true')
+  assert.ok(!ci.includes('88.99.3.86') && !ci.includes('142.93.90.113') && !ci.includes('138.68.147.8') && !ci.includes('1.1.1.1'), 'CI egress verification must NEVER probe public hosts or real DHT bootstrap IPs')
+  assert.ok(ci.includes('192.0.2.1') && ci.includes('2001:db8::1'), 'CI egress verification must probe non-public RFC 5737 / RFC 3849 TEST-NET addresses')
   assert.ok(ci.includes('host-network egress drop verification failed'), 'CI host-network e2e must verify outbound egress drop before starting stock Hermes')
   assert.ok(ci.includes('e2e-hermes-host'), 'CI must cover host-network stock-Hermes e2e variant')
   assert.ok(ci.includes('.status == "OK"'), 'CI e2e doctor assertion must match OK status string')
@@ -320,6 +324,180 @@ test('scripts/ci-check.py: validates real .gitlab-ci.yml with PyYAML + sh -n and
     const rBadPy = spawnSync(py, [CI_CHECK, '--file', badPy], { encoding: 'utf8' })
     assert.equal(rBadPy.status, 1)
     assert.match(rBadPy.stdout, /invisible to \/usr\/local\/bin\/python3/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('CI Variant B host-network egress isolation (codex 3 / claude 2 / agy 1): atomic ACCEPT-before-DROP order for iptables & ip6tables, fail-closed on missing/failing ip6tables', () => {
+  const ci = fs.readFileSync(GITLAB_CI, 'utf8')
+  const startMarker = 'docker run --rm --network host --cap-add NET_ADMIN --entrypoint sh "$DOCKER_DIND_IMAGE" -eu -c \''
+  const startIdx = ci.indexOf(startMarker)
+  assert.ok(startIdx > 0, 'Variant B egress firewall command must exist in .gitlab-ci.yml')
+  const endIdx = ci.indexOf('\n      # Verify the egress drop', startIdx)
+  assert.ok(endIdx > startIdx, 'Variant B egress verification comment must follow firewall command')
+  const firewallCmd = ci.slice(startIdx, endIdx)
+
+  const tmp = mkTempDir('p2p-ci-egress-')
+  try {
+    // Stub `docker` that forwards `sh -eu -c <innerScript>` directly to /bin/sh so we test the exact
+    // quoting and inner shell logic from .gitlab-ci.yml verbatim without launching any container!
+    const writeTableStub = (dir, name, stateFile, logFile) => {
+      const p = path.join(dir, name)
+      fs.writeFileSync(p, `#!/usr/bin/env node
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify([${JSON.stringify(name)}, ...args]) + '\\n')
+const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'))
+const failKey = ${JSON.stringify(name)}
+if (cfg.failAll?.[failKey]) { console.error(failKey + ': simulated failure'); process.exit(1) }
+if (cfg.failOn?.[failKey] && args.includes(cfg.failOn[failKey])) { console.error(failKey + ': simulated rule failure'); process.exit(1) }
+cfg.chains = cfg.chains || {}
+cfg.chains[failKey] = cfg.chains[failKey] || { OUTPUT: [] }
+const chains = cfg.chains[failKey]
+if (args[0] === '-N') {
+  const ch = args[1]
+  if (chains[ch]) { console.error('Chain already exists'); process.exit(1) }
+  chains[ch] = []
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(cfg, null, 2))
+  process.exit(0)
+}
+if (args[0] === '-F') {
+  chains[args[1]] = []
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(cfg, null, 2))
+  process.exit(0)
+}
+if (args[0] === '-A') {
+  const ch = args[1]
+  chains[ch] = chains[ch] || []
+  chains[ch].push('-A ' + ch + ' ' + args.slice(2).join(' '))
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(cfg, null, 2))
+  process.exit(0)
+}
+if (args[0] === '-C') {
+  const ch = args[1]
+  const rule = '-A ' + ch + ' ' + args.slice(2).join(' ')
+  process.exit((chains[ch] || []).includes(rule) ? 0 : 1)
+}
+if (args[0] === '-I') {
+  const ch = args[1]
+  const idx = Math.max(0, Number(args[2]) - 1)
+  const rule = '-A ' + ch + ' ' + args.slice(3).join(' ')
+  chains[ch] = chains[ch] || []
+  chains[ch].splice(idx, 0, rule)
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(cfg, null, 2))
+  process.exit(0)
+}
+if (args[0] === '-S') {
+  const ch = args[1]
+  if (cfg.corruptOrder?.[failKey] && ch === 'P2P_EGRESS_LOCK') {
+    console.log('-N P2P_EGRESS_LOCK')
+    console.log('-A P2P_EGRESS_LOCK -j DROP')
+    console.log('-A P2P_EGRESS_LOCK -o lo -j ACCEPT')
+    process.exit(0)
+  }
+  console.log(ch === 'OUTPUT' ? '-P OUTPUT ACCEPT' : '-N ' + ch)
+  for (const r of (chains[ch] || [])) console.log(r)
+  process.exit(0)
+}
+process.exit(0)
+`, { mode: 0o755 })
+      fs.chmodSync(p, 0o755)
+      return p
+    }
+
+    const runScenario = (label, { includeIp6tables = true, failAll = {}, failOn = {}, corruptOrder = {} } = {}) => {
+      const sDir = path.join(tmp, label)
+      const sBin = path.join(sDir, 'bin')
+      fs.mkdirSync(sBin, { recursive: true, mode: 0o755 })
+      const stateFile = path.join(sDir, 'state.json')
+      const logFile = path.join(sDir, 'calls.log')
+      fs.writeFileSync(stateFile, JSON.stringify({ failAll, failOn, corruptOrder, chains: {} }, null, 2))
+      fs.writeFileSync(logFile, '')
+
+      writeTableStub(sBin, 'iptables', stateFile, logFile)
+      if (includeIp6tables) writeTableStub(sBin, 'ip6tables', stateFile, logFile)
+      // Symlink standard utilities except iptables/ip6tables so missing ip6tables really is absent from PATH!
+      for (const util of ['sh', 'awk', 'cat', 'echo', 'printf', 'env']) {
+        const which = spawnSync('/bin/sh', ['-c', `command -v ${util}`], { encoding: 'utf8' }).stdout.trim()
+        if (which && fs.existsSync(which)) {
+          try { fs.symlinkSync(which, path.join(sBin, util)) } catch {}
+        }
+      }
+      const nodeDir = path.dirname(process.execPath)
+      try { fs.symlinkSync(process.execPath, path.join(sBin, 'node')) } catch {}
+      const dockerStub = path.join(sBin, 'docker')
+      fs.writeFileSync(dockerStub, `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process'
+const args = process.argv.slice(2)
+const cIdx = args.indexOf('-c')
+if (cIdx < 0 || !args[cIdx + 1]) process.exit(2)
+const r = spawnSync('/bin/sh', ['-eu', '-c', args[cIdx + 1]], { stdio: 'inherit', env: process.env })
+process.exit(r.status === null ? 1 : r.status)
+`, { mode: 0o755 })
+      fs.chmodSync(dockerStub, 0o755)
+
+      const res = spawnSync('/bin/sh', ['-eu', '-c', firewallCmd], {
+        encoding: 'utf8',
+        env: cleanTestEnv({
+          PATH: `${sBin}:${nodeDir}`,
+          DOCKER_DIND_IMAGE: 'stub-dind'
+        })
+      })
+      const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+      const finalState = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      return { res, calls, finalState }
+    }
+
+    // 1. Happy path: both iptables & ip6tables install ACCEPT rules first, DROP last, and jump OUTPUT atomically at the end!
+    const okRun = runScenario('ok')
+    assert.equal(okRun.res.status, 0, okRun.res.stdout + okRun.res.stderr)
+    const ipv6EnabledHere = fs.existsSync('/proc/sys/net/ipv6/conf/all/disable_ipv6') &&
+      fs.readFileSync('/proc/sys/net/ipv6/conf/all/disable_ipv6', 'utf8').trim() !== '1'
+    const expectedTools = ipv6EnabledHere ? ['iptables', 'ip6tables'] : ['iptables']
+    for (const tool of expectedTools) {
+      const chain = okRun.finalState.chains[tool]?.P2P_EGRESS_LOCK || []
+      const output = okRun.finalState.chains[tool]?.OUTPUT || []
+      assert.equal(output[0], '-A OUTPUT -j P2P_EGRESS_LOCK', `${tool} OUTPUT rule 1 must jump to P2P_EGRESS_LOCK`)
+      assert.equal(chain[chain.length - 1], '-A P2P_EGRESS_LOCK -j DROP', `${tool} DROP must be the final rule`)
+      const dropIdx = chain.indexOf('-A P2P_EGRESS_LOCK -j DROP')
+      const loIdx = chain.indexOf('-A P2P_EGRESS_LOCK -o lo -j ACCEPT')
+      const docker0Idx = chain.indexOf('-A P2P_EGRESS_LOCK -o docker0 -j ACCEPT')
+      const brIdx = chain.indexOf('-A P2P_EGRESS_LOCK -o br-+ -j ACCEPT')
+      assert.ok(loIdx >= 0 && loIdx < dropIdx, `${tool} loopback ACCEPT must precede DROP`)
+      assert.ok(docker0Idx >= 0 && docker0Idx < dropIdx, `${tool} docker0 ACCEPT must precede DROP`)
+      assert.ok(brIdx >= 0 && brIdx < dropIdx, `${tool} br-+ ACCEPT must precede DROP`)
+
+      // Verify exact chronological call order: OUTPUT jump ONLY happens AFTER DROP rule is appended!
+      const toolCalls = okRun.calls.filter(c => c[0] === tool)
+      const dropCallIdx = toolCalls.findIndex(c => c[1] === '-A' && c[2] === 'P2P_EGRESS_LOCK' && c.includes('DROP'))
+      const jumpCallIdx = toolCalls.findIndex(c => c[1] === '-I' && c[2] === 'OUTPUT' && c.includes('P2P_EGRESS_LOCK'))
+      assert.ok(dropCallIdx > 0 && jumpCallIdx > dropCallIdx, `${tool} must populate full chain before atomic OUTPUT jump`)
+    }
+
+    // 2. If iptables fails mid-chain (e.g. conntrack unavailable), script fails AND NEVER installs OUTPUT jump (no dockerd blackout)!
+    const v4Fail = runScenario('v4-conntrack-fail', { failOn: { iptables: 'conntrack' } })
+    assert.notEqual(v4Fail.res.status, 0, 'mid-chain iptables failure must fail closed')
+    assert.deepEqual(v4Fail.finalState.chains.iptables?.OUTPUT || [], [], 'failed iptables chain build must NEVER jump OUTPUT')
+
+    // 3. Reversed rule order reported by iptables -S fails verification!
+    const badOrder = runScenario('v4-bad-order', { corruptOrder: { iptables: true } })
+    assert.notEqual(badOrder.res.status, 0, 'DROP-before-ACCEPT rule order must fail verification')
+    assert.match(badOrder.res.stderr, /rule order invalid/)
+
+    // 4. When IPv6 is enabled: missing ip6tables OR failing ip6tables MUST fail closed (Codex 3 / Claude 2)!
+    if (ipv6EnabledHere) {
+      const noV6 = runScenario('missing-ip6tables', { includeIp6tables: false })
+      assert.notEqual(noV6.res.status, 0, 'missing ip6tables while IPv6 enabled must fail closed')
+      assert.match(noV6.res.stderr, /ip6tables is unavailable/)
+
+      const v6FailAll = runScenario('fail-ip6tables-all', { failAll: { ip6tables: true } })
+      assert.notEqual(v6FailAll.res.status, 0, 'failing ip6tables must fail closed (never swallowed by || true)')
+
+      const v6FailRule = runScenario('fail-ip6tables-conntrack', { failOn: { ip6tables: 'conntrack' } })
+      assert.notEqual(v6FailRule.res.status, 0, 'mid-chain ip6tables failure must fail closed')
+      assert.deepEqual(v6FailRule.finalState.chains.ip6tables?.OUTPUT || [], [], 'failed ip6tables chain build must NEVER jump OUTPUT')
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
