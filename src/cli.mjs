@@ -12,13 +12,19 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import {
   STATUS_FRESH_SECS,
+  SafeFsError,
   UsageError,
+  allowTestHooks,
+  assertStateOutsideHomes,
   configSha,
   createInvite,
   createOrReadKey,
   createStateBackup,
+  createStateBackupBuffer,
+  discoverForbiddenHomes,
   inspectSeed,
   maybeReexecAsKeyHolder,
+  openRegularReadSafe,
   pairDevice,
   parseBootstrapList,
   parseIsoTs,
@@ -31,7 +37,8 @@ import {
   revokeInvite,
   sanitizeNameHint,
   unpairDevice,
-  validateInstanceName
+  validateInstanceName,
+  writeArchiveFileSafe
 } from './state.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -174,7 +181,9 @@ function parseArgv (argv) {
 
   const VALUE_FLAGS = new Set([
     '--instance', '-i', '--state', '--config-dir',
-    '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version'
+    '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version',
+    '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image',
+    '--gateway-uid', '--gateway-gid'
   ])
   const cmdFlags = {}
   const positionals = []
@@ -228,7 +237,7 @@ function parseArgv (argv) {
       opts.configDir = a.slice('--config-dir='.length)
       continue
     }
-    if (a === '--no-net' || a === '--force' || a === '--purge-state' || a === '--yes' || a === '--all' || a === '--dry-run' || a === '--keyholder-only') {
+    if (a === '--no-net' || a === '--force' || a === '--purge-state' || a === '--yes' || a === '--all' || a === '--dry-run' || a === '--keyholder-only' || a === '--stdout' || a === '--stdin') {
       cmdFlags[a.slice(2)] = true
       continue
     }
@@ -262,11 +271,11 @@ function parseArgv (argv) {
   return opts
 }
 
-function resolveStateContext (opts) {
+function resolveStateContext (opts, { requireRootConfig = false } = {}) {
   let instanceCfg = null
   const instanceName = opts.instance || 'default'
   try {
-    instanceCfg = readRootInstanceConfig(instanceName, { configDir: opts.configDir, requireRootOwned: false }).values
+    instanceCfg = readRootInstanceConfig(instanceName, { configDir: opts.configDir, requireRootOwned: requireRootConfig }).values
   } catch {}
 
   let stateDir = opts.state || process.env.HERMES_P2P_STATE || null
@@ -278,9 +287,11 @@ function resolveStateContext (opts) {
     }
   }
 
-  const forbiddenHomes = []
-  if (instanceCfg && instanceCfg.HERMES_HOME) forbiddenHomes.push(instanceCfg.HERMES_HOME)
-  if (process.env.HERMES_HOME) forbiddenHomes.push(process.env.HERMES_HOME)
+  const forbiddenHomes = discoverForbiddenHomes({
+    instanceCfg,
+    configDir: opts.configDir,
+    env: process.env
+  })
 
   const bootstrapRaw = opts.cmdFlags.bootstrap ?? process.env.HERMES_P2P_BOOTSTRAP ?? (instanceCfg && instanceCfg.HERMES_P2P_BOOTSTRAP) ?? ''
 
@@ -293,6 +304,211 @@ function resolveStateContext (opts) {
     forbiddenHomes,
     bootstrapRaw
   }
+}
+
+function resolveSystemctlBin (realEuid) {
+  if (realEuid === 0) {
+    if (fs.existsSync('/usr/bin/systemctl')) return '/usr/bin/systemctl'
+    if (fs.existsSync('/bin/systemctl')) return '/bin/systemctl'
+    return '/usr/bin/systemctl'
+  }
+  return 'systemctl'
+}
+
+function readStdinBounded (maxBytes = 16 * 1024 * 1024) {
+  const chunks = []
+  let total = 0
+  const limit = maxBytes + 1
+  const buf = Buffer.allocUnsafe(65536)
+  while (total < limit) {
+    let n
+    try {
+      n = fs.readSync(0, buf, 0, Math.min(buf.length, limit - total), null)
+    } catch (e) {
+      if (e.code === 'EAGAIN') continue
+      throw e
+    }
+    if (n === 0) break
+    chunks.push(Buffer.from(buf.subarray(0, n)))
+    total += n
+  }
+  if (total > maxBytes) {
+    throw new SafeFsError(`stdin archive exceeds ${maxBytes} byte limit`, 'TOO_LARGE')
+  }
+  return Buffer.concat(chunks, total)
+}
+
+function parseSudoOwner (realEuid) {
+  if (realEuid !== 0) return { uid: null, gid: null }
+  const su = process.env.SUDO_UID
+  const sg = process.env.SUDO_GID
+  if (su && sg && /^[0-9]+$/.test(su) && /^[0-9]+$/.test(sg)) {
+    const uid = Number(su)
+    const gid = Number(sg)
+    if (Number.isSafeInteger(uid) && uid >= 0 && Number.isSafeInteger(gid) && gid >= 0) {
+      return { uid, gid }
+    }
+  }
+  return { uid: null, gid: null }
+}
+
+function quiesceSystemdUnit (instName, cfg, realEuid) {
+  if (!cfg || cfg.MODE !== 'systemd') return null
+  const systemctl = resolveSystemctlBin(realEuid)
+  const unit = `hermes-p2p@${instName}.service`
+  const st = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8' })
+  if (st.error) {
+    throw new Error(`cannot query service state via ${systemctl}: ${st.error.code || st.error.message}`)
+  }
+  const state = (st.stdout || '').trim()
+  if (st.status === 0 || state === 'active' || state === 'activating' || state === 'reloading') {
+    const stopRes = spawnSync(systemctl, ['stop', unit], { stdio: 'inherit' })
+    if (stopRes.error || stopRes.status !== 0) {
+      throw new Error(`failed to stop ${unit} before backup/restore (exit ${stopRes.status ?? 'error'}); aborting`)
+    }
+    const postSt = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8' })
+    const postState = (postSt.stdout || '').trim()
+    if (postSt.status === 0 || postState === 'active') {
+      throw new Error(`${unit} is still active after stop; aborting backup/restore`)
+    }
+    return { unit, systemctl }
+  }
+  return null
+}
+
+function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, instName, scriptPath }) {
+  const isBackup = opts.cmd === 'backup'
+  const isStreamOut = isBackup && (Boolean(opts.cmdFlags.stdout) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-'))
+  const isStreamIn = !isBackup && (Boolean(opts.cmdFlags.stdin) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-'))
+
+  // 1. Validate CLI arguments BEFORE touching any service or reading state.
+  if (isBackup) {
+    if (isStreamOut && opts.cmdArgs.length > 1) {
+      throw new UsageError('usage: hermes-p2p backup <archive.tar|->')
+    }
+    if (!isStreamOut && opts.cmdArgs.length !== 1) {
+      throw new UsageError('usage: hermes-p2p backup <archive.tar>')
+    }
+  } else {
+    if (isStreamIn && opts.cmdArgs.length > 1) {
+      throw new UsageError('usage: hermes-p2p restore <archive.tar|-> [--force]')
+    }
+    if (!isStreamIn && opts.cmdArgs.length !== 1) {
+      throw new UsageError('usage: hermes-p2p restore <archive.tar> [--force]')
+    }
+  }
+
+  // 2. Read root-owned instance config (fails closed if missing/untrusted).
+  const cfg = readRootInstanceConfig(instName, { configDir: opts.configDir, requireRootOwned: requireRootConfig }).values
+
+  // 3. Validate host archive path / read input archive on the privileged host side BEFORE quiescing
+  //    so the dropped key-holder process NEVER needs access to the host archive path!
+  let outAbs = null
+  let restoreBuf = null
+  if (isBackup && !isStreamOut) {
+    outAbs = path.resolve(opts.cmdArgs[0])
+    if (!outAbs || outAbs.includes('\0')) throw new UsageError('invalid backup output path')
+    const stateCheckDir = opts.state || cfg.STATE_DIR || path.join('/var/lib/hermes-p2p', instName)
+    if (stateCheckDir && (outAbs === path.resolve(stateCheckDir) || outAbs.startsWith(path.resolve(stateCheckDir) + '/'))) {
+      throw new SafeFsError(`refusing to write backup archive inside state directory (${outAbs})`, 'UNSAFE_PATH')
+    }
+    const outDirSt = fs.lstatSync(path.dirname(outAbs))
+    if (outDirSt.isSymbolicLink() || !outDirSt.isDirectory()) {
+      throw new SafeFsError('backup output directory must be a real directory', 'NOT_DIR')
+    }
+    try {
+      const existingSt = fs.lstatSync(outAbs)
+      if (existingSt.isSymbolicLink()) throw new SafeFsError(`backup output path ${outAbs} must not be a symlink`, 'SYMLINK')
+      if (!existingSt.isFile()) throw new SafeFsError(`backup output path ${outAbs} is not a regular file`, 'NOT_REGULAR')
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e
+    }
+  } else if (!isBackup) {
+    if (isStreamIn) {
+      restoreBuf = readStdinBounded(16 * 1024 * 1024)
+    } else {
+      const archAbs = path.resolve(opts.cmdArgs[0])
+      restoreBuf = openRegularReadSafe(archAbs, { label: archAbs, expectedUid: null, maxBytes: 16 * 1024 * 1024, maxNlink: 1 }).data
+    }
+  }
+
+  // 4. Quiesce the key-holder service (failed stop ABORTS — never suppressed!).
+  const quiesced = quiesceSystemdUnit(instName, cfg, realEuid)
+  let exitCode = 1
+  try {
+    const childArgs = ['--instance', instName, '--config-dir', opts.configDir]
+    if (opts.state) childArgs.push('--state', opts.state)
+
+    if (isBackup) {
+      childArgs.push('backup', '--stdout')
+      const reexec = maybeReexecAsKeyHolder({
+        euid: 0,
+        instanceName: instName,
+        configDir: opts.configDir,
+        scriptPath,
+        rawArgs: childArgs,
+        requireRootConfig,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      const stderrText = reexec.stderr ? Buffer.from(reexec.stderr).toString('utf8') : ''
+      if (reexec.status !== 0) {
+        if (stderrText) process.stderr.write(stderrText)
+        exitCode = reexec.status
+      } else {
+        const tarBuf = Buffer.isBuffer(reexec.stdout) ? reexec.stdout : Buffer.from(reexec.stdout || '')
+        try {
+          if (isStreamOut) {
+            process.stdout.write(tarBuf)
+          } else {
+            const { uid: ownerUid, gid: ownerGid } = parseSudoOwner(realEuid)
+            writeArchiveFileSafe(outAbs, tarBuf, {
+              stateDir: opts.state || cfg.STATE_DIR || null,
+              ownerUid,
+              ownerGid
+            })
+            if (opts.asJson) {
+              console.log(JSON.stringify({
+                schema_version: SCHEMA_VERSION,
+                archive: outAbs,
+                classification: 'OWNER-EQUIVALENT-SECRET'
+              }, null, 2))
+            } else {
+              console.log(`Backup written: ${outAbs} (mode 0600, OWNER-EQUIVALENT SECRET)`)
+              console.error('WARNING: This archive contains server.seed (owner-equivalent secret). Store encrypted and never run the same identity on two hosts.')
+            }
+          }
+          exitCode = 0
+        } finally {
+          tarBuf.fill(0)
+        }
+      }
+    } else {
+      childArgs.push('restore', '--stdin')
+      if (opts.cmdFlags.force) childArgs.push('--force')
+      if (opts.asJson) childArgs.push('--json')
+      const reexec = maybeReexecAsKeyHolder({
+        euid: 0,
+        instanceName: instName,
+        configDir: opts.configDir,
+        scriptPath,
+        rawArgs: childArgs,
+        requireRootConfig,
+        stdio: ['pipe', 'inherit', 'inherit'],
+        input: restoreBuf
+      })
+      exitCode = reexec.status
+    }
+  } finally {
+    if (restoreBuf) restoreBuf.fill(0)
+    if (quiesced) {
+      const startRes = spawnSync(quiesced.systemctl, ['start', quiesced.unit], { stdio: 'inherit' })
+      if (startRes.error || startRes.status !== 0) {
+        console.error(`hermes-p2p: failed to restart ${quiesced.unit} after ${opts.cmd}`)
+        if (exitCode === 0) exitCode = 1
+      }
+    }
+  }
+  return exitCode
 }
 
 function parseWaitSecs (raw, fallback = 5.0) {
@@ -410,48 +626,53 @@ export async function main (argv = process.argv.slice(2)) {
 
   // D5: Privileges drop by exec, never in process — when invoked as root for a state-touching command,
   // re-exec as the configured KEYHOLDER_USER from the root-owned instance config BEFORE opening any state file.
-  // D12: For systemd backup/restore invoked as root, quiesce hermes-p2p@<inst>.service around the re-exec!
-  const euid = typeof process.geteuid === 'function' ? process.geteuid() : null
-  const forceRootTest = process.env.HERMES_P2P_TEST_FORCE_ROOT === '1'
-  if ((euid === 0 || forceRootTest) && KEYHOLDER_COMMANDS.has(opts.cmd)) {
+  // Production guard: ignore HERMES_P2P_TEST_FORCE_ROOT whenever real euid === 0 or running from an installed release dir.
+  const realEuid = typeof process.geteuid === 'function' ? process.geteuid() : null
+  const hooksAllowed = allowTestHooks({ euid: realEuid, baseDir: REPO })
+  const forceRootTest = hooksAllowed && process.env.HERMES_P2P_TEST_FORCE_ROOT === '1'
+  const isRootMode = realEuid === 0 || forceRootTest
+  const requireRootConfig = realEuid === 0 ? true : !forceRootTest
+
+  if (isRootMode && KEYHOLDER_COMMANDS.has(opts.cmd)) {
     const instName = opts.instance || 'default'
-    let quiescedUnit = null
     if (opts.cmd === 'backup' || opts.cmd === 'restore') {
       try {
-        const cfg = readRootInstanceConfig(instName, { configDir: opts.configDir, requireRootOwned: !forceRootTest }).values
-        if (cfg.MODE === 'systemd') {
-          const unit = `hermes-p2p@${instName}.service`
-          const st = spawnSync('systemctl', ['is-active', unit], { encoding: 'utf8' })
-          if (st.status === 0 && st.stdout.trim() === 'active') {
-            spawnSync('systemctl', ['stop', unit], { stdio: 'inherit' })
-            quiescedUnit = unit
-          }
-        }
-      } catch {}
+        return handleRootStreamingBackupRestore(opts, {
+          realEuid,
+          requireRootConfig,
+          instName,
+          scriptPath: fileURLToPath(import.meta.url)
+        })
+      } catch (e) {
+        console.error(`hermes-p2p: ${e.message}`)
+        return e instanceof UsageError ? 2 : 1
+      }
     }
     try {
       const reexec = maybeReexecAsKeyHolder({
-        euid: forceRootTest ? 0 : euid,
+        euid: 0,
         instanceName: instName,
         configDir: opts.configDir,
         scriptPath: fileURLToPath(import.meta.url),
         rawArgs: argv,
-        requireRootConfig: !forceRootTest
+        requireRootConfig
       })
       if (reexec.reexeced) return reexec.status
     } catch (e) {
       console.error(`hermes-p2p: privilege drop refused: ${e.message}`)
       return 1
-    } finally {
-      if (quiescedUnit) {
-        spawnSync('systemctl', ['start', quiescedUnit], { stdio: 'inherit' })
-      }
     }
   }
 
-  const ctx = resolveStateContext(opts)
+  const ctx = resolveStateContext(opts, { requireRootConfig: realEuid === 0 })
 
+  // Central D5 Hermes-home exclusion before any state-mutating or capability command.
+  const HOME_GUARDED_COMMANDS = new Set(['key', 'pair', 'unpair', 'invite', 'invite-revoke', 'backup', 'restore'])
   try {
+    if (HOME_GUARDED_COMMANDS.has(opts.cmd)) {
+      assertStateOutsideHomes(ctx.stateDir, ctx.forbiddenHomes)
+    }
+
     switch (opts.cmd) {
       case 'key': {
         const { publicKey, created } = createOrReadKey(ctx.stateDir, { forbiddenHomes: ctx.forbiddenHomes })
@@ -497,7 +718,7 @@ export async function main (argv = process.argv.slice(2)) {
           throw new UsageError('usage: hermes-p2p unpair <64-hex-pubkey|label> [--wait SECS]')
         }
         const waitSecs = parseWaitSecs(opts.cmdFlags.wait, 5.0)
-        const res = unpairDevice(ctx.stateDir, opts.cmdArgs[0], { waitSecs })
+        const res = unpairDevice(ctx.stateDir, opts.cmdArgs[0], { waitSecs, forbiddenHomes: ctx.forbiddenHomes })
         if (opts.asJson) {
           console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
           return 0
@@ -531,7 +752,8 @@ export async function main (argv = process.argv.slice(2)) {
           label: opts.cmdFlags.label !== undefined ? opts.cmdFlags.label : null,
           ttlSecs,
           nameHint,
-          bootstrap: bootList
+          bootstrap: bootList,
+          forbiddenHomes: ctx.forbiddenHomes
         })
 
         const warnings = []
@@ -571,7 +793,7 @@ export async function main (argv = process.argv.slice(2)) {
           throw new UsageError('usage: hermes-p2p invite-revoke <32-hex-invite-id> [--wait SECS]')
         }
         const waitSecs = parseWaitSecs(opts.cmdFlags.wait, 5.0)
-        const res = revokeInvite(ctx.stateDir, opts.cmdArgs[0], { waitSecs })
+        const res = revokeInvite(ctx.stateDir, opts.cmdArgs[0], { waitSecs, forbiddenHomes: ctx.forbiddenHomes })
         if (opts.asJson) {
           console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
           return 0
@@ -788,10 +1010,27 @@ export async function main (argv = process.argv.slice(2)) {
         return await cmdDoctor(opts, ctx)
 
       case 'backup': {
+        const toStdout = Boolean(opts.cmdFlags.stdout) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-')
+        if (toStdout) {
+          if (opts.cmdArgs.length > 1) throw new UsageError('usage: hermes-p2p backup <archive.tar|->')
+          const bk = createStateBackupBuffer(ctx.stateDir, {
+            instanceName: ctx.instanceName,
+            forbiddenHomes: ctx.forbiddenHomes
+          })
+          try {
+            process.stdout.write(bk.tarBuffer)
+          } finally {
+            bk.tarBuffer.fill(0)
+          }
+          return 0
+        }
         if (opts.cmdArgs.length !== 1) {
           throw new UsageError('usage: hermes-p2p backup <archive.tar>')
         }
-        const res = createStateBackup(ctx.stateDir, opts.cmdArgs[0], { instanceName: ctx.instanceName })
+        const res = createStateBackup(ctx.stateDir, opts.cmdArgs[0], {
+          instanceName: ctx.instanceName,
+          forbiddenHomes: ctx.forbiddenHomes
+        })
         if (opts.asJson) {
           console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
         } else {
@@ -802,13 +1041,29 @@ export async function main (argv = process.argv.slice(2)) {
       }
 
       case 'restore': {
-        if (opts.cmdArgs.length !== 1) {
-          throw new UsageError('usage: hermes-p2p restore <archive.tar> [--force]')
+        const fromStdin = Boolean(opts.cmdFlags.stdin) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-')
+        let res
+        if (fromStdin) {
+          if (opts.cmdArgs.length > 1) throw new UsageError('usage: hermes-p2p restore <archive.tar|-> [--force]')
+          const buf = readStdinBounded(16 * 1024 * 1024)
+          try {
+            res = restoreStateBackup(ctx.stateDir, buf, {
+              force: Boolean(opts.cmdFlags.force),
+              forbiddenHomes: ctx.forbiddenHomes,
+              fromBuffer: true
+            })
+          } finally {
+            buf.fill(0)
+          }
+        } else {
+          if (opts.cmdArgs.length !== 1) {
+            throw new UsageError('usage: hermes-p2p restore <archive.tar> [--force]')
+          }
+          res = restoreStateBackup(ctx.stateDir, opts.cmdArgs[0], {
+            force: Boolean(opts.cmdFlags.force),
+            forbiddenHomes: ctx.forbiddenHomes
+          })
         }
-        const res = restoreStateBackup(ctx.stateDir, opts.cmdArgs[0], {
-          force: Boolean(opts.cmdFlags.force),
-          forbiddenHomes: ctx.forbiddenHomes
-        })
         if (opts.asJson) {
           console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
         } else {

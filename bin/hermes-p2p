@@ -20,7 +20,17 @@ resolve_script_dir() {
 BIN_DIR="$(resolve_script_dir "$0")"
 BASE_DIR="$(CDPATH='' cd -P -- "$BIN_DIR/.." && pwd)"
 
-if [ -n "${HERMES_P2P_NODE:-}" ] && [ -x "${HERMES_P2P_NODE}" ]; then
+REAL_UID="$(id -u)"
+IS_INSTALLED=0
+if [ -x "$BASE_DIR/node/bin/node" ]; then
+  IS_INSTALLED=1
+else
+  case "$BASE_DIR" in
+    /opt/hermes-p2p|/opt/hermes-p2p/*|*/releases/*|/usr/local/*|/usr/*) IS_INSTALLED=1 ;;
+  esac
+fi
+
+if [ "$REAL_UID" -ne 0 ] && [ "$IS_INSTALLED" -eq 0 ] && [ -n "${HERMES_P2P_NODE:-}" ] && [ -x "${HERMES_P2P_NODE}" ]; then
   NODE_BIN="$HERMES_P2P_NODE"
 elif [ -x "$BASE_DIR/node/bin/node" ]; then
   NODE_BIN="$BASE_DIR/node/bin/node"

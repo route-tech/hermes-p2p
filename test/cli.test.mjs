@@ -13,6 +13,7 @@ import {
   LockError,
   SafeFsError,
   acquireAllowLock,
+  allowTestHooks,
   createInvite,
   createOrReadKey,
   createStateBackup,
@@ -21,6 +22,7 @@ import {
   ed25519PublicKey,
   encodeInvite,
   inspectSeed,
+  isInstalledReleaseDir,
   maybeReexecAsKeyHolder,
   pairDevice,
   parseAllowlistBytes,
@@ -30,8 +32,11 @@ import {
   readRedeemed,
   recoverRedeemedTempLinks,
   restoreStateBackup,
+  unpairDevice,
   validateTrustedAncestry
 } from '../src/state.mjs'
+import { runDockerInit } from '../src/init-docker.mjs'
+import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -39,17 +44,12 @@ const BIN_CLI = path.join(REPO, 'bin', 'hermes-p2p')
 const CLI_MJS = path.join(REPO, 'src', 'cli.mjs')
 const VECTORS_PATH = path.join(REPO, 'test', 'p2p-invite-vectors.json')
 
-function mkTempDir (prefix) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  fs.chmodSync(d, 0o700)
-  return d
-}
-
-function runCli (args, env = {}) {
+function runCli (args, env = {}, opts = {}) {
   return spawnSync(BIN_CLI, args, {
     encoding: 'utf8',
-    env: { ...process.env, ...env },
-    timeout: 15000
+    env: cleanTestEnv(env),
+    timeout: 15000,
+    ...opts
   })
 }
 
@@ -127,7 +127,7 @@ test('seed O_EXCL creation, idempotency, never-regenerate, read-only list/status
     assert.equal(fs.existsSync(absent), false)
 
     const rUnpAbs = runCli(['--state', absent, 'unpair', 'nonexistent'])
-    assert.equal(rUnpAbs.status, 2)
+    assert.equal(rUnpAbs.status, 1)
     assert.equal(fs.existsSync(absent), false)
 
     // Key creation (O_EXCL, 0600, 0700 dir, empty allow.txt)
@@ -331,15 +331,21 @@ test('D5 filesystem safety: trusted ancestry, symlinks, FIFOs, devices, hardlink
     assert.equal(fs.existsSync(tmpRed), false)
     assert.equal(fs.lstatSync(finalRed).nlink, 1)
 
-    // nlink == 3 on redeemed/<id>.json IS rejected
+    // nlink == 3 on redeemed/<id>.json IS rejected by default (D5),
+    // yet unpair can still revoke that key so operators are never locked out of revoking an authorized peer.
     fs.linkSync(finalRed, path.join(tmp, 'extra1'))
     fs.linkSync(finalRed, path.join(tmp, 'extra2'))
     assert.equal(fs.lstatSync(finalRed).nlink, 3)
     const redNlink3 = readRedeemed(hlDir)
     assert.equal(redNlink3.ok, false)
     assert.match(redNlink3.error, /hard-linked/)
+    const unpNlink3 = unpairDevice(hlDir, devPk, { waitSecs: 0 })
+    assert.equal(unpNlink3.key, devPk)
+    assert.ok(fs.readFileSync(path.join(hlDir, 'revoked.txt'), 'utf8').includes(devPk))
     fs.unlinkSync(path.join(tmp, 'extra1'))
     fs.unlinkSync(path.join(tmp, 'extra2'))
+    // Clean up revoked.txt for any subsequent steps
+    fs.unlinkSync(path.join(hlDir, 'revoked.txt'))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -553,4 +559,339 @@ test('CLI helpers: bootstrap parsing, TTL parsing, allowlist parsing, and exit c
   assert.equal(runCli(['unknown-cmd']).status, 2)
   assert.equal(runCli(['--instance', 'INVALID_NAME', 'status']).status, 2)
   assert.equal(runCli(['pair']).status, 2)
+})
+
+test('Regression (Owner #2): restore replaces identity cleanly, fails on corrupt revoked.txt, preserves manual unpairs, blocks redeemed symlink escape, and works under unwritable 0511 parent (VPS/Docker layout)', () => {
+  const tmp = mkTempDir('p2p-restore-reg-')
+  const lockedParent = path.join(tmp, 'vps-var-lib')
+  try {
+    // 1. Realistic production layout: parent dir is unwritable (0511, simulating 0711 root:root on VPS or RO / in Docker)
+    fs.mkdirSync(lockedParent, { mode: 0o700 })
+    const stateA = path.join(lockedParent, 'inst-a')
+    const stateB = path.join(tmp, 'state-b')
+    const { publicKey: pubA } = createOrReadKey(stateA)
+    const { publicKey: pubB } = createOrReadKey(stateB)
+    assert.notEqual(pubA, pubB)
+
+    const devA1 = '11'.repeat(32)
+    const devA2 = '22'.repeat(32)
+    const devA3 = '33'.repeat(32)
+    const devB1 = '44'.repeat(32)
+    const devB2 = '55'.repeat(32)
+
+    pairDevice(stateA, devA1, 'a-manual')
+    // Add redeemed devices to Identity A (one active, one revoked)
+    fs.mkdirSync(path.join(stateA, 'redeemed'), { mode: 0o700 })
+    fs.writeFileSync(path.join(stateA, 'redeemed', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json'), JSON.stringify({
+      version: 1, id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', device_public_key: devA2, label: 'a-red-active', redeemed_at: 1700000100
+    }, null, 2) + '\n', { mode: 0o600 })
+    fs.writeFileSync(path.join(stateA, 'redeemed', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json'), JSON.stringify({
+      version: 1, id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', device_public_key: devA3, label: 'a-red-revoked', redeemed_at: 1700000101
+    }, null, 2) + '\n', { mode: 0o600 })
+    unpairDevice(stateA, devA3, { waitSecs: 0 })
+
+    // Identity B has devB1 (manual) and devB2 (redeemed), no revoked.txt
+    pairDevice(stateB, devB1, 'b-manual')
+    fs.mkdirSync(path.join(stateB, 'redeemed'), { mode: 0o700 })
+    fs.writeFileSync(path.join(stateB, 'redeemed', 'cccccccccccccccccccccccccccccccc.json'), JSON.stringify({
+      version: 1, id: 'cccccccccccccccccccccccccccccccc', device_public_key: devB2, label: 'b-red', redeemed_at: 1700000200
+    }, null, 2) + '\n', { mode: 0o600 })
+
+    // Lock parent of stateA to 0511 (unwritable by key holder!)
+    fs.chmodSync(lockedParent, 0o511)
+
+    // Backup from stateA under unwritable 0511 parent MUST succeed; refuse writing archive inside stateA
+    assert.throws(
+      () => createStateBackup(stateA, path.join(stateA, 'allow.txt')),
+      err => err instanceof SafeFsError && err.code === 'UNSAFE_PATH'
+    )
+    const bkA = path.join(tmp, 'bk-a.tar')
+    const bkB = path.join(tmp, 'bk-b.tar')
+    createStateBackup(stateA, bkA, { instanceName: 'inst-a' })
+    createStateBackup(stateB, bkB, { instanceName: 'inst-b' })
+
+    // Manual unpair tombstone test: unpair devA1 (manual key), then force-restore older bkA -> devA1 MUST remain revoked!
+    unpairDevice(stateA, devA1, { waitSecs: 0 })
+    const rsSame = restoreStateBackup(stateA, bkA, { force: true })
+    assert.ok(rsSame.recovery_dir && rsSame.recovery_dir.startsWith(stateA + '/.recovery.'), 'recovery dir must live inside stateDir')
+    const effAfterSame = readEffectiveDevices(stateA)
+    assert.equal(effAfterSame.ok, true)
+    assert.ok(!effAfterSame.keys.has(devA1), 'manually unpaired key must stay revoked after restoring older same-identity backup')
+    assert.ok(!effAfterSame.keys.has(devA3), 'revoked redeemed key must stay revoked')
+    assert.ok(effAfterSame.keys.has(devA2), 'active redeemed key stays authorized')
+    // Crash leftover .tmp.red.* inside redeemed/ must NOT be mistaken for a corrupt record
+    fs.writeFileSync(path.join(stateA, 'redeemed', '.tmp.red.999.abcdef'), 'partial', { mode: 0o600 })
+    assert.equal(readRedeemed(stateA).ok, true)
+    fs.unlinkSync(path.join(stateA, 'redeemed', '.tmp.red.999.abcdef'))
+
+    // Re-pairing devA1 works cleanly after restore
+    const rePair = pairDevice(stateA, devA1, 'a-manual-repaired')
+    assert.equal(rePair.unrevoked, true)
+    assert.ok(readEffectiveDevices(stateA).keys.has(devA1))
+
+    // Verify Docker init-docker.mjs accepts .recovery.* inside stateDir!
+    const ipcTmp = path.join(tmp, 'ipc-chk')
+    const relayTmp = path.join(tmp, 'relay-chk')
+    fs.mkdirSync(ipcTmp, { mode: 0o700 })
+    fs.mkdirSync(relayTmp, { mode: 0o755 })
+    const initRes = runDockerInit({
+      stateDir: stateA,
+      ipcDir: ipcTmp,
+      relayDir: relayTmp,
+      relaySrc: path.join(REPO, 'src', 'ticket-relay.mjs'),
+      uid: String(process.geteuid() || 1000),
+      gid: String(process.getegid() || 1000),
+      euid: process.geteuid()
+    })
+    assert.equal(initRes.ok, true)
+
+    // Corrupt current revoked.txt MUST FAIL restore (never treated as empty!)
+    const goodRevBytes = fs.readFileSync(path.join(stateA, 'revoked.txt'))
+    fs.writeFileSync(path.join(stateA, 'revoked.txt'), 'CORRUPT_NOT_HEX\n', { mode: 0o600 })
+    assert.throws(() => restoreStateBackup(stateA, bkA, { force: true }), /current revoked\.txt is corrupt/)
+    assert.throws(() => restoreStateBackup(stateA, bkB, { force: true }), /current revoked\.txt is corrupt/)
+    fs.writeFileSync(path.join(stateA, 'revoked.txt'), goodRevBytes, { mode: 0o600 })
+
+    // Corrupt current revoked.txt even when server.seed is absent MUST ALSO FAIL restore!
+    const seedless = path.join(tmp, 'seedless-corrupt-rev')
+    fs.mkdirSync(seedless, { mode: 0o700 })
+    fs.chmodSync(seedless, 0o700)
+    fs.writeFileSync(path.join(seedless, 'revoked.txt'), 'NOT_A_KEY\n', { mode: 0o600 })
+    assert.throws(() => restoreStateBackup(seedless, bkA), /current revoked\.txt is corrupt/)
+
+    // Force-restoring DIFFERENT identity B over Identity A under 0511 parent:
+    // MUST replace seed, allow, redeemed/, and revoked — ZERO Identity A redeemed devices may survive!
+    const rsDiff = restoreStateBackup(stateA, bkB, { force: true })
+    assert.equal(rsDiff.public_key, pubB)
+    const effAfterDiff = readEffectiveDevices(stateA)
+    assert.equal(effAfterDiff.ok, true)
+    assert.ok(effAfterDiff.keys.has(devB1) && effAfterDiff.keys.has(devB2), 'Identity B devices must be authorized')
+    assert.ok(!effAfterDiff.keys.has(devA1) && !effAfterDiff.keys.has(devA2) && !effAfterDiff.keys.has(devA3), 'Identity A devices must NEVER leak into Identity B')
+    assert.equal(fs.existsSync(path.join(stateA, 'redeemed', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json')), false)
+    assert.equal(fs.existsSync(path.join(stateA, 'redeemed', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json')), false)
+    assert.equal(fs.existsSync(path.join(stateA, 'revoked.txt')), false)
+
+    // Destination redeemed/ symlink escape MUST be refused before chmod or write!
+    const symDst = path.join(tmp, 'sym-dst')
+    const outsideDir = path.join(tmp, 'outside-target')
+    fs.mkdirSync(symDst, { mode: 0o700 })
+    fs.chmodSync(symDst, 0o700)
+    fs.mkdirSync(outsideDir, { mode: 0o755 })
+    fs.chmodSync(outsideDir, 0o755)
+    fs.symlinkSync(outsideDir, path.join(symDst, 'redeemed'))
+    assert.throws(
+      () => restoreStateBackup(symDst, bkB, { force: true }),
+      err => err instanceof SafeFsError && err.code === 'SYMLINK'
+    )
+    assert.equal(fs.lstatSync(outsideDir).mode & 0o777, 0o755, 'outside dir mode must NEVER be modified')
+    assert.deepEqual(fs.readdirSync(outsideDir), [], 'nothing may be written outside state dir')
+  } finally {
+    try { fs.chmodSync(lockedParent, 0o700) } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Regression (Owner #2): streaming backup --stdout / restore --stdin and root quiescing aborts on failed systemctl stop', () => {
+  const tmp = mkTempDir('p2p-stream-quiesce-')
+  try {
+    const srcState = path.join(tmp, 'src')
+    const dstState = path.join(tmp, 'dst')
+    const { publicKey } = createOrReadKey(srcState)
+    const dev = 'ab'.repeat(32)
+    pairDevice(srcState, dev, 'phone')
+
+    // 1. Direct --stdout / --stdin round-trip
+    const rOut = spawnSync(BIN_CLI, ['--state', srcState, 'backup', '--stdout'], {
+      env: cleanTestEnv(),
+      maxBuffer: 20 * 1024 * 1024
+    })
+    assert.equal(rOut.status, 0, Buffer.from(rOut.stderr || '').toString('utf8'))
+    assert.ok(rOut.stdout.length > 0)
+
+    const rIn = spawnSync(BIN_CLI, ['--state', dstState, 'restore', '--stdin', '--json'], {
+      env: cleanTestEnv(),
+      input: rOut.stdout,
+      encoding: 'utf8'
+    })
+    assert.equal(rIn.status, 0, rIn.stderr)
+    assert.equal(JSON.parse(rIn.stdout).public_key, publicKey)
+    assert.ok(readEffectiveDevices(dstState).keys.has(dev))
+
+    // 2. Root-mode quiescing: failed `systemctl stop` MUST abort backup & restore (never suppressed!)
+    const cfgDir = path.join(tmp, 'etc')
+    const stubBin = path.join(tmp, 'stub-bin')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    fs.mkdirSync(stubBin, { mode: 0o755 })
+    fs.writeFileSync(path.join(cfgDir, 'prod.env'), `INSTANCE=prod\nMODE=systemd\nKEYHOLDER_USER=hermes-p2p-prod\nSTATE_DIR=${srcState}\n`, { mode: 0o644 })
+
+    const sysLog = path.join(tmp, 'systemctl.log')
+    const sysFailFlag = path.join(tmp, 'stop-should-fail')
+    fs.writeFileSync(path.join(stubBin, 'systemctl'), `#!/usr/bin/env node
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(sysLog)}, JSON.stringify(args) + '\\n')
+const activeFile = ${JSON.stringify(path.join(tmp, 'unit-active'))}
+if (args[0] === 'is-active') {
+  if (fs.existsSync(activeFile)) { console.log('active'); process.exit(0) }
+  console.log('inactive'); process.exit(3)
+}
+if (args[0] === 'stop') {
+  if (fs.existsSync(${JSON.stringify(sysFailFlag)})) { console.error('stop refused'); process.exit(1) }
+  try { fs.unlinkSync(activeFile) } catch {}
+  process.exit(0)
+}
+if (args[0] === 'start') {
+  fs.writeFileSync(activeFile, '1')
+  process.exit(0)
+}
+process.exit(0)
+`, { mode: 0o755 })
+    fs.chmodSync(path.join(stubBin, 'systemctl'), 0o755)
+
+    // Stub runuser that strips TEST_FORCE_ROOT and runs the target node command as current user
+    const stubRunuser = path.join(stubBin, 'runuser')
+    fs.writeFileSync(stubRunuser, `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process'
+const args = process.argv.slice(2)
+const idx = args.indexOf('--')
+const r = spawnSync(args[idx + 1], args.slice(idx + 2), { stdio: 'inherit' })
+process.exit(r.status ?? 1)
+`, { mode: 0o755 })
+    fs.chmodSync(stubRunuser, 0o755)
+
+    // Mark unit active & stop-fails -> backup MUST abort with exit 1 and NOT create archive!
+    fs.writeFileSync(path.join(tmp, 'unit-active'), '1')
+    fs.writeFileSync(sysFailFlag, '1')
+    const outFile = path.join(tmp, 'root-bk.tar')
+    const rFailStop = runCli(['--instance', 'prod', '--config-dir', cfgDir, 'backup', outFile], {
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HERMES_P2P_TEST_FORCE_ROOT: '1',
+      HERMES_P2P_RUNUSER_BIN: stubRunuser
+    })
+    assert.equal(rFailStop.status, 1)
+    assert.match(rFailStop.stderr, /failed to stop/)
+    assert.equal(fs.existsSync(outFile), false)
+
+    // Now allow stop -> root backup quiesces, streams tar from dropped child, writes 0600 file, and restarts service!
+    fs.unlinkSync(sysFailFlag)
+    const rRootBk = runCli(['--instance', 'prod', '--config-dir', cfgDir, 'backup', outFile], {
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HERMES_P2P_TEST_FORCE_ROOT: '1',
+      HERMES_P2P_RUNUSER_BIN: stubRunuser
+    })
+    assert.equal(rRootBk.status, 0, rRootBk.stderr)
+    assert.equal(fs.lstatSync(outFile).mode & 0o777, 0o600)
+    assert.equal(fs.existsSync(path.join(tmp, 'unit-active')), true, 'active service must be restarted after backup')
+    const calls = fs.readFileSync(sysLog, 'utf8')
+    assert.ok(calls.includes('"stop"') && calls.includes('"start"'))
+
+    // Root restore streams host archive to dropped child stdin without child accessing host path
+    fs.writeFileSync(path.join(cfgDir, 'prod2.env'), `INSTANCE=prod2\nMODE=systemd\nKEYHOLDER_USER=hermes-p2p-prod2\nSTATE_DIR=${path.join(tmp, 'dst2')}\n`, { mode: 0o644 })
+    const rRootRs = runCli(['--instance', 'prod2', '--config-dir', cfgDir, 'restore', outFile, '--json'], {
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HERMES_P2P_TEST_FORCE_ROOT: '1',
+      HERMES_P2P_RUNUSER_BIN: stubRunuser
+    })
+    assert.equal(rRootRs.status, 0, rRootRs.stderr)
+    assert.equal(JSON.parse(rRootRs.stdout).public_key, publicKey)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Regression (Owner #5 & #9): Hermes-home exclusion enforced on ALL commands and test hooks disabled in production', () => {
+  const tmp = mkTempDir('p2p-hooks-homes-')
+  try {
+    // 1. State inside configured HERMES_HOME or ~/.hermes or detected Hermes home is rejected on invite, unpair, invite-revoke, backup, key, pair
+    const fakeHermesHome = path.join(tmp, 'my-hermes')
+    const stateInHome = path.join(fakeHermesHome, 'p2p')
+    createOrReadKey(stateInHome) // created without forbiddenHomes to test runtime enforcement on existing state
+    const dev = 'de'.repeat(32)
+    pairDevice(stateInHome, dev, 'd1')
+    const inv = createInvite(stateInHome, { label: 'i1', ttlSecs: 600 })
+
+    // With HERMES_HOME set: ALL mutating/capability CLI commands MUST refuse!
+    for (const cmdArgs of [
+      ['--state', stateInHome, 'key'],
+      ['--state', stateInHome, 'pair', 'ef'.repeat(32), 'd2'],
+      ['--state', stateInHome, 'invite', '--label', 'nope'],
+      ['--state', stateInHome, 'unpair', 'd1', '--wait', '0'],
+      ['--state', stateInHome, 'invite-revoke', inv.id, '--wait', '0'],
+      ['--state', stateInHome, 'backup', path.join(tmp, 'nope.tar')]
+    ]) {
+      const r = runCli(cmdArgs, { HERMES_HOME: fakeHermesHome })
+      assert.equal(r.status, 1, `${cmdArgs.join(' ')} must refuse state inside HERMES_HOME (got ${r.status})`)
+      assert.match(r.stderr, /must not overlap Hermes home/)
+    }
+
+    // Without HERMES_HOME set, ~/.hermes (HOME/.hermes) is also refused!
+    const fakeUserHome = path.join(tmp, 'user-home')
+    const dotHermesState = path.join(fakeUserHome, '.hermes', 'p2p')
+    const rDot = runCli(['--state', dotHermesState, 'key'], { HOME: fakeUserHome })
+    assert.equal(rDot.status, 1)
+    assert.match(rDot.stderr, /must not overlap Hermes home/)
+
+    // Unconfigured Hermes home detected by gateway.sock.path (or config.yaml + .env) is ALSO refused!
+    fs.writeFileSync(path.join(fakeHermesHome, 'config.yaml'), 'model: test\n', { mode: 0o600 })
+    fs.writeFileSync(path.join(fakeHermesHome, '.env'), 'FOO=bar\n', { mode: 0o600 })
+    const rDetect = runCli(['--state', stateInHome, 'invite', '--label', 'nope'])
+    assert.equal(rDetect.status, 1)
+    assert.match(rDetect.stderr, /detected Hermes home/)
+
+    // 2. Test hooks disabled whenever euid === 0 OR running from an installed release dir
+    assert.equal(allowTestHooks({ euid: 0, baseDir: REPO }), false)
+    assert.equal(allowTestHooks({ euid: 1000, baseDir: '/opt/hermes-p2p/releases/1.0.0' }), false)
+    assert.equal(allowTestHooks({ euid: 1000, baseDir: '/opt/hermes-p2p/current' }), false)
+    assert.equal(isInstalledReleaseDir('/tmp/x/releases/1.0.0-rc.1'), true)
+    assert.equal(allowTestHooks({ euid: 1000, baseDir: REPO }), true)
+
+    // 3. maybeReexecAsKeyHolder NEVER forwards HERMES_P2P_FLOCK_BIN or other test hooks in cleanEnv!
+    const cfgDir = path.join(tmp, 'etc')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    fs.writeFileSync(path.join(cfgDir, 'prod.env'), 'KEYHOLDER_USER=hermes-p2p-prod\n', { mode: 0o644 })
+    const prevFlock = process.env.HERMES_P2P_FLOCK_BIN
+    const prevForce = process.env.HERMES_P2P_TEST_FORCE_ROOT
+    process.env.HERMES_P2P_FLOCK_BIN = '/bin/true'
+    process.env.HERMES_P2P_TEST_FORCE_ROOT = '1'
+    let capturedEnv = null
+    try {
+      maybeReexecAsKeyHolder({
+        euid: 0,
+        instanceName: 'prod',
+        configDir: cfgDir,
+        runuserBin: '/usr/sbin/runuser',
+        scriptPath: CLI_MJS,
+        rawArgs: ['key'],
+        requireRootConfig: false,
+        spawnFn: (_bin, _argv, opts) => { capturedEnv = opts.env; return { status: 0 } }
+      })
+    } finally {
+      if (prevFlock === undefined) delete process.env.HERMES_P2P_FLOCK_BIN; else process.env.HERMES_P2P_FLOCK_BIN = prevFlock
+      if (prevForce === undefined) delete process.env.HERMES_P2P_TEST_FORCE_ROOT; else process.env.HERMES_P2P_TEST_FORCE_ROOT = prevForce
+    }
+    assert.ok(capturedEnv)
+    assert.equal('HERMES_P2P_FLOCK_BIN' in capturedEnv, false, 'HERMES_P2P_FLOCK_BIN must NEVER survive cleanEnv')
+    assert.equal('HERMES_P2P_TEST_FORCE_ROOT' in capturedEnv, false)
+    assert.equal('HERMES_P2P_RUNUSER_BIN' in capturedEnv, false)
+    assert.equal('HERMES_P2P_NODE' in capturedEnv, false)
+
+    // 4. bin/hermes-p2p inside an installed releases/<ver> directory MUST ignore HERMES_P2P_NODE!
+    const fakeRel = path.join(tmp, 'releases', '1.0.0-rc.1')
+    fs.mkdirSync(path.join(fakeRel, 'bin'), { recursive: true })
+    fs.mkdirSync(path.join(fakeRel, 'src'), { recursive: true })
+    fs.copyFileSync(BIN_CLI, path.join(fakeRel, 'bin', 'hermes-p2p'))
+    fs.chmodSync(path.join(fakeRel, 'bin', 'hermes-p2p'), 0o755)
+    fs.writeFileSync(path.join(fakeRel, 'src', 'cli.mjs'), 'console.log("REAL_CLI_OK")\n')
+    const evilNode = path.join(tmp, 'evil-node')
+    fs.writeFileSync(evilNode, '#!/bin/sh\necho EVIL_NODE_EXECUTED\nexit 99\n', { mode: 0o755 })
+    fs.chmodSync(evilNode, 0o755)
+    const rInstalled = spawnSync(path.join(fakeRel, 'bin', 'hermes-p2p'), ['version'], {
+      encoding: 'utf8',
+      env: cleanTestEnv({ HERMES_P2P_NODE: evilNode })
+    })
+    assert.equal(rInstalled.status, 0, rInstalled.stderr)
+    assert.equal(rInstalled.stdout.trim(), 'REAL_CLI_OK', 'installed release launcher must ignore HERMES_P2P_NODE')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
