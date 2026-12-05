@@ -243,7 +243,7 @@ function loadAndValidateIdentity () {
   try {
     seedSt = fs.lstatSync(seedFile)
   } catch {
-    failState(`server.seed not found in ${stateDir} — run ./hermesctl p2p <name> key on the host first`)
+    failState(`server.seed not found in ${stateDir} — run \`hermes-p2p key\` first`)
   }
   if (seedSt.isSymbolicLink()) {
     failState('server.seed must not be a symlink')
@@ -781,6 +781,50 @@ function scheduleTicketerRespawn (delayMs) {
   if (ticketerTimer.unref) ticketerTimer.unref()
 }
 
+const KNOWN_TICKETER_ERROR_CODES = new Set([
+  'unsupported', 'spawn_failed',
+  'absent', 'starting', 'draining', 'incompatible', 'inaccessible', 'conflict',
+  'invalid_request', 'unsupported_purpose', 'unknown_profile', 'profile_not_served',
+  'profile_scope_mismatch', 'ticket_unavailable', 'stale_instance', 'ticketer_exited',
+  'ticket_timeout', 'overload', 'invalid_origin', 'invalid_ticket',
+  'runtime_protocol', 'profile_mismatch', 'profile_parked', 'idle_exit',
+  'invalid_runtime_state', 'session_authority_unavailable', 'invalid_runtime_identity',
+  'invalid_api_origin', 'invalid_supervisor', 'control_timeout', 'authorization',
+  'foreign_stale_lock', 'invalid_control_peer', 'unsafe_control_path',
+  'unsafe_control_permissions', 'unsafe_control_peer', 'unsafe_control_pointer',
+  'invalid_control_pointer', 'incomplete_control_response', 'oversized_control_response',
+  'invalid_control_response', 'gateway_elevated', 'gateway_other_session',
+  'home_mode_unsafe', 'uid_mismatch', 'socket_unreachable', 'gateway_not_running',
+  'error'
+])
+
+function sanitizeTicketerCode (raw, fallback = 'unknown_error') {
+  if (typeof raw !== 'string') return fallback
+  return KNOWN_TICKETER_ERROR_CODES.has(raw) ? raw : fallback
+}
+
+function validateTicketSockPath () {
+  const dir = path.dirname(ticketSockPath)
+  try {
+    const dst = fs.lstatSync(dir)
+    if (dst.isSymbolicLink() || !dst.isDirectory()) {
+      return 'ticketer socket directory is not a real directory'
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') return `ticketer socket directory unavailable (${e.code || 'error'})`
+    return null
+  }
+  try {
+    const sst = fs.lstatSync(ticketSockPath)
+    if (sst.isSymbolicLink() || !sst.isSocket()) {
+      return 'ticketer socket path is not a Unix socket'
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') return `ticketer socket unavailable (${e.code || 'error'})`
+  }
+  return null
+}
+
 function startTicketer () {
   if (shuttingDown) return null
   if (ticketerTimer) {
@@ -788,6 +832,32 @@ function startTicketer () {
     ticketerTimer = null
   }
   const gen = ++ticketerGen
+  const sockPathErr = validateTicketSockPath()
+  if (sockPathErr) {
+    const t = {
+      gen,
+      sock: null,
+      target: null,
+      pending: new Map(),
+      seq: 0,
+      dead: true,
+      connected: false,
+      lastSockErr: sockPathErr,
+      readyDone: true,
+      helloTimer: null,
+      ready: Promise.reject(Object.assign(new Error(sockPathErr), { code: 'ticket_unavailable', gen, retryable: false }))
+    }
+    t.ready.catch(() => {})
+    ticketer = null
+    status.tickets = 'error'
+    status.apiPort = null
+    status.lastError = sockPathErr
+    writeStatus()
+    warn(`ticketer[#${gen}] ${sockPathErr}`)
+    ticketerBackoffMs = Math.min(ticketerBackoffMs * 2, 30000)
+    scheduleTicketerRespawn()
+    return t
+  }
   const sock = net.connect({ path: ticketSockPath })
   const t = {
     gen,
@@ -847,11 +917,19 @@ function startTicketer () {
       scheduleTicketerRespawn()
     }
 
-    const extractErrCode = (msg, fallback) => (
-      (typeof msg.error === 'object' && msg.error && msg.error.code)
-        ? String(msg.error.code)
-        : (typeof msg.error === 'string' ? msg.error : String(msg.reason_code || fallback))
-    )
+    const extractErrCode = (msg, fallback) => {
+      const raw = (typeof msg.error === 'object' && msg.error && typeof msg.error.code === 'string')
+        ? msg.error.code
+        : (typeof msg.error === 'string' ? msg.error : (typeof msg.reason_code === 'string' ? msg.reason_code : null))
+      return sanitizeTicketerCode(raw, fallback)
+    }
+
+    const extractReasonCode = (msg) => {
+      const raw = (typeof msg.error === 'object' && msg.error && typeof msg.error.reason_code === 'string')
+        ? msg.error.reason_code
+        : (typeof msg.reason_code === 'string' ? msg.reason_code : null)
+      return sanitizeTicketerCode(raw, null)
+    }
 
     t.helloTimer = setTimeout(() => {
       if (t.dead || t.readyDone) return
@@ -872,7 +950,10 @@ function startTicketer () {
       if (!t.target) {
         if (msg.type === 'hello') {
           if (msg.protocol !== 1) {
-            return failHello(`unsupported tickets protocol: ${String(msg.protocol)}`, 'unsupported', {
+            const protoLabel = typeof msg.protocol === 'number' && Number.isSafeInteger(msg.protocol)
+              ? String(msg.protocol)
+              : 'invalid'
+            return failHello(`unsupported tickets protocol: ${protoLabel}`, 'unsupported', {
               unsupported: true, retryable: false, killReason: 'unsupported protocol', respawnMs: 60000
             })
           }
@@ -895,18 +976,17 @@ function startTicketer () {
         }
         if (msg.type === 'error') {
           const code = extractErrCode(msg, 'error')
+          const reasonCode = extractReasonCode(msg)
           if (code === 'unsupported') {
             return failHello('hermes gateway tickets subcommand unavailable', 'unsupported', {
               unsupported: true, retryable: false, killReason: 'unsupported', respawnMs: 60000
             })
           }
           if (code === 'spawn_failed') {
-            const detail = (typeof msg.error === 'object' && msg.error && typeof msg.error.message === 'string')
-              ? msg.error.message.slice(0, 160)
-              : 'failed to spawn ticketer'
-            return failHello(detail, 'ticket_unavailable', { retryable: false, killReason: 'spawn failed' })
+            return failHello('failed to spawn ticketer', 'ticket_unavailable', { retryable: false, killReason: 'spawn failed' })
           }
-          return failHello(`ticketer hello error: ${code}`, 'ticket_unavailable', { killReason: 'hello error' })
+          const detail = reasonCode ? `${code} (${reasonCode})` : code
+          return failHello(`ticketer hello error: ${detail}`, 'ticket_unavailable', { killReason: 'hello error' })
         }
         return failHello('unexpected ticketer hello message', 'ticket_unavailable', { killReason: 'bad hello', quiet: true })
       }

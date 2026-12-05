@@ -5,7 +5,7 @@
 // isolated from HERMES_HOME, config.yaml, .env, Python caches, and agent-writable PATH.
 //
 // Usage:
-//   node ticket-relay.mjs [--socket PATH] [--hermes-bin PATH]
+//   node ticket-relay.mjs [--socket PATH] [--socket-mode 0600|0660] [--hermes-bin PATH]
 
 import fs from 'node:fs'
 import net from 'node:net'
@@ -29,8 +29,25 @@ const log = (...a) => console.log(new Date().toISOString(), ...a)
 const warn = (...a) => console.error(new Date().toISOString(), 'WARN:', ...a)
 
 if (args.includes('-h') || args.includes('--help')) {
-  console.log('Usage: node ticket-relay.mjs [--socket PATH] [--hermes-bin PATH]')
+  console.log('Usage: node ticket-relay.mjs [--socket PATH] [--socket-mode 0600|0660] [--hermes-bin PATH]')
   process.exit(0)
+}
+
+const ALLOWED_SOCKET_MODES = new Map([
+  ['0600', 0o600],
+  ['0660', 0o660]
+])
+const hasSocketModeFlag = args.includes('--socket-mode')
+const socketModeArg = hasSocketModeFlag ? argValue('--socket-mode') : null
+if (hasSocketModeFlag && (socketModeArg === null || socketModeArg.startsWith('-'))) {
+  console.error('ticket-relay: --socket-mode requires 0600 or 0660')
+  process.exit(2)
+}
+const socketModeStr = socketModeArg ?? process.env.HERMES_P2P_SOCKET_MODE ?? '0600'
+const socketMode = ALLOWED_SOCKET_MODES.get(socketModeStr)
+if (socketMode === undefined) {
+  console.error('ticket-relay: invalid --socket-mode (allowed: 0600, 0660)')
+  process.exit(2)
 }
 
 const sockPath = path.resolve(
@@ -43,6 +60,27 @@ const MAX_REQ_LINE_BYTES = envInt('P2P_RELAY_MAX_REQ_LINE_BYTES', 16384, 256)
 const MAX_RESP_LINE_BYTES = envInt('P2P_MAX_TICKETER_LINE_BYTES', 65536, 256)
 
 const UNSUPPORTED_STDERR_RE = /invalid choice.*tickets|unrecognized arguments|no such command|unknown.*command.*tickets|usage:.*gateway/i
+const STDERR_CLASSIFIERS = [
+  ['unsupported', UNSUPPORTED_STDERR_RE],
+  ['home_mode_unsafe', /unsafe_control_permissions|writable by another user|chmod go-w/i],
+  ['uid_mismatch', /unsafe_control_peer|peer uid|so_peercred|uid mismatch/i],
+  ['socket_unreachable', /unsafe_control_pointer|invalid_control_pointer|gateway\.sock|hermes-gw-|connection refused|enoent/i],
+  ['gateway_not_running', /gateway.*not running|no running gateway|runtime.*absent/i],
+  ['permission_denied', /permission denied|eacces|eperm/i],
+  ['python_error', /traceback \(most recent call last\)|importerror|modulenotfounderror/i]
+]
+
+function classifyStderr (text) {
+  for (const [code, re] of STDERR_CLASSIFIERS) {
+    if (re.test(text)) return code
+  }
+  return 'stderr_output'
+}
+
+function safeErrnoCode (err) {
+  const code = err?.code
+  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'error'
+}
 
 // Validate parent dir and remove stale Unix socket if present (never unlink a non-socket).
 const sockDir = path.dirname(sockPath)
@@ -141,6 +179,7 @@ const server = net.createServer(sock => {
   let sawStdoutLine = false
   let spawnErrored = false
   let stderrBuf = ''
+  const loggedStderrCodes = new Set()
   let killTimer = null
 
   const child = spawn(hermesBin, ['gateway', 'tickets', '--serve', '--json'], {
@@ -234,15 +273,20 @@ const server = net.createServer(sock => {
     if (stderrBuf.length < 2048) {
       stderrBuf += (stderrBuf ? ' ' : '') + s.slice(0, 512)
     }
-    log(`[tickets#${cid}]`, s.slice(0, 200))
+    const diagCode = classifyStderr(s)
+    if (!loggedStderrCodes.has(diagCode)) {
+      loggedStderrCodes.add(diagCode)
+      log(`[tickets#${cid}] diagnostic: ${diagCode}`)
+    }
   })
 
   child.on('error', err => {
     spawnErrored = true
     if (closed) return
-    warn(`relay[#${cid}] failed to spawn ticketer (${err.code || 'error'})`)
+    const errnoCode = safeErrnoCode(err)
+    warn(`relay[#${cid}] failed to spawn ticketer (${errnoCode})`)
     if (!sawStdoutLine) {
-      endWithError('spawn_failed', `failed to spawn ticketer (${err.code || 'error'})`)
+      endWithError('spawn_failed', `failed to spawn ticketer (${errnoCode})`)
     } else {
       conn.teardown('spawn error')
     }
@@ -280,12 +324,12 @@ server.on('error', err => {
 
 server.listen(sockPath, () => {
   try {
-    fs.chmodSync(sockPath, 0o600)
+    fs.chmodSync(sockPath, socketMode)
   } catch (e) {
-    console.error(`ticket-relay: could not chmod 0600 ${sockPath}: ${e.code || e.message}`)
+    console.error(`ticket-relay: could not chmod ${socketModeStr} ${sockPath}: ${e.code || e.message}`)
     process.exit(1)
   }
-  log(`hermes-p2p ticket-relay listening on ${sockPath}`)
+  log(`hermes-p2p ticket-relay listening on ${sockPath} (mode ${socketModeStr})`)
 })
 
 function cleanupSocket () {

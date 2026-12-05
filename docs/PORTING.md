@@ -24,3 +24,13 @@
 - `src/invite.mjs`: updated `DEFAULT_VECTORS_PATH` from `./test/p2p-invite-vectors.json` to `../test/p2p-invite-vectors.json` to match the `src/` + `test/` layout.
 - `src/ticket-relay.mjs`: replaced deployment-specific directory path in header comment with generic `HERMES_HOME`.
 - `test/selftest.mjs`: updated relative paths to `../src/*` and `../node_modules/hyperdht`, made optional uvicorn Python executable configurable via `P2P_UVICORN_PYTHON`, replaced deployment-specific review tags in comments, and split the `/api/profiles/` + `projects/tree` test literal to keep public-repo string checks unambiguous without altering the tested request URL.
+
+### Generic runtime edits (Step 2 / D2 & D14)
+- `src/server.mjs`:
+  - Replaced the missing `server.seed` guidance string from `./hermesctl p2p <name> key` to `` `hermes-p2p key` ``.
+  - Added pre-connect `lstatSync` validation of `HERMES_P2P_TICKET_SOCK` and its parent directory before `net.connect()` so symlinks or non-socket files planted in the IPC directory are refused without connecting.
+  - Added `KNOWN_TICKETER_ERROR_CODES` allow-list sanitization for relay/upstream error and reason codes, protocol numbers, and `spawn_failed` messages so raw untrusted strings from the agent-domain relay are never written to logs or `status.json`.
+- `src/ticket-relay.mjs`:
+  - Added validated `--socket-mode 0600|0660` (and `HERMES_P2P_SOCKET_MODE`, default `0600`); rejects any other mode with exit code `2`.
+  - Replaced raw truncated child stderr logging (`s.slice(0, 200)`) with allow-listed diagnostic code classification (`unsupported`, `home_mode_unsafe`, `uid_mismatch`, `socket_unreachable`, `gateway_not_running`, `permission_denied`, `python_error`, `stderr_output`) and validated `err.code` on `spawn_failed`.
+

@@ -767,8 +767,8 @@ function spawnManaged (cmd, argv, env) {
   return { proc: p, logs: () => logs.join('') }
 }
 
-async function startTicketRelay (sockPath, hermesBinPath, extraEnv = {}) {
-  const proc = spawnManaged(process.execPath, [RELAY_MJS, '--socket', sockPath, '--hermes-bin', hermesBinPath], {
+async function startTicketRelay (sockPath, hermesBinPath, extraEnv = {}, extraArgs = []) {
+  const proc = spawnManaged(process.execPath, [RELAY_MJS, '--socket', sockPath, '--hermes-bin', hermesBinPath, ...extraArgs], {
     P2P_RELAY_MAX_CONNS: '32',
     ...extraEnv
   })
@@ -857,6 +857,14 @@ try {
   const mainRelay = await startTicketRelay(mainTicketSock, fakeHermes)
   ok(fs.lstatSync(mainTicketSock).isSocket() && (fs.lstatSync(mainTicketSock).mode & 0o777) === 0o600,
     'ticket-relay.mjs creates 0600 Unix socket')
+  const mode660Sock = path.join(tmp, 'mode660-tickets.sock')
+  const mode660Relay = await startTicketRelay(mode660Sock, fakeHermes, {}, ['--socket-mode', '0660'])
+  const mode660Bits = fs.lstatSync(mode660Sock).mode & 0o777
+  ok(fs.lstatSync(mode660Sock).isSocket() && mode660Bits === 0o660 && (mode660Bits & 0o007) === 0,
+    'ticket-relay.mjs creates 0660 Unix socket with --socket-mode 0660 (world bits 0)')
+  mode660Relay.proc.kill('SIGTERM')
+  const badModeRes = spawnSync(process.execPath, [RELAY_MJS, '--socket', path.join(tmp, 'badmode.sock'), '--socket-mode', '0666'], { encoding: 'utf8' })
+  ok(badModeRes.status === 2, 'ticket-relay.mjs rejects invalid --socket-mode 0666 with exit 2')
 
   const pairedKp = DHT.keyPair(crypto.randomBytes(32))
   const pairedHex = b4a.toString(pairedKp.publicKey, 'hex')
