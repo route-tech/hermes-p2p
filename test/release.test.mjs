@@ -452,8 +452,9 @@ process.exit(r.status === null ? 1 : r.status)
     // 1. Happy path: both iptables & ip6tables install ACCEPT rules first, DROP last, and jump OUTPUT atomically at the end!
     const okRun = runScenario('ok')
     assert.equal(okRun.res.status, 0, okRun.res.stdout + okRun.res.stderr)
-    const ipv6EnabledHere = fs.existsSync('/proc/sys/net/ipv6/conf/all/disable_ipv6') &&
-      fs.readFileSync('/proc/sys/net/ipv6/conf/all/disable_ipv6', 'utf8').trim() !== '1'
+    // Fail-closed rule (codex r5): any kernel IPv6 stack => the IPv6 lock is mandatory; aggregate
+    // disable_ipv6 sysctls and the zero-size /proc/net/if_inet6 can never waive it.
+    const ipv6EnabledHere = fs.existsSync('/proc/sys/net/ipv6')
     const expectedTools = ipv6EnabledHere ? ['iptables', 'ip6tables'] : ['iptables']
     for (const tool of expectedTools) {
       const chain = okRun.finalState.chains[tool]?.P2P_EGRESS_LOCK || []
@@ -488,7 +489,7 @@ process.exit(r.status === null ? 1 : r.status)
     // 4. When IPv6 is enabled: missing ip6tables OR failing ip6tables MUST fail closed (Codex 3 / Claude 2)!
     if (ipv6EnabledHere) {
       const noV6 = runScenario('missing-ip6tables', { includeIp6tables: false })
-      assert.notEqual(noV6.res.status, 0, 'missing ip6tables while IPv6 enabled must fail closed')
+      assert.notEqual(noV6.res.status, 0, 'missing ip6tables while the kernel has IPv6 must fail closed')
       assert.match(noV6.res.stderr, /ip6tables is unavailable/)
 
       const v6FailAll = runScenario('fail-ip6tables-all', { failAll: { ip6tables: true } })

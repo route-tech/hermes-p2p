@@ -419,17 +419,11 @@ e2e:docker-stock-hermes:
 
         install_and_verify_chain iptables
 
-        ipv6_disabled=0
-        if [ ! -d /proc/sys/net/ipv6 ]; then
-          ipv6_disabled=1
-        elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" = "1" ] \
-          && [ "$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo 0)" = "1" ] \
-          && [ ! -s /proc/net/if_inet6 ]; then
-          ipv6_disabled=1
-        fi
-        if [ "$ipv6_disabled" -eq 0 ]; then
+        # Fail closed: whenever the kernel has an IPv6 stack at all, the IPv6 lock is mandatory.
+        # (Per-interface disable_ipv6 and the zero-size /proc/net/if_inet6 cannot prove IPv6 is off.)
+        if [ -d /proc/sys/net/ipv6 ]; then
           if ! command -v ip6tables >/dev/null 2>&1; then
-            echo "ERROR: IPv6 is enabled in host netns but ip6tables is unavailable" >&2
+            echo "ERROR: kernel has IPv6 but ip6tables is unavailable; refusing to run without an IPv6 egress lock" >&2
             exit 1
           fi
           install_and_verify_chain ip6tables
