@@ -922,6 +922,7 @@ find_subcmd() {
   for a in "$@"; do
     if [ "$skip_next" -eq 1 ]; then skip_next=0; continue; fi
     case "$a" in
+      --qr|--qr=*|--no-qr|--qr-columns=*|--qr-no-color) ;;
       --instance|-i|--state|--config-dir|--label|--ttl|--bootstrap|--name-hint|--wait|--timeout|--version|--image|--confirm-instance)
         skip_next=1 ;;
       --) break ;;
@@ -930,6 +931,184 @@ find_subcmd() {
     esac
   done
   printf '\n'
+}
+
+detect_host_qr_style() {
+  if [ "${TERM:-}" = "dumb" ]; then
+    printf 'ascii\n'
+    return 0
+  fi
+  _loc="${LC_ALL:-}"
+  if [ -z "$_loc" ]; then _loc="${LC_CTYPE:-}"; fi
+  if [ -z "$_loc" ]; then _loc="${LANG:-}"; fi
+  case "$_loc" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) printf 'unicode\n' ;;
+    *) printf 'ascii\n' ;;
+  esac
+}
+
+clamp_host_qr_cols() {
+  _v="$1"
+  case "$_v" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  while [ "${#_v}" -gt 1 ]; do
+    case "$_v" in
+      0*) _v="${_v#0}" ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_v" = "0" ]; then
+    return 1
+  fi
+  if [ "${#_v}" -gt 4 ]; then
+    printf '1000\n'
+    return 0
+  fi
+  if [ "$_v" -lt 20 ]; then
+    printf '20\n'
+  elif [ "$_v" -gt 1000 ]; then
+    printf '1000\n'
+  else
+    printf '%s\n' "$_v"
+  fi
+  return 0
+}
+
+detect_host_qr_cols() {
+  if [ -t 2 ] && command -v stty >/dev/null 2>&1; then
+    _stty_out="$(stty size <&2 2>/dev/null || true)"
+    _stty_rows=""
+    _stty_cols=""
+    _stty_extra=""
+    read -r _stty_rows _stty_cols _stty_extra <<STTY_EOF
+${_stty_out}
+STTY_EOF
+    if [ -n "$_stty_rows" ] && [ -n "$_stty_cols" ] && [ -z "$_stty_extra" ]; then
+      if _c="$(clamp_host_qr_cols "$_stty_cols")"; then
+        printf '%s\n' "$_c"
+        return 0
+      fi
+    fi
+  fi
+  if [ -n "${COLUMNS:-}" ]; then
+    if _c="$(clamp_host_qr_cols "$COLUMNS")"; then
+      printf '%s\n' "$_c"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+run_invite_with_host_qr() {
+  _has_json=0
+  _has_help=0
+  _has_no_qr=0
+  _has_forced_qr=0
+  _has_auto_qr=0
+  _has_qr_cols=0
+  _has_qr_nocolor=0
+  for _a in "$@"; do
+    case "$_a" in
+      --) break ;;
+      --json) _has_json=1 ;;
+      -h|--help) _has_help=1 ;;
+      --no-qr) _has_no_qr=1 ;;
+      --qr|--qr=unicode|--qr=ascii) _has_forced_qr=1 ;;
+      --qr=auto) _has_auto_qr=1 ;;
+      --qr=*) _has_forced_qr=1 ;;
+      --qr-columns=*) _has_qr_cols=1 ;;
+      --qr-no-color) _has_qr_nocolor=1 ;;
+    esac
+  done
+
+  if [ "$_has_json" -eq 1 ] || [ "$_has_help" -eq 1 ] || [ "$_has_no_qr" -eq 1 ]; then
+    run_in_keyholder_cmd none "$@"
+    return $?
+  fi
+
+  _host_nocolor=0
+  if [ -n "${NO_COLOR:-}" ]; then _host_nocolor=1; fi
+  _host_cols="$(detect_host_qr_cols)"
+
+  if [ "$_has_forced_qr" -eq 1 ]; then
+    _extra1=""
+    _extra2=""
+    if [ -n "$_host_cols" ] && [ "$_has_qr_cols" -eq 0 ]; then
+      _extra1="--qr-columns=${_host_cols}"
+    fi
+    if [ "$_host_nocolor" -eq 1 ] && [ "$_has_qr_nocolor" -eq 0 ]; then
+      if [ -z "$_extra1" ]; then _extra1="--qr-no-color"; else _extra2="--qr-no-color"; fi
+    fi
+    if [ -n "$_extra1" ] && [ -n "$_extra2" ]; then
+      run_in_keyholder_cmd none "$_extra1" "$_extra2" "$@"
+    elif [ -n "$_extra1" ]; then
+      run_in_keyholder_cmd none "$_extra1" "$@"
+    else
+      run_in_keyholder_cmd none "$@"
+    fi
+    return $?
+  fi
+
+  _resolved_flag=""
+  _will_render=0
+  if [ -t 1 ] && [ -t 2 ]; then
+    if [ "$_host_nocolor" -eq 1 ]; then
+      _resolved_flag="--qr-no-color"
+    else
+      _resolved_flag="--qr=$(detect_host_qr_style)"
+      _will_render=1
+    fi
+  else
+    _resolved_flag="--no-qr"
+  fi
+
+  _extra_cols=""
+  if [ "$_will_render" -eq 1 ] && [ -n "$_host_cols" ] && [ "$_has_qr_cols" -eq 0 ]; then
+    _extra_cols="--qr-columns=${_host_cols}"
+  fi
+
+  if [ "$_has_auto_qr" -eq 1 ]; then
+    _orig_n="$#"
+    _idx=0
+    _past_dd=0
+    _replaced=0
+    while [ "$_idx" -lt "$_orig_n" ]; do
+      _cur="$1"
+      shift
+      _idx=$((_idx + 1))
+      if [ "$_past_dd" -eq 0 ] && [ "$_cur" = "--" ]; then
+        _past_dd=1
+        set -- "$@" "$_cur"
+        continue
+      fi
+      if [ "$_past_dd" -eq 0 ] && [ "$_cur" = "--qr=auto" ]; then
+        if [ "$_replaced" -eq 0 ]; then
+          set -- "$@" "$_resolved_flag"
+          _replaced=1
+        fi
+        continue
+      fi
+      set -- "$@" "$_cur"
+    done
+    if [ -n "$_extra_cols" ]; then
+      run_in_keyholder_cmd none "$_extra_cols" "$@"
+    else
+      run_in_keyholder_cmd none "$@"
+    fi
+    return $?
+  fi
+
+  if [ "$_resolved_flag" = "--qr-no-color" ] && [ "$_has_qr_nocolor" -eq 1 ]; then
+    run_in_keyholder_cmd none "$@"
+    return $?
+  fi
+  if [ -n "$_extra_cols" ]; then
+    run_in_keyholder_cmd none "$_resolved_flag" "$_extra_cols" "$@"
+  else
+    run_in_keyholder_cmd none "$_resolved_flag" "$@"
+  fi
+  return $?
 }
 
 json_escape() {
@@ -1212,7 +1391,11 @@ case "$SUBCMD" in
     load_meta
     run_in_keyholder_cmd none "$@"
     ;;
-  key|invite|invite-revoke|pair|unpair|list|status)
+  invite)
+    load_meta
+    run_invite_with_host_qr "$@"
+    ;;
+  key|invite-revoke|pair|unpair|list|status)
     load_meta
     run_in_keyholder_cmd none "$@"
     ;;

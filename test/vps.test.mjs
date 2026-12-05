@@ -29,6 +29,9 @@ function makeTestReleaseTarball (dir, version, arch, { smokeFail = false, evilSy
 
   fs.copyFileSync(path.join(REPO, 'package.json'), path.join(stage, 'package.json'))
   fs.copyFileSync(path.join(REPO, 'src', 'state.mjs'), path.join(stage, 'src', 'state.mjs'))
+  fs.copyFileSync(path.join(REPO, 'src', 'pairing-link.mjs'), path.join(stage, 'src', 'pairing-link.mjs'))
+  fs.copyFileSync(path.join(REPO, 'src', 'qrcodegen.mjs'), path.join(stage, 'src', 'qrcodegen.mjs'))
+  fs.copyFileSync(path.join(REPO, 'src', 'qr-render.mjs'), path.join(stage, 'src', 'qr-render.mjs'))
   fs.copyFileSync(path.join(REPO, 'src', 'cli.mjs'), path.join(stage, 'src', 'cli.mjs'))
   fs.copyFileSync(path.join(REPO, 'src', 'doctor.mjs'), path.join(stage, 'src', 'doctor.mjs'))
   fs.copyFileSync(path.join(REPO, 'src', 'ticket-relay.mjs'), path.join(stage, 'src', 'ticket-relay.mjs'))
@@ -1263,6 +1266,34 @@ echo "HARNESS_OK"
     assert.equal(rEmptyRc4.status, 0, `empty is-enabled exit 4 must be treated as not-enabled: ${rEmptyRc4.stderr}`)
     assert.equal(fs.existsSync(envFile), false)
     assert.equal(fs.existsSync(stateDir), false)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('VPS launcher bin/hermes-p2p subcommand scanner handles pre-subcommand QR flags cleanly', () => {
+  const tmp = mkTempDir('p2p-vps-qr-scan-')
+  try {
+    const stateDir = path.join(tmp, 'state')
+    const binCli = path.join(REPO, 'bin', 'hermes-p2p')
+    const env = cleanTestEnv({ COLUMNS: '160' })
+    assert.equal(spawnSync(binCli, ['--state', stateDir, 'key'], { encoding: 'utf8', env }).status, 0)
+
+    const rAsc = spawnSync(binCli, ['--qr=ascii', '--state', stateDir, 'invite', '--label', 'scan-ascii'], { encoding: 'utf8', env })
+    assert.equal(rAsc.status, 0, rAsc.stderr)
+    assert.match(rAsc.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.ok(rAsc.stderr.includes('##'))
+
+    const rBare = spawnSync(binCli, ['--qr', '--state', stateDir, 'invite', '--label', 'scan-bare'], { encoding: 'utf8', env })
+    assert.equal(rBare.status, 0, rBare.stderr)
+    assert.match(rBare.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.ok(rBare.stderr.includes('\u2588') || rBare.stderr.includes('\u2580'))
+
+    const rNoQr = spawnSync(binCli, ['--no-qr', '--state', stateDir, 'invite', '--label', 'scan-noqr'], { encoding: 'utf8', env })
+    assert.equal(rNoQr.status, 0, rNoQr.stderr)
+    assert.match(rNoQr.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.equal(rNoQr.stderr.includes('\u2588'), false)
+    assert.equal(rNoQr.stderr.includes('##'), false)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
