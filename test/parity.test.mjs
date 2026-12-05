@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -23,10 +22,12 @@ import {
   readEffectiveDevices,
   readInvites,
   readRedeemed,
+  revokeInvite,
   sanitizeNameHint,
   unpairDevice,
   validateLabel
 } from '../src/state.mjs'
+import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -35,13 +36,7 @@ const TRANSCRIPTS_PATH = path.join(HERE, 'reference', 'transcripts.json')
 
 const T = JSON.parse(fs.readFileSync(TRANSCRIPTS_PATH, 'utf8'))
 
-function mkTempDir (prefix) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  fs.chmodSync(d, 0o700)
-  return d
-}
-
-test('parity (golden): Ed25519 seeds -> pubkeys match Python lib/p2p.py transcripts', () => {
+test('parity (golden): Ed25519 seeds -> pubkeys match Python reference transcripts', () => {
   for (const row of T.ed25519_seeds) {
     const got = ed25519PublicKey(Buffer.from(row.seed_hex, 'hex')).toString('hex')
     assert.equal(got, row.public_key_hex, `seed ${row.name}`)
@@ -113,7 +108,7 @@ test('parity (golden): allow.txt and revoked.txt raw-bytes parsing', () => {
   }
 })
 
-test('parity (golden): full state workflow produces byte-identical allow.txt, revoked.txt, invites/<id>.json, and list snapshot', () => {
+test('parity (golden): full state workflow, real CLI list/status JSON outputs, invite-revoke, and reconciled manual-unpair tombstone', () => {
   const wf = T.state_workflow
   const tmp = mkTempDir('p2p-parity-wf-')
   try {
@@ -164,44 +159,80 @@ test('parity (golden): full state workflow produces byte-identical allow.txt, re
     const invFileBytes = fs.readFileSync(path.join(stateDir, 'invites', `${invRes.id}.json`))
     assert.deepEqual(invFileBytes, Buffer.from(wf.invite_file_b64, 'base64'))
 
-    // Effective devices + list snapshot parity
-    const eff = readEffectiveDevices(stateDir, { serverPk: wf.fixed_server_pk })
-    const red = readRedeemed(stateDir, { serverPk: wf.fixed_server_pk })
-    const inv = readInvites(stateDir, { redeemedIds: new Set(Object.keys(red.records)), now: wf.fixed_now })
-    assert.equal(red.sha256, wf.redeemed_sha)
+    // Real CLI `list --json` and `status --json` parity against golden Python CLI transcripts (Claude #21, Codex #17)!
+    const cliState = path.join(tmp, 'cli-state')
+    fs.mkdirSync(cliState, { mode: 0o700 })
+    fs.chmodSync(cliState, 0o700)
+    fs.writeFileSync(path.join(cliState, 'server.seed'), wf.fixed_server_seed_hex + '\n', { mode: 0o600 })
+    fs.chmodSync(path.join(cliState, 'server.seed'), 0o600)
+    createOrReadKey(cliState)
+    pairDevice(cliState, wf.keys.ka, 'MacBook Pro')
+    const cliRedDir = path.join(cliState, 'redeemed')
+    fs.mkdirSync(cliRedDir, { mode: 0o700 })
+    fs.chmodSync(cliRedDir, 0o700)
+    fs.writeFileSync(path.join(cliRedDir, `${wf.redeemed_record.id}.json`), JSON.stringify(wf.redeemed_record, null, 2) + '\n', { mode: 0o600 })
+    fs.chmodSync(path.join(cliRedDir, `${wf.redeemed_record.id}.json`), 0o600)
 
-    const paired = eff.entries.map(e => {
-      const item = { key: e.key, label: e.label, source: e.source }
-      if (e.invite_id !== undefined) item.invite_id = e.invite_id
-      if (e.redeemed_at !== undefined) item.redeemed_at = e.redeemed_at
-      return item
+    const rCliList = spawnSync(BIN_CLI, ['--state', cliState, 'list', '--json'], { encoding: 'utf8', env: cleanTestEnv() })
+    assert.equal(rCliList.status, 0, rCliList.stderr)
+    const gotListJson = JSON.parse(rCliList.stdout)
+    for (const [k, v] of Object.entries(wf.cli_list_json)) {
+      assert.deepEqual(gotListJson[k], v, `real CLI list --json field ${k} mismatch`)
+    }
+
+    const rCliStat = spawnSync(BIN_CLI, ['--state', cliState, 'status', '--json'], { encoding: 'utf8', env: cleanTestEnv() })
+    assert.equal(rCliStat.status, 0, rCliStat.stderr)
+    const gotStatJson = JSON.parse(rCliStat.stdout)
+    assert.equal(gotStatJson.schema_version, 1)
+    assert.equal(gotStatJson.instance, 'default')
+    for (const [k, v] of Object.entries(wf.cli_status_json)) {
+      if (k === 'enabled') continue // legacy deployment-repo toggle; standalone replaces with schema_version/version/instance
+      assert.deepEqual(gotStatJson[k], v, `real CLI status --json field ${k} mismatch`)
+    }
+
+    // Golden invite-revoke parity: pending invite AND already-redeemed invite!
+    const invPend = createInvite(cliState, {
+      label: 'revoke-me',
+      ttlSecs: 600,
+      now: wf.fixed_now,
+      secretBytes: Buffer.from(wf.fixed_t_hex_2, 'hex')
     })
-    assert.deepEqual({
-      paired,
-      pending_invites: inv.pending.map(p => ({
-        id: p.id, label: p.label, expires_at: p.expires_at, remaining_s: p.remaining_s, listening: false, state: 'pending'
-      })),
-      expired_invites: [],
-      revoked_count: eff.revoked.keys.size,
-      bad_lines: eff.allow.bad_lines,
-      allow_sha: eff.allow.sha256,
-      redeemed_sha: red.sha256,
-      revoked_sha: eff.revoked.sha256
-    }, wf.list_snapshot)
+    const gotRevPend = revokeInvite(cliState, invPend.id, { waitSecs: 0 })
+    assert.deepEqual(gotRevPend, wf.revoke_pending)
+    const gotRevRed = revokeInvite(cliState, wf.redeemed_record.id, { waitSecs: 0 })
+    assert.deepEqual(gotRevRed, wf.revoke_redeemed)
+    assert.deepEqual(
+      fs.readFileSync(path.join(cliState, 'revoked.txt')),
+      Buffer.from(wf.revoked_after_inv_revoke_b64, 'base64'),
+      'revoked.txt after invite-revoke of redeemed invite must be byte-identical'
+    )
 
-    // Unpair allow key, unpair redeemed key, re-pair revoked key -> byte-identical allow.txt & revoked.txt!
-    const uAllow = unpairDevice(stateDir, wf.keys.kb, { waitSecs: 0 })
-    assert.deepEqual(uAllow, wf.unpair_allow)
-    assert.deepEqual(fs.readFileSync(path.join(stateDir, 'allow.txt')), Buffer.from(wf.allow_after_unpair_kb_b64, 'base64'))
+    // Unpair redeemed key kc + re-pair unrevoke (on a copy matching allow_after_unpair_kb) -> byte-identical revoked.txt & allow.txt!
+    const redUnpState = path.join(tmp, 'red-unp-state')
+    fs.mkdirSync(redUnpState, { mode: 0o700 })
+    fs.chmodSync(redUnpState, 0o700)
+    fs.writeFileSync(path.join(redUnpState, 'server.seed'), wf.fixed_server_seed_hex + '\n', { mode: 0o600 })
+    fs.writeFileSync(path.join(redUnpState, 'allow.txt'), Buffer.from(wf.allow_after_unpair_kb_b64, 'base64'), { mode: 0o600 })
+    fs.mkdirSync(path.join(redUnpState, 'redeemed'), { mode: 0o700 })
+    fs.writeFileSync(path.join(redUnpState, 'redeemed', `${wf.redeemed_record.id}.json`), JSON.stringify(wf.redeemed_record, null, 2) + '\n', { mode: 0o600 })
 
-    const uRed = unpairDevice(stateDir, 'iPhone', { waitSecs: 0 })
+    const uRed = unpairDevice(redUnpState, 'iPhone', { waitSecs: 0 })
     assert.deepEqual(uRed, wf.unpair_redeemed)
-    assert.deepEqual(fs.readFileSync(path.join(stateDir, 'revoked.txt')), Buffer.from(wf.revoked_after_unpair_kc_b64, 'base64'))
+    assert.deepEqual(fs.readFileSync(path.join(redUnpState, 'revoked.txt')), Buffer.from(wf.revoked_after_unpair_kc_b64, 'base64'))
 
-    const pUnrev = pairDevice(stateDir, wf.keys.kc, 'iPhone Restored')
+    const pUnrev = pairDevice(redUnpState, wf.keys.kc, 'iPhone Restored')
     assert.deepEqual(pUnrev, wf.pair_unrevoke)
-    assert.deepEqual(fs.readFileSync(path.join(stateDir, 'allow.txt')), Buffer.from(wf.allow_after_unrev_b64, 'base64'))
-    assert.deepEqual(fs.readFileSync(path.join(stateDir, 'revoked.txt')), Buffer.from(wf.revoked_after_unrev_b64, 'base64'))
+    assert.deepEqual(fs.readFileSync(path.join(redUnpState, 'allow.txt')), Buffer.from(wf.allow_after_unrev_b64, 'base64'))
+    assert.deepEqual(fs.readFileSync(path.join(redUnpState, 'revoked.txt')), Buffer.from(wf.revoked_after_unrev_b64, 'base64'))
+
+    // Reconciled security enhancement (Codex #2 / Owner #2):
+    // Unpairing a manual allow.txt key produces byte-identical allow.txt AND also records a
+    // tombstone in revoked.txt so restoring an older same-identity backup can never resurrect it!
+    const uAllow = unpairDevice(stateDir, wf.keys.kb, { waitSecs: 0 })
+    assert.equal(uAllow.key, wf.unpair_allow.key)
+    assert.equal(uAllow.allow_sha, wf.unpair_allow.allow_sha)
+    assert.deepEqual(fs.readFileSync(path.join(stateDir, 'allow.txt')), Buffer.from(wf.allow_after_unpair_kb_b64, 'base64'))
+    assert.ok(fs.readFileSync(path.join(stateDir, 'revoked.txt'), 'utf8').includes(wf.keys.kb), 'manual unpair writes revocation tombstone')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -212,7 +243,7 @@ const HERMES_REPO = process.env.HERMES_REPO || ''
 const P2P_PY = HERMES_REPO ? path.join(HERMES_REPO, 'lib', 'p2p.py') : ''
 const PYTHON_BIN = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3'
 
-test('parity (live differential + flock interlock when HERMES_REPO is set)', { skip: !HERMES_REPO }, async () => {
+test('parity (live differential, bidirectional invite/state interop, invite-revoke, exit codes, and flock interlock when HERMES_REPO is set)', { skip: !HERMES_REPO }, async () => {
   assert.ok(fs.existsSync(P2P_PY), `HERMES_REPO set to ${HERMES_REPO} but ${P2P_PY} does not exist`)
   const tmp = mkTempDir('p2p-live-diff-')
   try {
@@ -225,61 +256,106 @@ test('parity (live differential + flock interlock when HERMES_REPO is set)', { s
       fs.chmodSync(path.join(d, 'server.seed'), 0o600)
     }
 
-    const runPy = (args) => spawnSync(PYTHON_BIN, ['-I', P2P_PY, '--state', pyState, ...args], { encoding: 'utf8', timeout: 10000 })
-    const runJs = (args) => spawnSync(BIN_CLI, ['--state', jsState, ...args], { encoding: 'utf8', timeout: 10000 })
+    const runPyOn = (dir, args) => spawnSync(PYTHON_BIN, ['-I', P2P_PY, '--state', dir, ...args], {
+      encoding: 'utf8',
+      env: cleanTestEnv(),
+      timeout: 10000
+    })
+    const runJsOn = (dir, args) => spawnSync(BIN_CLI, ['--state', dir, ...args], {
+      encoding: 'utf8',
+      env: cleanTestEnv(),
+      timeout: 10000
+    })
 
     // 1. key
-    const kPy = runPy(['key'])
-    const kJs = runJs(['key'])
+    const kPy = runPyOn(pyState, ['key'])
+    const kJs = runJsOn(jsState, ['key'])
     assert.equal(kPy.status, 0)
     assert.equal(kJs.status, 0)
     assert.equal(kJs.stdout.trim(), kPy.stdout.trim(), 'live key mismatch')
     assert.deepEqual(fs.readFileSync(path.join(jsState, 'allow.txt')), fs.readFileSync(path.join(pyState, 'allow.txt')))
 
-    // 2. pair + label update + list --json + status --json
+    // 2. pair + list --json + status --json + cross-reading each other's state!
     const dev1 = 'ab'.repeat(32)
     const dev2 = 'cd'.repeat(32)
-    assert.equal(runPy(['pair', dev1, 'laptop']).status, 0)
-    assert.equal(runJs(['pair', dev1, 'laptop']).status, 0)
-    assert.equal(runPy(['pair', dev2, 'phone']).status, 0)
-    assert.equal(runJs(['pair', dev2, 'phone']).status, 0)
+    const dev3 = 'ef'.repeat(32)
+    assert.equal(runPyOn(pyState, ['pair', dev1, 'laptop']).status, 0)
+    assert.equal(runJsOn(jsState, ['pair', dev1, 'laptop']).status, 0)
+    assert.equal(runPyOn(pyState, ['pair', dev2, 'phone']).status, 0)
+    assert.equal(runJsOn(jsState, ['pair', dev2, 'phone']).status, 0)
     assert.deepEqual(fs.readFileSync(path.join(jsState, 'allow.txt')), fs.readFileSync(path.join(pyState, 'allow.txt')))
 
-    const lPy = JSON.parse(runPy(['list', '--json']).stdout)
-    const lJs = JSON.parse(runJs(['list', '--json']).stdout)
-    for (const field of ['paired', 'pending_invites', 'expired_invites', 'revoked_count', 'bad_lines', 'allow_sha', 'redeemed_sha', 'revoked_sha']) {
-      assert.deepEqual(lJs[field], lPy[field], `list --json field ${field} mismatch`)
+    // Seed identical redeemed record in both state dirs
+    const redId = '1234567890abcdef1234567890abcdef'
+    const redRec = JSON.stringify({
+      version: 1, id: redId, device_public_key: dev3, label: 'ipad-redeemed', redeemed_at: 1700000500
+    }, null, 2) + '\n'
+    for (const d of [pyState, jsState]) {
+      fs.mkdirSync(path.join(d, 'redeemed'), { mode: 0o700 })
+      fs.writeFileSync(path.join(d, 'redeemed', `${redId}.json`), redRec, { mode: 0o600 })
     }
 
-    const sPy = JSON.parse(runPy(['status', '--json']).stdout)
-    const sJs = JSON.parse(runJs(['status', '--json']).stdout)
+    const lPy = JSON.parse(runPyOn(pyState, ['list', '--json']).stdout)
+    const lJs = JSON.parse(runJsOn(jsState, ['list', '--json']).stdout)
+    const lPyReadsJs = JSON.parse(runPyOn(jsState, ['list', '--json']).stdout)
+    const lJsReadsPy = JSON.parse(runJsOn(pyState, ['list', '--json']).stdout)
+    for (const field of ['paired', 'pending_invites', 'expired_invites', 'revoked_count', 'bad_lines', 'allow_sha', 'redeemed_sha', 'revoked_sha']) {
+      assert.deepEqual(lJs[field], lPy[field], `list --json field ${field} mismatch`)
+      assert.deepEqual(lPyReadsJs[field], lPy[field], `Python reading JS state mismatch on ${field}`)
+      assert.deepEqual(lJsReadsPy[field], lPy[field], `JS reading Python state mismatch on ${field}`)
+    }
+
+    const sPy = JSON.parse(runPyOn(pyState, ['status', '--json']).stdout)
+    const sJs = JSON.parse(runJsOn(jsState, ['status', '--json']).stdout)
     for (const field of ['public_key', 'seed_state', 'effective_ok', 'auth_errors', 'paired', 'revoked', 'bad_lines', 'allow_sha', 'redeemed_sha', 'revoked_sha', 'bootstrap', 'config_sha', 'status_file', 'status_fresh', 'sidecar']) {
       assert.deepEqual(sJs[field], sPy[field], `status --json field ${field} mismatch`)
     }
 
-    // 3. unpair byte-identical allow.txt
-    assert.equal(runPy(['unpair', 'phone', '--wait', '0']).status, 0)
-    assert.equal(runJs(['unpair', 'phone', '--wait', '0']).status, 0)
-    assert.deepEqual(fs.readFileSync(path.join(jsState, 'allow.txt')), fs.readFileSync(path.join(pyState, 'allow.txt')))
+    // 3. Unpair redeemed device -> byte-identical revoked.txt!
+    assert.equal(runPyOn(pyState, ['unpair', 'ipad-redeemed', '--wait', '0']).status, 0)
+    assert.equal(runJsOn(jsState, ['unpair', 'ipad-redeemed', '--wait', '0']).status, 0)
+    assert.deepEqual(fs.readFileSync(path.join(jsState, 'revoked.txt')), fs.readFileSync(path.join(pyState, 'revoked.txt')))
 
-    // 4. Cross-language invite interoperability: JS creates invite -> Python decodes; Python creates invite -> JS decodes
-    const invJsOut = runJs(['invite', '--label', 'from-js', '--ttl', '10m', '--bootstrap', '127.0.0.1:49800'])
-    assert.equal(invJsOut.status, 0)
+    // 4. Exit-code parity (exit 1) on "not found" errors (Claude #21)
+    assert.equal(runPyOn(pyState, ['unpair', 'does-not-exist', '--wait', '0']).status, 1)
+    assert.equal(runJsOn(jsState, ['unpair', 'does-not-exist', '--wait', '0']).status, 1)
+    assert.equal(runPyOn(pyState, ['invite-revoke', '0'.repeat(32), '--wait', '0']).status, 1)
+    assert.equal(runJsOn(jsState, ['invite-revoke', '0'.repeat(32), '--wait', '0']).status, 1)
+
+    // 5. Bidirectional invite interop:
+    //    5a: JS creates invite -> Python decodes AND Python revokes it cleanly!
+    const invJsOut = runJsOn(jsState, ['invite', '--label', 'from-js', '--ttl', '10m', '--bootstrap', '127.0.0.1:49800'])
+    assert.equal(invJsOut.status, 0, invJsOut.stderr)
     const jsCode = invJsOut.stdout.trim()
     const pyDec = spawnSync(PYTHON_BIN, [
       '-I', '-c',
-      `import importlib.util, json, sys; spec = importlib.util.spec_from_file_location("p", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); d = m.decode_invite(sys.argv[2]); print(json.dumps({"id": d["id"], "s": d["s"], "e": d["e"], "b": d["b"], "auth_sha256": d["auth_sha256"]}))`,
+      'import importlib.util, json, sys; spec = importlib.util.spec_from_file_location("p", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); d = m.decode_invite(sys.argv[2]); print(json.dumps({"id": d["id"], "s": d["s"], "e": d["e"], "b": d["b"], "auth_sha256": d["auth_sha256"]}))',
       P2P_PY, jsCode
-    ], { encoding: 'utf8' })
+    ], { encoding: 'utf8', env: cleanTestEnv() })
     assert.equal(pyDec.status, 0, pyDec.stderr)
     const jsDec = decodeInvite(jsCode)
     const pyDecDoc = JSON.parse(pyDec.stdout)
     assert.equal(pyDecDoc.id, jsDec.id)
     assert.equal(pyDecDoc.s, jsDec.s)
     assert.equal(pyDecDoc.auth_sha256, jsDec.authSha256)
+    // Python revokes the JS-created pending invite!
+    assert.equal(runPyOn(jsState, ['invite-revoke', jsDec.id, '--wait', '0']).status, 0)
+    assert.equal(fs.existsSync(path.join(jsState, 'invites', `${jsDec.id}.json`)), false)
 
-    // 5. Bidirectional flock(2) interlock between Node flock-by-fd and Python fcntl.flock on .allow.lock (D4 & D6)!
-    // 5a: Node holds lock -> Python LOCK_EX | LOCK_NB MUST fail with BlockingIOError
+    //    5b: Python creates invite -> JS decodes AND JS revokes it cleanly! (Codex #17, Agy #21)
+    const invPyOut = runPyOn(pyState, ['invite', '--label', 'from-py', '--ttl', '10m', '--bootstrap', '127.0.0.1:49800'])
+    assert.equal(invPyOut.status, 0, invPyOut.stderr)
+    const pyCode = invPyOut.stdout.trim()
+    const jsDecFromPy = decodeInvite(pyCode)
+    assert.equal(jsDecFromPy.s, kPy.stdout.trim())
+    assert.deepEqual(jsDecFromPy.b, ['127.0.0.1:49800'])
+    assert.ok(fs.existsSync(path.join(pyState, 'invites', `${jsDecFromPy.id}.json`)))
+    // JS revokes the Python-created pending invite!
+    const jsRevPyInv = runJsOn(pyState, ['invite-revoke', jsDecFromPy.id, '--wait', '0'])
+    assert.equal(jsRevPyInv.status, 0, jsRevPyInv.stderr)
+    assert.equal(fs.existsSync(path.join(pyState, 'invites', `${jsDecFromPy.id}.json`)), false)
+
+    // 6. Bidirectional flock(2) interlock between Node flock-by-fd and Python fcntl.flock on .allow.lock (D4 & D6)!
     const nodeLock = acquireAllowLock(jsState, { timeoutSec: 2 })
     try {
       const pyTry = spawnSync(PYTHON_BIN, [
@@ -294,14 +370,13 @@ except BlockingIOError:
 finally:
     os.close(fd)`,
         path.join(jsState, '.allow.lock')
-      ], { encoding: 'utf8' })
+      ], { encoding: 'utf8', env: cleanTestEnv() })
       assert.equal(pyTry.status, 0, pyTry.stderr)
       assert.equal(pyTry.stdout.trim(), 'BLOCKED', 'Python fcntl.flock must see Node flock-by-fd')
     } finally {
       nodeLock.release()
     }
 
-    // 5b: Python holds fcntl.flock -> Node acquireAllowLock(timeoutSec: 0) MUST fail with LockError
     const pyHolder = spawn(PYTHON_BIN, [
       '-I', '-c',
       `import fcntl, os, sys, time
@@ -312,7 +387,7 @@ time.sleep(1.2)
 fcntl.flock(fd, fcntl.LOCK_UN)
 os.close(fd)`,
       path.join(jsState, '.allow.lock')
-    ], { stdio: ['ignore', 'pipe', 'pipe'] })
+    ], { stdio: ['ignore', 'pipe', 'pipe'], env: cleanTestEnv() })
 
     await new Promise((resolve, reject) => {
       pyHolder.stdout.on('data', d => { if (String(d).includes('PY_LOCKED')) resolve() })
@@ -326,7 +401,6 @@ os.close(fd)`,
       'Node flock-by-fd must see Python fcntl.flock'
     )
 
-    // Waiting with 5s timeout succeeds after Python releases
     const waitedLock = acquireAllowLock(jsState, { timeoutSec: 5 })
     waitedLock.release()
     await new Promise(resolve => pyHolder.on('close', resolve))

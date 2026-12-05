@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from unittest import mock
@@ -45,7 +46,7 @@ def load_p2p(hermes_repo: Path):
     return mod
 
 
-def build_transcripts(p2p) -> dict:
+def build_transcripts(p2p, p2p_py_path: Path) -> dict:
     # 1. Ed25519 seeds -> pubkeys
     seed_inputs = [
         ("rfc8032-vec1", "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
@@ -271,6 +272,40 @@ def build_transcripts(p2p) -> dict:
             "revoked_sha": eff_before["revoked"]["sha256"],
         }
 
+        # Real CLI `list --json` and `status --json` golden outputs from lib/p2p.py (Claude #21, Codex #17)
+        # Capture on a clean state without time-dependent pending invite remaining_s, plus explicit invite-revoke cases!
+        cli_state = tmp / "cli_state"
+        cli_state.mkdir(mode=0o700)
+        os.chmod(cli_state, 0o700)
+        (cli_state / "server.seed").write_text(FIXED_SERVER_SEED_HEX + "\n", encoding="ascii")
+        os.chmod(cli_state / "server.seed", 0o600)
+        p2p.create_or_read_key(cli_state)
+        p2p.pair_device(cli_state, ka, "MacBook Pro")
+        cli_red_dir = cli_state / "redeemed"
+        cli_red_dir.mkdir(mode=0o700)
+        os.chmod(cli_red_dir, 0o700)
+        (cli_red_dir / f"{red_id}.json").write_bytes(red_bytes)
+        os.chmod(cli_red_dir / f"{red_id}.json", 0o600)
+
+        clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp), "TMPDIR": str(tmp), "LANG": "C.UTF-8"}
+        cli_list_proc = subprocess.run(
+            [sys.executable, "-I", str(p2p_py_path), "--state", str(cli_state), "list", "--json"],
+            capture_output=True, text=True, check=True, env=clean_env,
+        )
+        cli_list_json = json.loads(cli_list_proc.stdout)
+        cli_status_proc = subprocess.run(
+            [sys.executable, "-I", str(p2p_py_path), "--state", str(cli_state), "status", "--json"],
+            capture_output=True, text=True, check=True, env=clean_env,
+        )
+        cli_status_json = json.loads(cli_status_proc.stdout)
+
+        # Golden invite-revoke transcripts: (a) pending invite, (b) already-redeemed invite
+        with mock.patch.object(p2p.secrets, "token_bytes", return_value=bytes.fromhex(FIXED_T_HEX_2)):
+            inv_pending = p2p.create_invite(cli_state, label="revoke-me", ttl_secs=600, now=FIXED_NOW)
+        revoke_pending_res = p2p.revoke_invite(cli_state, inv_pending["id"], wait_secs=0.0)
+        revoke_redeemed_res = p2p.revoke_invite(cli_state, red_id, wait_secs=0.0)
+        revoked_after_inv_revoke = (cli_state / "revoked.txt").read_bytes()
+
         # Unpair allow key kb, then unpair redeemed key kc (writes revoked.txt), then re-pair kc (unrevokes)
         u_allow = p2p.unpair_device(state_dir, kb, wait_secs=0.0)
         allow_after_unpair_kb = (state_dir / "allow.txt").read_bytes()
@@ -287,6 +322,7 @@ def build_transcripts(p2p) -> dict:
             "fixed_server_pk": fixed_server_pk,
             "fixed_now": FIXED_NOW,
             "fixed_t_hex": FIXED_T_HEX_1,
+            "fixed_t_hex_2": FIXED_T_HEX_2,
             "keys": {"ka": ka, "kb": kb, "kc": kc},
             "redeemed_record": red_rec,
             "redeemed_sha": red_info["sha256"],
@@ -301,6 +337,11 @@ def build_transcripts(p2p) -> dict:
             "invite_created": inv_res,
             "invite_file_b64": base64.b64encode(inv_disk_bytes).decode("ascii"),
             "list_snapshot": list_snapshot,
+            "cli_list_json": cli_list_json,
+            "cli_status_json": cli_status_json,
+            "revoke_pending": revoke_pending_res,
+            "revoke_redeemed": revoke_redeemed_res,
+            "revoked_after_inv_revoke_b64": base64.b64encode(revoked_after_inv_revoke).decode("ascii"),
             "unpair_allow": u_allow,
             "allow_after_unpair_kb_b64": base64.b64encode(allow_after_unpair_kb).decode("ascii"),
             "unpair_redeemed": u_red,
@@ -336,8 +377,9 @@ def main() -> int:
     args = ap.parse_args()
     if not args.hermes_repo:
         raise SystemExit("error: pass --hermes-repo or set HERMES_REPO")
-    p2p = load_p2p(Path(args.hermes_repo).resolve())
-    doc = build_transcripts(p2p)
+    repo_path = Path(args.hermes_repo).resolve()
+    p2p = load_p2p(repo_path)
+    doc = build_transcripts(p2p, repo_path / "lib" / "p2p.py")
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

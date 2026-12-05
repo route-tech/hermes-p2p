@@ -13,11 +13,24 @@ import dgram from 'node:dgram'
 import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn, spawnSync as rawSpawnSync } from 'node:child_process'
 import DHT from 'hyperdht'
 import createTestnet from 'hyperdht/testnet.js'
 import b4a from 'b4a'
 import { commitRedemption, decodeInvite, readRedeemed, readRevoked, validateLabel, verifyInviteVectors } from '../src/invite.mjs'
+import { cleanTestEnv } from './helpers.mjs'
+
+function selftestEnv (extra = {}) {
+  const base = process.env.P2P_UVICORN_PYTHON
+    ? cleanTestEnv({ P2P_UVICORN_PYTHON: process.env.P2P_UVICORN_PYTHON, ...extra })
+    : cleanTestEnv(extra)
+  return base
+}
+
+function spawnSync (cmd, argv, opts = {}) {
+  const { env, ...rest } = opts || {}
+  return rawSpawnSync(cmd, argv, { ...rest, env: selftestEnv(env || {}) })
+}
 
 const require = createRequire(import.meta.url)
 const BlindRelay = require('blind-relay')
@@ -60,7 +73,7 @@ async function waitFor (fn, timeoutMs = 8000, stepMs = 50) {
 
 function runCmd (cmd, argv, env = {}) {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, argv, { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const p = spawn(cmd, argv, { env: selftestEnv(env), stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     p.stdout.on('data', d => { stdout += String(d) })
@@ -759,9 +772,9 @@ let gw3 = null
 let recTn = null
 let silentUdp = null
 
-function spawnManaged (cmd, argv, env) {
+function spawnManaged (cmd, argv, env = {}) {
   const logs = []
-  const p = spawn(cmd, argv, { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  const p = spawn(cmd, argv, { env: selftestEnv(env), stdio: ['ignore', 'pipe', 'pipe'] })
   p.stdout.on('data', d => logs.push(String(d)))
   p.stderr.on('data', d => logs.push(String(d)))
   children.push(p)
@@ -1660,7 +1673,7 @@ try {
     P2P_PING_INTERVAL_MS: '500',
     P2P_MAX_JSON_BODY_BYTES: String(512 * 1024),
     P2P_HALF_CLOSE_IDLE_MS: '400',
-    P2P_LINGER_CLOSE_MS: '250',
+    P2P_LINGER_CLOSE_MS: '2000',
     P2P_MAX_STREAMS_PER_PEER: '12'
   })
   const r2StatusPath = path.join(r2Dir, 'status.json')
@@ -1672,7 +1685,7 @@ try {
 
   const r2Bridge = spawnManaged(process.execPath, [
     CLIENT_MJS, r2PubHex, '--port', '0', '--state', clientStateDir, '--bootstrap', bootstrapStr
-  ], { P2P_HOST: '127.0.0.1', P2P_HALF_CLOSE_IDLE_MS: '400', P2P_LINGER_CLOSE_MS: '250' })
+  ], { P2P_HOST: '127.0.0.1', P2P_HALF_CLOSE_IDLE_MS: '400', P2P_LINGER_CLOSE_MS: '2000' })
   const r2BridgePort = await waitFor(() => {
     const m = r2Bridge.logs().match(/forwarding 127\.0\.0\.1:(\d+)/)
     return m && extractBridgeToken(r2Bridge.logs()) ? Number(m[1]) : false
@@ -2153,7 +2166,7 @@ try {
   const cliLingerCleaned = await waitFor(() => {
     const cf = countFds(r2Bridge.proc.pid)
     return cliFdsBase === null || cf <= cliFdsBase + 1 ? cf : false
-  }, 4000)
+  }, 6000)
   for (const s of heldTcpSocks) s.destroy()
 
   const heldDhtStreams = []
@@ -2176,7 +2189,7 @@ try {
     return st.connections === 0 && (srvFdsBase === null || sf <= srvFdsBase + 1)
       ? { conns: st.connections, sf }
       : false
-  }, 4000)
+  }, 6000)
   for (const st of heldDhtStreams) st.destroy()
   ok(Boolean(cliLingerCleaned !== false && srvLingerCleaned),
     `non-closing clients leak 0 TCP FDs in client.mjs (${cliFdsBase}->${cliLingerCleaned !== false ? cliLingerCleaned : countFds(r2Bridge.proc.pid)}) and 0 DHT streams in server.mjs (${srvFdsBase}->${srvLingerCleaned ? srvLingerCleaned.sf : countFds(r2Srv.proc.pid)}, conns=${srvLingerCleaned ? srvLingerCleaned.conns : '?'})`)

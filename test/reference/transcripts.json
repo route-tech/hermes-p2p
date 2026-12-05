@@ -301,6 +301,7 @@
     "fixed_server_pk": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
     "fixed_now": 1767225600,
     "fixed_t_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "fixed_t_hex_2": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
     "keys": {
       "ka": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "kb": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -402,6 +403,76 @@
       "redeemed_sha": "67288899fed5159c6a2651d0dd4b9e916c148c55e8494f33bddc1ee100c44a60",
       "revoked_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
+    "cli_list_json": {
+      "paired": [
+        {
+          "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "label": "MacBook Pro",
+          "source": "allow"
+        },
+        {
+          "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "label": "iPhone",
+          "source": "invite",
+          "invite_id": "abcdef0123456789abcdef0123456789",
+          "redeemed_at": 1767225500
+        }
+      ],
+      "pending_invites": [],
+      "expired_invites": [],
+      "revoked_count": 0,
+      "bad_lines": 0,
+      "allow_sha": "367fd125157d19ce2cc1d9a43cddef8bf97bb371ea0282769cc2d37c9f36641d",
+      "redeemed_sha": "67288899fed5159c6a2651d0dd4b9e916c148c55e8494f33bddc1ee100c44a60",
+      "revoked_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cli_status_json": {
+      "enabled": false,
+      "public_key": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "seed_state": "ok",
+      "effective_ok": true,
+      "auth_errors": [],
+      "paired": 2,
+      "revoked": 0,
+      "bad_lines": 0,
+      "allow_sha": "367fd125157d19ce2cc1d9a43cddef8bf97bb371ea0282769cc2d37c9f36641d",
+      "redeemed_sha": "67288899fed5159c6a2651d0dd4b9e916c148c55e8494f33bddc1ee100c44a60",
+      "revoked_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "pending_invites": [],
+      "expired_invites": [],
+      "bootstrap": [
+        "88.99.3.86@node1.hyperdht.org:49737",
+        "142.93.90.113@node2.hyperdht.org:49737",
+        "138.68.147.8@node3.hyperdht.org:49737"
+      ],
+      "bootstrap_error": null,
+      "config_sha": "61862d15fea02dd9b09104f9c205cbacb3045cec037d217acc7baf52def52f9e",
+      "status_file": "missing",
+      "status_age_s": null,
+      "status_fresh": false,
+      "sidecar": null
+    },
+    "revoke_pending": {
+      "id": "0b52ea9002b8ada44f2e676914034706",
+      "deleted_invite": true,
+      "invite_acked": false,
+      "was_redeemed": false,
+      "device_key": null,
+      "device_label": null,
+      "already_revoked": false,
+      "device_acked": false
+    },
+    "revoke_redeemed": {
+      "id": "abcdef0123456789abcdef0123456789",
+      "deleted_invite": false,
+      "invite_acked": false,
+      "was_redeemed": true,
+      "device_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "device_label": "iPhone",
+      "already_revoked": false,
+      "device_acked": false
+    },
+    "revoked_after_inv_revoke_b64": "IyBSZXZva2VkIFAyUCBkZXZpY2UgcHVibGljIGtleXMgKDY0IGhleCBjaGFycykgcGVyIGxpbmUKIyByZXYgMQpjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjICAjIGlQaG9uZQo=",
     "unpair_allow": {
       "key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "label": "",
