@@ -1,5 +1,118 @@
 # hermes-p2p
 
-Standalone P2P (HyperDHT) access sidecar for Hermes, so Hermes Native apps can reach a Hermes gateway with no open port, domain or account.
+Standalone HyperDHT P2P access sidecar and CLI for stock [Hermes](https://github.com/NousResearch/hermes-agent) deployments. Lets Hermes Native apps connect to your Hermes gateway end-to-end encrypted over Noise/HyperDHT with **no open inbound port, no public domain, and no central account**.
 
-Work in progress.
+- **License:** MIT (`LICENSE`)
+- **Targets:** Linux hosts running stock Hermes in **Docker** (`nousresearch/hermes-agent`) or on a **VPS** (`systemd` system unit, `--user` unit, or manual `hermes gateway run`)
+- **Security architecture:** Strict privilege separation between the **key holder** (`server.mjs`, which holds `server.seed` and enforces peer admission) and the **ticket relay** (`ticket-relay.mjs`, which runs in the Hermes gateway trust domain and mints single-use tickets over an `AF_UNIX` socket)
+
+---
+
+## Quickstart
+
+### Option A — Download, verify, then run (recommended)
+
+```sh
+curl -fsSLO @@RELEASE_BASE_URL@@/install.sh
+curl -fsSLO @@RELEASE_BASE_URL@@/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+# Optional keyless Cosign signature verification (GitLab OIDC):
+# curl -fsSLO @@RELEASE_BASE_URL@@/SHA256SUMS.sigstore.json
+# cosign verify-blob --bundle SHA256SUMS.sigstore.json SHA256SUMS
+sh install.sh
+```
+
+### Option B — One-line installer
+
+> **Bootstrap-trust note:** Piping `curl | sh` executes the downloaded script before you inspect it; a piped script cannot verify itself once running. Use Option A above if you want cryptographic verification of `install.sh` before execution. All subsequent release artifacts (`tar.gz` tarballs) are still SHA-256 verified and smoke-tested before activation.
+
+```sh
+# Docker host (auto-detects running Hermes container):
+curl -fsSL @@RELEASE_BASE_URL@@/install.sh | sh -s -- --mode docker
+
+# Linux VPS with systemd (requires root / sudo):
+curl -fsSL @@RELEASE_BASE_URL@@/install.sh | sudo sh -s -- --mode systemd
+```
+
+For manual Docker Compose deployment without the installer, see [`deploy/docker/compose.p2p.yml`](deploy/docker/compose.p2p.yml) and [`docs/docker.md`](docs/docker.md) (container image: `@@IMAGE@@`).
+
+---
+
+## Pairing a Device
+
+1. Generate a single-use pairing invite code (default TTL 10 minutes; code is printed to `stdout` only, warnings/metadata go to `stderr`):
+   ```sh
+   hermes-p2p invite --label "My Phone" --ttl 10m
+   ```
+2. Paste the `hermes-p2p-v1:...` invite code into Hermes Native (**Add P2P gateway**).
+3. Inspect paired devices, status, and diagnostics:
+   ```sh
+   hermes-p2p list
+   hermes-p2p status
+   hermes-p2p doctor
+   hermes-p2p probe
+   ```
+
+Manual key pairing (fallback if you already have a device's 64-hex Ed25519 public key):
+
+```sh
+hermes-p2p key                           # show this server's 64-hex public key
+hermes-p2p pair <64-hex-pubkey> "Laptop"
+```
+
+---
+
+## Revoking Access & Unpairing
+
+```sh
+# Revoke a pending invite (also revokes its redeemed device if already redeemed):
+hermes-p2p invite-revoke <32-hex-invite-id>
+
+# Unpair an active device by label or full 64-hex key (closes live streams within ~2s):
+hermes-p2p unpair "My Phone"
+```
+
+---
+
+## Backup & Restore
+
+`server.seed` is your server's persistent DHT identity and is **owner-equivalent secret material**. Backups are created with mode `0600` while the key holder is quiesced and include `server.seed`, `allow.txt`, `redeemed/`, and `revoked.txt` (never pending invites or `status.json`).
+
+```sh
+hermes-p2p backup ./hermes-p2p-backup.tar
+# Store encrypted off-host! Never run the same identity on two hosts simultaneously.
+
+# Restore onto a fresh host (use --force to replace an existing seed; saves a recovery copy):
+hermes-p2p restore ./hermes-p2p-backup.tar
+```
+
+---
+
+## Upgrade, Reconcile & Uninstall
+
+```sh
+# Docker: if your Hermes container was recreated, re-pin its new container ID:
+hermes-p2p reconcile
+
+# Upgrade (keeps previous VPS release for rollback; recreates Docker ticketer if relay changed):
+hermes-p2p upgrade
+
+# Uninstall services/containers (preserves P2P state and paired devices by default):
+hermes-p2p uninstall
+
+# Permanently delete state too (requires typing or passing the instance name):
+hermes-p2p uninstall --purge-state --confirm-instance default
+```
+
+---
+
+## Documentation
+
+- [Docker deployment guide](docs/docker.md)
+- [Linux VPS / systemd deployment guide](docs/vps.md)
+- [Protocol v1 & Invite Appendix A specification](docs/protocol-v1.md)
+- [State layout v1, locking & CLI schema](docs/state-v1.md)
+- [Manual local client bridge (`src/client.mjs`)](docs/client-bridge.md)
+- [Security model & threat invariants (I1–I3)](SECURITY.md)
+- [Porting provenance & runtime deviations](docs/PORTING.md)
+- [Changelog](CHANGELOG.md)

@@ -1,0 +1,117 @@
+# State Layout (v1 — Frozen), Locking & CLI Reference
+
+The state directory layout and `status.json` schema v1 are frozen across `1.x` and maintain byte-level compatibility with legacy `lib/p2p.py` deployments.
+
+---
+
+## 1. State Directory Layout
+
+Default locations:
+- **VPS (systemd):** `/var/lib/hermes-p2p/<instance>` (`0700 hermes-p2p-<inst>:hermes-p2p-<inst>`, parent `/var/lib/hermes-p2p` `0711 root:root`)
+- **Docker:** named volume `hermes-p2p-<instance>-state` mounted at `/p2p-state` (`0700 <gw_uid>:<gw_gid>`)
+- **Override (tests / power users / migration):** `--state DIR` or `HERMES_P2P_STATE=DIR`
+
+The state directory must **always** reside outside every Hermes home directory.
+
+| Path | Mode | Max `nlink` | Description |
+|---|---|---|---|
+| `server.seed` | `0600` | `1` | 64 lowercase hex chars (32-byte Ed25519 seed) + `\n`. Created once via `O_EXCL`; never automatically regenerated or overwritten. |
+| `allow.txt` | `0600` | `1` | Manual paired device keys (`<64-hex>  # <label>`), LF line endings, `# rev <n>` counter bumped on every edit so SHA-256 always changes. |
+| `revoked.txt` | `0600` | `1` | Optional host-only revocation list (`<64-hex>  # <label>`). Absent = empty set; any corrupt/malformed line fails closed. |
+| `redeemed/` | `0700` | — | Directory of immutable single-use redemption records (`<32-hex-id>.json`, `0600`). |
+| `redeemed/<id>.json` | `0600` | **`2`** | Committed via `link(2)` from `.tmp.*` then `unlink(2)` of temp. `nlink == 2` (crash between `link` and `unlink`) is accepted and recovered confined to `redeemed/`; `nlink > 2` is refused. |
+| `invites/` | `0700` | — | Pending invite records (`<32-hex-id>.json`, `0600`). Stores `listener_seed`, `listener_public_key`, `auth_sha256`, `label`, `created_at`, `expires_at` — **never** plaintext `t` or `auth`. |
+| `status.json` | `0600` | `1` | Atomic health snapshot written by `server.mjs` (schema v1 below). |
+| `.allow.lock` | `0600` | `1` | Advisory `flock(2)` lock file for host-side CLI mutations. |
+
+---
+
+## 2. Admin Locking (`flock(2)` by Inherited FD)
+
+All state-mutating CLI commands (`pair`, `unpair`, `invite`, `invite-revoke`, `backup`, `restore`) interlock via kernel `flock(2)` on `<stateDir>/.allow.lock`:
+1. Node opens `.allow.lock` safely with `O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (mode `0600`).
+2. `fstat` verifies regular file, expected UID, and `nlink === 1`; `fchmod(fd, 0600)` enforces permissions.
+3. Node spawns `/usr/bin/flock -x -w 10 3` inheriting only fd 3. `/usr/bin/flock` is never passed a filesystem path.
+4. Because `flock(2)` binds to the kernel open file description, the exclusive lock remains held in Node after `flock(1)` exits, is released automatically on `close(fd)` or process crash (no stale-lock files), and interlocks directly with Python `fcntl.flock`.
+
+Redemption commits in `server.mjs` remain lock-free using POSIX `link(2)` (`EEXIST` guarantees single-use).
+
+---
+
+## 3. `status.json` Schema v1
+
+Written atomically by `src/server.mjs` (freshness threshold: `180` seconds):
+
+```json
+{
+  "version": 1,
+  "ts": "2026-12-05T12:00:00.000Z",
+  "pid": 12345,
+  "config_sha": "<sha256('bootstrap=' + bootstrap.join(','))>",
+  "public_key": "<64-lower-hex>",
+  "bootstrap": ["88.99.3.86@node1.hyperdht.org:49737", "..."],
+  "nodes": [{ "node": "...", "host": "...", "port": 49737, "ok": true, "rtt_ms": 18 }],
+  "dht": "starting | ok | degraded",
+  "announced": true,
+  "tickets": "starting | ok | error | unsupported",
+  "api_port": 9119,
+  "paired": 1,
+  "allow_sha": "<sha256-or-null>",
+  "redeemed_sha": "<sha256-or-null>",
+  "revoked_sha": "<sha256-or-null>",
+  "pending_invites": [{ "id": "...", "label": "...", "expires_at": 1767226200, "listening": true }],
+  "bad_lines": 0,
+  "connections": 0,
+  "last_error": null
+}
+```
+
+Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the sidecar is **failing closed** and denying all peers.
+
+---
+
+## 4. Environment Variables (Frozen)
+
+- `HERMES_P2P_STATE` — state directory path
+- `HERMES_P2P_TICKET_SOCK` — Unix socket path for `ticket-relay.mjs` (default `/run/hermes-p2p/tickets.sock`)
+- `HERMES_P2P_SOCKET_MODE` — relay socket permissions (`0600` default, or `0660` for VPS)
+- `HERMES_P2P_BOOTSTRAP` — comma-separated DHT bootstrap list (`host:port` or `ipv4@host:port`)
+- `HERMES_P2P_UID` / `HERMES_P2P_GID` — numeric key-holder UID/GID in Docker mode (default `10000`)
+- `P2P_HERMES_BIN` / `HERMES_BIN` — Hermes CLI path invoked by `ticket-relay.mjs`
+- `P2P_*` runtime tuning knobs (`P2P_HOST`, `P2P_ALLOW_POLL_MS`, `P2P_PING_INTERVAL_MS`, `P2P_WATCHDOG_SECS`, `P2P_MAX_STREAMS_PER_PEER`, `P2P_PRE_AUTH_*`, `P2P_MAX_TICKETER_LINE_BYTES`, `P2P_CONTINUE_FALLBACK_MS`, `P2P_LINGER_CLOSE_MS`, `P2P_MAX_TOTAL_BUFFERED_BYTES`, `P2P_INVITE_*`)
+
+---
+
+## 5. CLI `--json` Schema v1 & Exit Codes
+
+All `--json` outputs include `"schema_version": 1`.
+
+- **`hermes-p2p list --json`**: `{ schema_version, paired, pending_invites, expired_invites, revoked_count, bad_lines, allow_sha, redeemed_sha, revoked_sha }`
+- **`hermes-p2p status --json`**: `{ schema_version, version, instance, public_key, seed_state, effective_ok, auth_errors, paired, revoked, bad_lines, allow_sha, redeemed_sha, revoked_sha, pending_invites, expired_invites, bootstrap, bootstrap_error, config_sha, status_file, status_age_s, status_fresh, sidecar }`
+- **`hermes-p2p invite --json`**: `{ schema_version, id, label, created_at, expires_at, ttl_secs, name_hint, bootstrap, code, warnings }` (non-JSON mode prints **only** `code` to `stdout`, metadata/warnings to `stderr`)
+- **`hermes-p2p doctor --json`**: `{ schema_version, instance, ok, summary: { ok, warn, fail, skip, info }, checks: [{ id, group, status, summary, hint, details }] }`
+
+### Stable Doctor Check IDs
+- `host`: `p2p.install`
+- `key-holder`: `p2p.state`, `p2p.state.isolation`, `p2p.config`, `p2p.runtime`, `p2p.dht`, `p2p.devices`
+- `relay-reported`: `p2p.ticketer`, `p2p.gateway`
+
+### Exit Codes
+| Code | Meaning |
+|---|---|
+| `0` | Success (`doctor`: zero `FAIL` checks; `probe`: ≥ 1 bootstrap node answered) |
+| `1` | Runtime, state, filesystem safety, lock contention, `doctor` `FAIL`, or `probe` 0 reachable |
+| `2` | CLI usage error, invalid flag/argument, or ambiguous target selection |
+
+---
+
+## 6. Backup Archive Format
+
+`hermes-p2p backup <file.tar>` quiesces the key holder, acquires `.allow.lock`, and writes a mode `0600` tar containing:
+- `server.seed`
+- `allow.txt`
+- `revoked.txt` (when present)
+- `redeemed/<id>.json` (when present)
+- `manifest.json` (`classification: "OWNER-EQUIVALENT-SECRET"`, `public_key`, `created_at`)
+
+`invites/` and `status.json` are excluded. `restore` inspects every tar entry before extraction (rejecting absolute paths, `..`, symlinks, hardlinks, FIFOs, devices, and unexpected entries), refuses to overwrite an existing `server.seed` without `--force`, saves any replaced state to a `0700` timestamped `.recovery.*` directory, preserves revocation/redemption records (unioning existing revocations when restoring the same identity), and warns never to run one identity on two hosts simultaneously.
