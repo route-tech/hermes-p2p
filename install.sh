@@ -1280,7 +1280,11 @@ case "$SUBCMD" in
       kh_exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$kh_id_doc" 2>/dev/null || true)"
     fi
     if [ "$kh_exit_code" = "78" ]; then
-      add_host_finding FAIL "Docker keyholder container in project ${PROJECT_NAME} refused startup (exit 78: interrupted restore journal .restore.journal present)" "hermes-p2p --instance ${INSTANCE} restore --rollback (or re-run restore <archive.tar> --force)"
+      if state_volume_has_restore_journal; then
+        add_host_finding FAIL "Docker keyholder container in project ${PROJECT_NAME} refused startup (exit 78: interrupted restore journal .restore.journal present)" "hermes-p2p --instance ${INSTANCE} restore --rollback (or re-run restore <archive.tar> --force)"
+      else
+        add_host_finding WARN "Docker keyholder container in project ${PROJECT_NAME} last exited 78 (previous restore journal resolved; start container to resume)" "hermes-p2p --instance ${INSTANCE} start"
+      fi
     elif [ "$kh_state" = "restarting" ]; then
       add_host_finding FAIL "Docker keyholder container in project ${PROJECT_NAME} is in a restart loop" "docker compose -p ${PROJECT_NAME} logs --tail=100"
     elif [ "$kh_state" != "running" ]; then

@@ -1030,6 +1030,26 @@ test('Docker hardening: exact probe capabilities & no swallowed errors, fail-clo
     assert.equal(rStartBlocked.status, 1)
     assert.match(rStartBlocked.stderr, /\.restore\.journal/)
     assert.ok(!fs.readFileSync(logFile, 'utf8').includes('"up"'), 'start must not launch compose up while journal exists')
+
+    // 8. AGY 3: After rollback clears .restore.journal (before restarting the container, while ExitCode is still 78),
+    //    Docker shim doctor refreshes p2p.install from FAIL ("present") to WARN ("resolved; start container to resume")!
+    const rRbDocker = spawnSync(shimPath, ['--instance', 'r3', 'restore', '--rollback'], { encoding: 'utf8', env })
+    assert.equal(rRbDocker.status, 0, rRbDocker.stdout + rRbDocker.stderr)
+    const stAfterRb = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    stAfterRb.managed[0].State = 'exited'
+    stAfterRb.managed[0].ExitCode = 78
+    fs.writeFileSync(stateFile, JSON.stringify(stAfterRb, null, 2))
+
+    const rDocResolved = spawnSync(shimPath, ['--instance', 'r3', 'doctor', '--json', '--no-net'], { encoding: 'utf8', env })
+    assert.equal(rDocResolved.status, 0, rDocResolved.stdout + rDocResolved.stderr)
+    const docResolved = JSON.parse(rDocResolved.stdout)
+    assert.equal(docResolved.ok, true)
+    assert.equal(docResolved.checks.find(c => c.id === 'p2p.state').status, 'OK')
+    const instResolved = docResolved.checks.find(c => c.id === 'p2p.install')
+    assert.equal(instResolved.status, 'WARN')
+    assert.match(instResolved.summary, /last exited 78.*resolved/)
+    assert.ok(!instResolved.summary.includes('present'), 'doctor must not claim .restore.journal is present after rollback')
+    assert.match(instResolved.hint, /hermes-p2p --instance r3 start/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

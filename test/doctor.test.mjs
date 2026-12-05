@@ -4,8 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { configSha, createOrReadKey, pairDevice, parseBootstrapList } from '../src/state.mjs'
-import { checkHostInstall, execBounded, formatDoctorHuman, inspectHermesHomeHost, parseMountinfo, runDoctor } from '../src/doctor.mjs'
+import { configSha, createOrReadKey, createStateBackup, pairDevice, parseBootstrapList, restoreStateBackup, rollbackStateRestore } from '../src/state.mjs'
+import { checkHostInstall, execBounded, formatDoctorHuman, inspectHermesHomeHost, mergeDoctorReports, parseMountinfo, runDoctor } from '../src/doctor.mjs'
 import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -547,6 +547,167 @@ test('doctor: reports exit-78 restore journal refusal on systemd & Docker, and e
     let alive = true
     try { process.kill(gpid, 0) } catch (e) { if (e.code === 'ESRCH') alive = false }
     assert.equal(alive, false, `grandchild pid ${gpid} must be SIGKILLed when setsid process group times out`)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('doctor exit-78 refresh (agy 3): refreshes p2p.install after rollback and roll-forward for systemd, Docker, and mergeDoctorReports', async () => {
+  const tmp = mkTempDir('p2p-doc-exit78-refresh-')
+  try {
+    const stateDir = path.join(tmp, 'state')
+    const cfgDir = path.join(tmp, 'etc')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    createOrReadKey(stateDir)
+    pairDevice(stateDir, 'aa'.repeat(32), 'dev1')
+    const bkFile = path.join(tmp, 'bk.tar')
+    createStateBackup(stateDir, bkFile, { instanceName: 'prod' })
+
+    const sysExit78Exec = (cmd, argv) => {
+      if (cmd === 'systemctl' && argv[0] === 'is-active' && argv[1] === 'hermes-p2p@prod.service') {
+        return { status: 3, stdout: 'failed\n', stderr: '', error: null }
+      }
+      if (cmd === 'systemctl' && argv[0] === 'show' && argv[1] === 'hermes-p2p@prod.service') {
+        return { status: 0, stdout: '78\n', stderr: '', error: null }
+      }
+      return { status: 0, stdout: 'active\n', stderr: '', error: null }
+    }
+    const dockerExit78Exec = (cmd, argv) => {
+      if (cmd === 'docker' && argv[0] === 'inspect' && argv[2] === '{{.Id}}') {
+        return { status: 0, stdout: 'a'.repeat(64) + '\n', stderr: '', error: null }
+      }
+      if (cmd === 'docker' && argv[0] === 'ps' && argv.includes('label=com.hermes-p2p.role=keyholder')) {
+        if (argv.includes('{{.ID}}')) return { status: 0, stdout: 'kh123456\n', stderr: '', error: null }
+        return { status: 0, stdout: 'exited\n', stderr: '', error: null }
+      }
+      if (cmd === 'docker' && argv[0] === 'inspect' && argv[2] === '{{.State.ExitCode}}') {
+        return { status: 0, stdout: '78\n', stderr: '', error: null }
+      }
+      return { status: 0, stdout: 'running\n', stderr: '', error: null }
+    }
+
+    // 1. Trigger interrupted restore leaving .restore.journal
+    assert.throws(() => {
+      restoreStateBackup(stateDir, bkFile, {
+        force: true,
+        onStage: (s) => { if (s === 'after_journal') throw new Error('stop at journal') }
+      })
+    }, /stop at journal/)
+
+    // Before rollback: BOTH systemd and Docker report FAIL with "interrupted restore journal present"
+    const sysBefore = await runDoctor({
+      instanceName: 'prod',
+      stateDir,
+      configDir: cfgDir,
+      instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'hermes' },
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv(),
+      execFn: sysExit78Exec
+    })
+    assert.equal(byId(sysBefore, 'p2p.state').status, 'FAIL')
+    assert.equal(byId(sysBefore, 'p2p.install').status, 'FAIL')
+    assert.match(byId(sysBefore, 'p2p.install').summary, /exit 78: interrupted restore journal present/)
+    assert.match(byId(sysBefore, 'p2p.install').hint, /restore --rollback/)
+
+    const docBefore = await runDoctor({
+      instanceName: 'prod',
+      stateDir,
+      configDir: cfgDir,
+      instanceCfg: { MODE: 'docker', TARGET_CONTAINER_NAME: 'hermes', TARGET_CONTAINER_ID: 'a'.repeat(64), NETWORK_MODE: 'bridge' },
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv(),
+      execFn: dockerExit78Exec
+    })
+    assert.equal(byId(docBefore, 'p2p.state').status, 'FAIL')
+    assert.equal(byId(docBefore, 'p2p.install').status, 'FAIL')
+    assert.match(byId(docBefore, 'p2p.install').summary, /exit 78: interrupted restore journal present/)
+
+    // 2. Rollback clears .restore.journal (unit/container still reports exit 78 until started!)
+    rollbackStateRestore(stateDir)
+
+    const sysAfterRb = await runDoctor({
+      instanceName: 'prod',
+      stateDir,
+      configDir: cfgDir,
+      instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'hermes' },
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv(),
+      execFn: sysExit78Exec
+    })
+    assert.equal(byId(sysAfterRb, 'p2p.state').status, 'OK')
+    assert.equal(byId(sysAfterRb, 'p2p.state').details.restore_journal_present, false)
+    assert.equal(byId(sysAfterRb, 'p2p.install').status, 'WARN')
+    assert.equal(byId(sysAfterRb, 'p2p.install').details.keyholder_exit_resolved, true)
+    assert.match(byId(sysAfterRb, 'p2p.install').summary, /last exited 78.*resolved/)
+    assert.ok(!byId(sysAfterRb, 'p2p.install').summary.includes('present'), 'must not claim journal is present after rollback')
+    assert.match(byId(sysAfterRb, 'p2p.install').hint, /systemctl start hermes-p2p@prod\.service/)
+
+    const docAfterRb = await runDoctor({
+      instanceName: 'prod',
+      stateDir,
+      configDir: cfgDir,
+      instanceCfg: { MODE: 'docker', TARGET_CONTAINER_NAME: 'hermes', TARGET_CONTAINER_ID: 'a'.repeat(64), NETWORK_MODE: 'bridge' },
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv(),
+      execFn: dockerExit78Exec
+    })
+    assert.equal(byId(docAfterRb, 'p2p.state').status, 'OK')
+    assert.equal(byId(docAfterRb, 'p2p.install').status, 'WARN')
+    assert.equal(byId(docAfterRb, 'p2p.install').details.keyholder_exit_resolved, true)
+    assert.match(byId(docAfterRb, 'p2p.install').summary, /last exited 78.*resolved/)
+    assert.ok(!byId(docAfterRb, 'p2p.install').summary.includes('present'))
+    assert.match(byId(docAfterRb, 'p2p.install').hint, /hermes-p2p --instance prod start/)
+
+    // 3. Roll-forward clearing .restore.journal also refreshes the exit-78 message!
+    assert.throws(() => {
+      restoreStateBackup(stateDir, bkFile, {
+        force: true,
+        onStage: (s) => { if (s === 'after_journal') throw new Error('stop for roll-forward') }
+      })
+    }, /stop for roll-forward/)
+    restoreStateBackup(stateDir, bkFile, { force: true })
+
+    const sysAfterFwd = await runDoctor({
+      instanceName: 'prod',
+      stateDir,
+      configDir: cfgDir,
+      instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'hermes' },
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv(),
+      execFn: sysExit78Exec
+    })
+    assert.equal(byId(sysAfterFwd, 'p2p.state').status, 'OK')
+    assert.equal(byId(sysAfterFwd, 'p2p.install').status, 'WARN')
+    assert.match(byId(sysAfterFwd, 'p2p.install').summary, /last exited 78.*resolved/)
+    assert.ok(!byId(sysAfterFwd, 'p2p.install').summary.includes('present'))
+
+    // 4. mergeDoctorReports ALSO refreshes an unrefreshed hostCheck when keyholderReport confirms journal is absent!
+    const rawHostSys = checkHostInstall({
+      instanceName: 'prod',
+      instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'hermes' },
+      execFn: sysExit78Exec
+    })
+    assert.equal(rawHostSys.status, 'FAIL')
+    const mergedSys = mergeDoctorReports({
+      instanceName: 'prod',
+      hostCheck: rawHostSys,
+      keyholderReport: {
+        checks: [
+          { id: 'p2p.install', group: 'host', status: 'SKIP', summary: 'skipped', hint: '', details: {} },
+          { id: 'p2p.state', group: 'key-holder', status: 'OK', summary: 'ok', hint: '', details: { restore_journal_present: false } }
+        ]
+      }
+    })
+    assert.equal(mergedSys.ok, true)
+    assert.equal(byId(mergedSys, 'p2p.install').status, 'WARN')
+    assert.match(byId(mergedSys, 'p2p.install').summary, /last exited 78.*resolved/)
+    assert.ok(!byId(mergedSys, 'p2p.install').summary.includes('present'))
+    assert.match(byId(mergedSys, 'p2p.install').hint, /systemctl start hermes-p2p@prod\.service/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

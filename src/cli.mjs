@@ -603,12 +603,6 @@ async function cmdRootDoctor (opts, { realEuid, requireRootConfig, instName, scr
     return execBounded(bin, argv, { timeoutMs: 5000, env: cleanChildEnv })
   }
 
-  const hostCheck = checkHostInstall({
-    instanceName: instName,
-    instanceCfg: cfg,
-    execFn,
-    keyholderOnly: false
-  })
   const hostHome = inspectHermesHomeHost({
     instanceCfg: cfg,
     execFn,
@@ -659,6 +653,21 @@ async function cmdRootDoctor (opts, { realEuid, requireRootConfig, instName, scr
       }]
     }
   }
+
+  const khStateCheck = Array.isArray(keyholderReport.checks)
+    ? keyholderReport.checks.find(c => c.id === 'p2p.state')
+    : null
+  const restoreJournalPresent = typeof khStateCheck?.details?.restore_journal_present === 'boolean'
+    ? khStateCheck.details.restore_journal_present
+    : null
+
+  const hostCheck = checkHostInstall({
+    instanceName: instName,
+    instanceCfg: cfg,
+    execFn,
+    keyholderOnly: false,
+    restoreJournalPresent
+  })
 
   const merged = mergeDoctorReports({
     instanceName: instName,

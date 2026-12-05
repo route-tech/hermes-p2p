@@ -229,7 +229,7 @@ function scanSiblingConfigs (configDir, currentInstance) {
   return siblings
 }
 
-export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultExec, keyholderOnly = false, hostCheck = null } = {}) {
+export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultExec, keyholderOnly = false, hostCheck = null, restoreJournalPresent = null } = {}) {
   if (keyholderOnly) {
     if (hostCheck) {
       return {
@@ -285,11 +285,22 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
           }
         }
         if (isJournalExit) {
-          agg.add(
-            'FAIL',
-            `${unit} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal present; restart prevented)`,
-            'run `hermes-p2p restore --rollback` or re-run `hermes-p2p restore <archive.tar> --force`'
-          )
+          if (restoreJournalPresent === false) {
+            details.keyholder_exit_resolved = true
+            agg.add(
+              'WARN',
+              `${unit} last exited ${RESTORE_JOURNAL_EXIT_CODE} (previous restore journal resolved; start unit to resume)`,
+              `systemctl start ${unit}`
+            )
+          } else {
+            details.keyholder_exit_resolved = false
+            const jPhrase = restoreJournalPresent === true ? 'interrupted restore journal present' : 'interrupted restore journal'
+            agg.add(
+              'FAIL',
+              `${unit} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: ${jPhrase}; restart prevented)`,
+              'run `hermes-p2p restore --rollback` or re-run `hermes-p2p restore <archive.tar> --force`'
+            )
+          }
         } else {
           agg.add('FAIL', `${unit} is failed`, `journalctl -u ${unit} -n 100`)
         }
@@ -303,11 +314,22 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
           }
         }
         if (isJournalExit) {
-          agg.add(
-            'FAIL',
-            `${unit} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal present; restart prevented)`,
-            'run `hermes-p2p restore --rollback` or re-run `hermes-p2p restore <archive.tar> --force`'
-          )
+          if (restoreJournalPresent === false) {
+            details.keyholder_exit_resolved = true
+            agg.add(
+              'WARN',
+              `${unit} last exited ${RESTORE_JOURNAL_EXIT_CODE} (previous restore journal resolved; start unit to resume)`,
+              `systemctl start ${unit}`
+            )
+          } else {
+            details.keyholder_exit_resolved = false
+            const jPhrase = restoreJournalPresent === true ? 'interrupted restore journal present' : 'interrupted restore journal'
+            agg.add(
+              'FAIL',
+              `${unit} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: ${jPhrase}; restart prevented)`,
+              'run `hermes-p2p restore --rollback` or re-run `hermes-p2p restore <archive.tar> --force`'
+            )
+          }
         } else {
           agg.add('WARN', `${unit} is ${state}`, `systemctl start ${unit}`)
         }
@@ -389,11 +411,22 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
           }
         }
         if (isJournalExit) {
-          agg.add(
-            'FAIL',
-            `Docker keyholder container in project ${projectName} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal present)`,
-            `hermes-p2p --instance ${instanceName} restore --rollback (or re-run restore <archive.tar> --force)`
-          )
+          if (restoreJournalPresent === false) {
+            details.keyholder_exit_resolved = true
+            agg.add(
+              'WARN',
+              `Docker keyholder container in project ${projectName} last exited ${RESTORE_JOURNAL_EXIT_CODE} (previous restore journal resolved; start container to resume)`,
+              `hermes-p2p --instance ${instanceName} start`
+            )
+          } else {
+            details.keyholder_exit_resolved = false
+            const jPhrase = restoreJournalPresent === true ? 'interrupted restore journal present' : 'interrupted restore journal'
+            agg.add(
+              'FAIL',
+              `Docker keyholder container in project ${projectName} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: ${jPhrase})`,
+              `hermes-p2p --instance ${instanceName} restore --rollback (or re-run restore <archive.tar> --force)`
+            )
+          }
         } else if (state === 'restarting') {
           agg.add('FAIL', `Docker ${role} container in project ${projectName} is in a restart loop`, `docker compose -p ${projectName} logs --tail=100`)
         } else {
@@ -411,23 +444,23 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
   return agg.emit('p2p.install', 'host', 'install ok', details)
 }
 
-function checkState ({ stateDir, seed, eff, inv }) {
+function checkState ({ stateDir, seed, eff, inv, journal = null }) {
   const agg = makeAgg()
-  const journal = inspectRestoreJournal(stateDir)
+  const resolvedJournal = journal || inspectRestoreJournal(stateDir)
   const details = {
     state_dir: stateDir,
     seed_state: seed.state,
-    restore_journal_present: journal.exists,
+    restore_journal_present: resolvedJournal.exists,
     allow_state: eff.allow.state,
     redeemed_state: eff.redeemed.state,
     revoked_state: eff.revoked.state,
     invites_state: inv.state
   }
 
-  if (journal.exists) {
+  if (resolvedJournal.exists) {
     agg.add(
       'FAIL',
-      `interrupted restore journal present (${journal.path}); key holder refuses startup until resolved`,
+      `interrupted restore journal present (${resolvedJournal.path}); key holder refuses startup until resolved`,
       'run `hermes-p2p restore --rollback` to restore the recovery copy, or re-run `hermes-p2p restore <archive.tar> --force`'
     )
   } else if (seed.state === 'dir_missing' || seed.state === 'missing') {
@@ -982,14 +1015,53 @@ async function checkGateway ({ instanceCfg, stState, stDoc, fresh, noNet, tcpChe
   return agg.emit('p2p.gateway', 'relay-reported', `gateway loopback port ${apiPort} reported ok`, details)
 }
 
+function refreshResolvedExit78HostCheck (hostCheck, instanceName, restoreJournalPresent) {
+  if (!hostCheck || restoreJournalPresent !== false) return hostCheck
+  const details = { ...(hostCheck.details || {}) }
+  if (details.keyholder_exit_status !== RESTORE_JOURNAL_EXIT_CODE || details.keyholder_exit_resolved === true) {
+    return hostCheck
+  }
+  const next = { ...hostCheck, details: { ...details, keyholder_exit_resolved: true } }
+  const mode = details.mode
+  if (mode === 'systemd') {
+    const unit = `hermes-p2p@${instanceName}.service`
+    const re = new RegExp(`hermes-p2p@[^\\s;]+\\.service refused startup \\(exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal[^)]*\\)`)
+    if (re.test(next.summary)) {
+      const onlyFinding = !next.summary.replace(re, '').replace(/;\s*/g, '').trim()
+      next.summary = next.summary.replace(re, `${unit} last exited ${RESTORE_JOURNAL_EXIT_CODE} (previous restore journal resolved; start unit to resume)`)
+      if (onlyFinding) {
+        next.status = 'WARN'
+        next.hint = `systemctl start ${unit}`
+      }
+    }
+  } else if (mode === 'docker') {
+    const projectName = `hermes-p2p-${instanceName}`
+    const re = new RegExp(`Docker keyholder container in project [^\\s;]+ refused startup \\(exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal[^)]*\\)`)
+    if (re.test(next.summary)) {
+      const onlyFinding = !next.summary.replace(re, '').replace(/;\s*/g, '').trim()
+      next.summary = next.summary.replace(re, `Docker keyholder container in project ${projectName} last exited ${RESTORE_JOURNAL_EXIT_CODE} (previous restore journal resolved; start container to resume)`)
+      if (onlyFinding) {
+        next.status = 'WARN'
+        next.hint = `hermes-p2p --instance ${instanceName} start`
+      }
+    }
+  }
+  return next
+}
+
 export function mergeDoctorReports ({ instanceName = 'default', hostCheck = null, hostHome = null, keyholderReport = null } = {}) {
   const baseChecks = Array.isArray(keyholderReport?.checks) ? keyholderReport.checks.map(c => ({ ...c, details: { ...(c.details || {}) } })) : []
+  const stateCheck = baseChecks.find(c => c.id === 'p2p.state')
+  const restoreJournalPresent = typeof stateCheck?.details?.restore_journal_present === 'boolean'
+    ? stateCheck.details.restore_journal_present
+    : null
+  const effectiveHostCheck = refreshResolvedExit78HostCheck(hostCheck, instanceName, restoreJournalPresent)
   const checks = []
   let replacedInstall = false
 
   for (const c of baseChecks) {
-    if (c.id === 'p2p.install' && hostCheck) {
-      checks.push(hostCheck)
+    if (c.id === 'p2p.install' && effectiveHostCheck) {
+      checks.push(effectiveHostCheck)
       replacedInstall = true
       continue
     }
@@ -1007,8 +1079,8 @@ export function mergeDoctorReports ({ instanceName = 'default', hostCheck = null
     checks.push(c)
   }
 
-  if (hostCheck && !replacedInstall) {
-    checks.unshift(hostCheck)
+  if (effectiveHostCheck && !replacedInstall) {
+    checks.unshift(effectiveHostCheck)
   }
 
   const summary = { ok: 0, warn: 0, fail: 0, skip: 0, info: 0 }
@@ -1064,10 +1136,11 @@ export async function runDoctor ({
   const resolvedHostCheck = hostCheck !== undefined
     ? hostCheck
     : (keyholderOnly ? parseHostDoctorCheckEnv(env?.HERMES_P2P_HOST_DOCTOR_CHECK) : null)
+  const restoreJournal = inspectRestoreJournal(stateDir)
 
   const checks = []
-  checks.push(checkHostInstall({ instanceName, instanceCfg, execFn, keyholderOnly, hostCheck: resolvedHostCheck }))
-  checks.push(checkState({ stateDir, seed, eff, inv }))
+  checks.push(checkHostInstall({ instanceName, instanceCfg, execFn, keyholderOnly, hostCheck: resolvedHostCheck, restoreJournalPresent: restoreJournal.exists }))
+  checks.push(checkState({ stateDir, seed, eff, inv, journal: restoreJournal }))
   checks.push(checkStateIsolation({
     instanceName,
     stateDir,
