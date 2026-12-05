@@ -1885,15 +1885,16 @@ systemd_preflight() {
     *) die "unsupported architecture '${raw_arch}' (supported: amd64, arm64)" ;;
   esac
 
+  FLOCK_BIN="/usr/bin/flock"
   if test_hooks_allowed && [ -n "${HERMES_P2P_FLOCK_BIN:-}" ]; then
     FLOCK_BIN="$HERMES_P2P_FLOCK_BIN"
-  elif [ -x "/usr/bin/flock" ]; then
-    FLOCK_BIN="/usr/bin/flock"
-  else
-    FLOCK_BIN="$(command -v flock 2>/dev/null || true)"
   fi
-  if [ -z "$FLOCK_BIN" ] || [ ! -x "$FLOCK_BIN" ]; then
-    die "required dependency /usr/bin/flock (util-linux) not found"
+  if [ ! -x "$FLOCK_BIN" ]; then
+    _alt_flock="$(command -v flock 2>/dev/null || true)"
+    if [ -n "$_alt_flock" ] && [ "$_alt_flock" != "/usr/bin/flock" ]; then
+      die "required dependency /usr/bin/flock (util-linux) not found (found flock at ${_alt_flock}, but runtime requires /usr/bin/flock exactly)"
+    fi
+    die "required dependency /usr/bin/flock (util-linux) not found (runtime requires /usr/bin/flock exactly)"
   fi
 
   if test_hooks_allowed && [ -n "${HERMES_P2P_RUNUSER_BIN:-}" ]; then
@@ -1933,8 +1934,10 @@ systemd_preflight() {
 # - Records the exact session/pgrp leader PID before dropping privileges via runuser
 # - stdin from /dev/null; stdout/stderr strictly via 0700 temp files (never tty fds or $(...) pipes
 #   that a forked grandchild could hold open past timeout!)
-# - Watchdog kills the ENTIRE process group (-pgid) with SIGTERM then SIGKILL on timeout, and
-#   unconditionally cleans up -pgid after wait so no descendant can survive
+# - Watchdog kills the ENTIRE process group (-pgid) with SIGTERM then SIGKILL on timeout
+#   ONLY while the probe group is still alive (before reap); on normal completion, the live
+#   session/pgrp leader kills its own process group before exiting so no descendant can survive
+#   and the parent never performs a blind post-reap kill.
 # - Clean environment via env -i
 # Usage: run_as_user_no_ctty <timeout_secs> <user> <discard|merge> <env_kv...> <cmd> [args...]
 # Sets RUN_NO_CTTY_OUT and returns the exact child exit status (124 on timeout).
@@ -1949,29 +1952,72 @@ run_as_user_no_ctty() {
   umask "$_old_um"
   _out_file="${_run_tmp}/out"
   _pgid_file="${_run_tmp}/pgid"
+  _rc_file="${_run_tmp}/rc"
   _to_flag="${_run_tmp}/timedout"
+  _done_fifo="${_run_tmp}/done.fifo"
   : > "$_out_file"
 
+  # Keep the session/pgrp leader alive (with a non-empty TERM trap so exec'd children still
+  # inherit SIG_DFL for TERM) until the probe exits. On normal exit, write the exact exit code,
+  # signal the done FIFO (when setsid lacks -w) with fd 3 kept open, and SIGKILL our own live
+  # process group atomically while $$ owns the PGID (impossible to hit a reused PGID).
   # shellcheck disable=SC2016
-  _pgid_wrap='printf "%s\n" "$$" > "$1"; shift; exec "$@"'
-  if [ "$_stderr_mode" = "merge" ]; then
-    if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
-      "$SETSID_BIN" -w sh -c "$_pgid_wrap" _ "$_pgid_file" \
-        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>&1 &
-    else
-      "$SETSID_BIN" sh -c "$_pgid_wrap" _ "$_pgid_file" \
-        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>&1 &
-    fi
+  _pgid_wrap='_pf="$1"; _rf="$2"; _df="$3"; _of="$4"; _em="$5"; shift 5
+trap "_got_term=1" TERM
+printf "%s\n" "$$" > "$_pf"
+_c_rc=0
+if [ "$_em" = "merge" ]; then
+  "$@" </dev/null >"$_of" 2>&1 || _c_rc=$?
+else
+  "$@" </dev/null >"$_of" 2>/dev/null || _c_rc=$?
+fi
+printf "%s\n" "$_c_rc" > "$_rf"
+if [ -n "$_df" ]; then
+  exec 3>"$_df"
+  printf "done\n" >&3
+fi
+kill -KILL "-$$" 2>/dev/null || true
+exit "$_c_rc"'
+
+  if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
+    (
+      _ss_rc=0
+      "$SETSID_BIN" -w sh -c "$_pgid_wrap" _ "$_pgid_file" "$_rc_file" "" "$_out_file" "$_stderr_mode" \
+        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >/dev/null 2>&1 || _ss_rc=$?
+      if [ -s "$_rc_file" ]; then
+        exit "$(cat "$_rc_file" 2>/dev/null || echo 1)"
+      fi
+      exit "$_ss_rc"
+    ) </dev/null >/dev/null 2>&1 &
+    _waiter_pid=$!
   else
-    if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
-      "$SETSID_BIN" -w sh -c "$_pgid_wrap" _ "$_pgid_file" \
-        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>/dev/null &
-    else
-      "$SETSID_BIN" sh -c "$_pgid_wrap" _ "$_pgid_file" \
-        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>/dev/null &
-    fi
+    _old_um="$(umask)"
+    umask 077
+    mkfifo "$_done_fifo"
+    umask "$_old_um"
+    (
+      _rd_pid=""
+      trap '[ -n "$_rd_pid" ] && kill "$_rd_pid" 2>/dev/null || true; exit 124' TERM INT
+      cat "$_done_fifo" >/dev/null 2>&1 &
+      _rd_pid=$!
+      _ss_rc=0
+      "$SETSID_BIN" sh -c "$_pgid_wrap" _ "$_pgid_file" "$_rc_file" "$_done_fifo" "$_out_file" "$_stderr_mode" \
+        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >/dev/null 2>&1 &
+      _ss_pid=$!
+      wait "$_ss_pid" || _ss_rc=$?
+      if [ "$_ss_rc" -ne 0 ] && [ ! -s "$_pgid_file" ] && [ ! -s "$_rc_file" ]; then
+        kill "$_rd_pid" 2>/dev/null || true
+        wait "$_rd_pid" 2>/dev/null || true
+        exit "$_ss_rc"
+      fi
+      wait "$_rd_pid" 2>/dev/null || true
+      if [ -s "$_rc_file" ]; then
+        exit "$(cat "$_rc_file" 2>/dev/null || echo 1)"
+      fi
+      exit "$_ss_rc"
+    ) </dev/null >/dev/null 2>&1 &
+    _waiter_pid=$!
   fi
-  _waiter_pid=$!
 
   (
     _sl_pid=""
@@ -1979,19 +2025,29 @@ run_as_user_no_ctty() {
     sleep "$_tsecs" &
     _sl_pid=$!
     wait "$_sl_pid" || exit 0
+    if [ -s "$_rc_file" ] || ! kill -0 "$_waiter_pid" 2>/dev/null; then
+      exit 0
+    fi
     printf '1\n' > "$_to_flag"
     _pg="$(cat "$_pgid_file" 2>/dev/null || true)"
-    if [ -n "$_pg" ]; then
+    if [ -n "$_pg" ] && [ ! -s "$_rc_file" ] && kill -0 "$_waiter_pid" 2>/dev/null && kill -0 "-${_pg}" 2>/dev/null; then
       kill -TERM "-${_pg}" 2>/dev/null || true
     fi
-    kill -TERM "$_waiter_pid" 2>/dev/null || true
     sleep 1 &
     _sl_pid=$!
     wait "$_sl_pid" || true
-    if [ -n "$_pg" ]; then
+    if [ -n "$_pg" ] && [ ! -s "$_rc_file" ] && kill -0 "$_waiter_pid" 2>/dev/null && kill -0 "-${_pg}" 2>/dev/null; then
       kill -KILL "-${_pg}" 2>/dev/null || true
     fi
-    kill -KILL "$_waiter_pid" 2>/dev/null || true
+    if kill -0 "$_waiter_pid" 2>/dev/null; then
+      kill -TERM "$_waiter_pid" 2>/dev/null || true
+      sleep 1 &
+      _sl_pid=$!
+      wait "$_sl_pid" || true
+      if kill -0 "$_waiter_pid" 2>/dev/null; then
+        kill -KILL "$_waiter_pid" 2>/dev/null || true
+      fi
+    fi
   ) </dev/null >/dev/null 2>&1 &
   _wd_pid=$!
 
@@ -1999,10 +2055,6 @@ run_as_user_no_ctty() {
   wait "$_waiter_pid" || _rc=$?
   kill "$_wd_pid" 2>/dev/null || true
   wait "$_wd_pid" 2>/dev/null || true
-  _pg="$(cat "$_pgid_file" 2>/dev/null || true)"
-  if [ -n "$_pg" ]; then
-    kill -KILL "-${_pg}" 2>/dev/null || true
-  fi
   if [ -f "$_to_flag" ]; then
     _rc=124
   fi
@@ -3202,6 +3254,13 @@ systemd_uninstall() {
     _en_state="$("$SYSTEMCTL_BIN" is-enabled "$_u" 2>/dev/null)" || _en_rc=$?
     case "$_en_state" in
       disabled|static|indirect|masked|not-found) ;;
+      "")
+        if [ "$_en_rc" -ne 4 ]; then
+          if ! "$SYSTEMCTL_BIN" disable "$_u"; then
+            die "failed to disable ${_u}; aborting uninstall with configuration and state intact"
+          fi
+        fi
+        ;;
       *)
         if ! "$SYSTEMCTL_BIN" disable "$_u"; then
           die "failed to disable ${_u}; aborting uninstall with configuration and state intact"

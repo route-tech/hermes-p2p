@@ -152,6 +152,9 @@ if (cmd === 'is-active') {
   console.log('inactive'); process.exit(3)
 }
 if (cmd === 'is-enabled') {
+  if (st.emptyIsEnabledRc !== undefined && st.emptyIsEnabledRc !== null) {
+    process.exit(Number(st.emptyIsEnabledRc))
+  }
   const u = args[1]
   if (st.units[u]?.enabled) { console.log('enabled'); process.exit(0) }
   console.log('disabled'); process.exit(1)
@@ -1093,6 +1096,171 @@ sleep 30
     setVpsFlags({ failStop: false, stayActiveAfterStop: false, failDisable: false })
     const rUnOk = spawnSync(installedBin, ['--instance', 'un1', 'uninstall', '--purge-state', '--confirm-instance', 'un1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
     assert.equal(rUnOk.status, 0, rUnOk.stderr)
+    assert.equal(fs.existsSync(envFile), false)
+    assert.equal(fs.existsSync(stateDir), false)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('VPS polish regressions (claude 4/5/6, agy 2): exact /usr/bin/flock requirement, no blind post-reap pgrp kill, empty is-enabled uninstall, and working SETSID_SUPPORTS_W=0 fallback', () => {
+  const installSrc = fs.readFileSync(INSTALL_SH, 'utf8')
+  const preflightStart = installSrc.indexOf('systemd_preflight() {')
+  const preflightEnd = installSrc.indexOf('\nrun_as_user_no_ctty()', preflightStart)
+  const preflightBody = installSrc.slice(preflightStart, preflightEnd)
+  assert.ok(!preflightBody.includes('command -v flock)"') && !preflightBody.includes('FLOCK_BIN="$(command -v flock'), 'systemd_preflight must not fall back to PATH flock')
+
+  const helperStart = installSrc.indexOf('run_as_user_no_ctty() {')
+  const helperEnd = installSrc.indexOf('\nresolve_persisted_prefix() {', helperStart)
+  const helperBody = installSrc.slice(helperStart, helperEnd)
+  const afterWait = helperBody.slice(helperBody.indexOf('wait "$_waiter_pid"'))
+  assert.ok(!afterWait.includes('kill -KILL "-${_pg}"'), 'run_as_user_no_ctty must NOT blindly kill -KILL -<pgid> after reaping waiter')
+
+  const tmp = mkTempDir('p2p-vps-polish-')
+  try {
+    const gwHome = path.join(tmp, 'grace-home')
+    const hermesHome = path.join(gwHome, '.hermes')
+    fs.mkdirSync(hermesHome, { recursive: true, mode: 0o700 })
+    const vps = makeFakeVpsEnv(tmp, { users: { grace: { uid: 1007, home: gwHome } } })
+    const relOk = makeTestReleaseTarball(tmp, '1.0.0-rc.1', 'amd64')
+    const envBase = cleanTestEnv({
+      PATH: testPath(vps.stubBin),
+      HERMES_P2P_TEST_EUID: '0',
+      HERMES_P2P_TEST_ARCH: 'x86_64',
+      HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
+      HERMES_P2P_SKIP_ELF_CHECK: '1',
+      HERMES_P2P_TEST_PROBE_TIMEOUT: '2'
+    })
+
+    // 1. Claude 4: installer requires /usr/bin/flock exactly (refuses fallback even when `flock` exists elsewhere on PATH)
+    const altFlockDir = path.join(tmp, 'alt-bin')
+    fs.mkdirSync(altFlockDir, { mode: 0o755 })
+    const altFlock = path.join(altFlockDir, 'flock')
+    fs.writeFileSync(altFlock, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    fs.chmodSync(altFlock, 0o755)
+
+    const rMissingFlock = spawnSync('/bin/sh', [
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'flk1',
+      '--gateway-user', 'grace', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', relOk.tarPath, '--sha256sums', relOk.sumsPath, '--root', vps.fakeRoot, '--yes'
+    ], {
+      encoding: 'utf8',
+      env: {
+        ...envBase,
+        PATH: `${altFlockDir}:${envBase.PATH}`,
+        HERMES_P2P_FLOCK_BIN: path.join(tmp, 'nonexistent', 'flock')
+      }
+    })
+    assert.equal(rMissingFlock.status, 1, 'installer must fail when /usr/bin/flock is unavailable')
+    assert.match(rMissingFlock.stderr, /required dependency \/usr\/bin\/flock/)
+    assert.match(rMissingFlock.stderr, /requires \/usr\/bin\/flock exactly/)
+
+    // 2. AGY 2: stub a forking `setsid` WITHOUT `-w` -> SETSID_SUPPORTS_W=0 works for normal install,
+    //    exit codes, stdout capture, AND hostile hanging probe timeout + grandchild kill!
+    const setsidNoW = path.join(tmp, 'setsid-no-w')
+    const realSetsid = fs.existsSync('/usr/bin/setsid') ? '/usr/bin/setsid' : 'setsid'
+    fs.writeFileSync(setsidNoW, `#!/bin/sh
+if [ "\${1:-}" = "-w" ]; then
+  echo "setsid: invalid option -- w" >&2
+  exit 1
+fi
+${JSON.stringify(realSetsid)} "$@" &
+exit 0
+`, { mode: 0o755 })
+    fs.chmodSync(setsidNoW, 0o755)
+
+    const envNoW = { ...envBase, HERMES_P2P_SETSID_BIN: setsidNoW }
+    // 2a. Full systemd install with forking setsid-without-w succeeds cleanly (gateway probe works!)
+    const rInstNoW = spawnSync('/bin/sh', [
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'now1',
+      '--gateway-user', 'grace', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', relOk.tarPath, '--sha256sums', relOk.sumsPath, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: envNoW, timeout: 15000 })
+    assert.equal(rInstNoW.status, 0, `install with SETSID_SUPPORTS_W=0 must succeed: ${rInstNoW.stdout}${rInstNoW.stderr}`)
+
+    // 2b. Hung hostile probe with trap "" TERM grandchild under SETSID_SUPPORTS_W=0 times out and kills grandchild!
+    const gcPidNoW = path.join(tmp, 'gc-now.pid')
+    const hostileNoW = path.join(tmp, 'hostile-now')
+    fs.writeFileSync(hostileNoW, `#!/bin/sh
+sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(gcPidNoW)}; sleep 30' &
+sleep 30
+`, { mode: 0o755 })
+    fs.chmodSync(hostileNoW, 0o755)
+    const t0 = Date.now()
+    const rToNoW = spawnSync('/bin/sh', [
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'now2',
+      '--gateway-user', 'grace', '--hermes-home', hermesHome, '--hermes-bin', hostileNoW,
+      '--tarball', relOk.tarPath, '--sha256sums', relOk.sumsPath, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: envNoW, timeout: 15000 })
+    const elapsedNoW = Date.now() - t0
+    assert.equal(rToNoW.status, 1, 'hung probe under SETSID_SUPPORTS_W=0 must fail cleanly')
+    assert.ok(elapsedNoW < 8000, `SETSID_SUPPORTS_W=0 timeout must be bounded (took ${elapsedNoW}ms)`)
+    const gpidNoW = Number(fs.readFileSync(gcPidNoW, 'utf8').trim())
+    assert.ok(Number.isInteger(gpidNoW) && gpidNoW > 1)
+    let gNoWAlive = true
+    try { process.kill(gpidNoW, 0) } catch (e) { if (e.code === 'ESRCH') gNoWAlive = false }
+    assert.equal(gNoWAlive, false, `grandchild pid ${gpidNoW} must be SIGKILLed under SETSID_SUPPORTS_W=0`)
+
+    // 3. Claude 5: Direct test of extracted run_as_user_no_ctty() under BOTH SETSID_SUPPORTS_W=1 and 0:
+    //    normal exit 0 + exit 7 preserve output/rc AND kill a stray `trap "" TERM` grandchild BEFORE wait returns!
+    const fnMatch = /^run_as_user_no_ctty\(\) \{[\s\S]*?^\}/m.exec(installSrc)
+    assert.ok(fnMatch, 'run_as_user_no_ctty must be extractable from install.sh')
+    const harness = path.join(tmp, 'noctty-harness.sh')
+    fs.writeFileSync(harness, `#!/bin/sh
+set -eu
+RUNUSER_BIN=${JSON.stringify(vps.runuserPath)}
+SETSID_BIN="$1"
+SETSID_SUPPORTS_W="$2"
+GC_PID_FILE="$3"
+${fnMatch[0]}
+
+rc=0
+run_as_user_no_ctty 5 grace merge sh -c "sh -c 'trap \"\" TERM; echo \$\$ > \${GC_PID_FILE}; sleep 30' & sleep 0.1; echo CLEAN_OK" || rc=$?
+[ "$rc" -eq 0 ] || { echo "unexpected rc=$rc" >&2; exit 1; }
+[ "$RUN_NO_CTTY_OUT" = "CLEAN_OK" ] || { echo "unexpected out=$RUN_NO_CTTY_OUT" >&2; exit 1; }
+
+rc=0
+run_as_user_no_ctty 5 grace discard sh -c 'echo EXACT_OUT; echo HIDDEN_ERR >&2; exit 7' || rc=$?
+[ "$rc" -eq 7 ] || { echo "unexpected exit7 rc=$rc" >&2; exit 1; }
+[ "$RUN_NO_CTTY_OUT" = "EXACT_OUT" ] || { echo "unexpected exit7 out=$RUN_NO_CTTY_OUT" >&2; exit 1; }
+echo "HARNESS_OK"
+`, { mode: 0o755 })
+
+    for (const [label, bin, suppW] of [['w1', realSetsid, '1'], ['w0', setsidNoW, '0']]) {
+      const gcFile = path.join(tmp, `gc-clean-${label}.pid`)
+      const rH = spawnSync('/bin/sh', [harness, bin, suppW, gcFile], { encoding: 'utf8', env: envBase, timeout: 10000 })
+      assert.equal(rH.status, 0, `${label} harness failed: ${rH.stdout}${rH.stderr}`)
+      assert.equal(rH.stdout.trim(), 'HARNESS_OK')
+      assert.equal(rH.stderr.trim(), '', `${label} harness must not leak Killed or stderr noise`)
+      const gp = Number(fs.readFileSync(gcFile, 'utf8').trim())
+      let alive = true
+      try { process.kill(gp, 0) } catch (e) { if (e.code === 'ESRCH') alive = false }
+      assert.equal(alive, false, `${label}: stray grandchild pid ${gp} must be dead while pgrp was alive`)
+    }
+
+    // 4. Claude 6: empty `systemctl is-enabled` output on exit 4 is treated as not-enabled during uninstall;
+    //    empty output on non-4 exit (e.g. bus error exit 1) still calls disable and fails loudly!
+    const installedBin = path.join(vps.fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
+    const envFile = path.join(vps.fakeRoot, 'etc', 'hermes-p2p', 'now1.env')
+    const stateDir = path.join(vps.fakeRoot, 'var', 'lib', 'hermes-p2p', 'now1')
+    const setVpsFlags = (flags) => {
+      const st = JSON.parse(fs.readFileSync(vps.stateJson, 'utf8'))
+      Object.assign(st, flags)
+      fs.writeFileSync(vps.stateJson, JSON.stringify(st, null, 2))
+    }
+
+    // 4a. Empty output + exit 1 + failing disable -> MUST still fail loudly and keep config/state intact!
+    setVpsFlags({ failStop: false, stayActiveAfterStop: false, failDisable: true, emptyIsEnabledRc: 1 })
+    const rEmptyRc1 = spawnSync(installedBin, ['--instance', 'now1', 'uninstall', '--purge-state', '--confirm-instance', 'now1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
+    assert.equal(rEmptyRc1.status, 1, 'empty is-enabled with exit 1 + failing disable must fail loudly')
+    assert.match(rEmptyRc1.stderr, /failed to disable/)
+    assert.equal(fs.existsSync(envFile), true)
+    assert.equal(fs.existsSync(stateDir), true)
+
+    // 4b. Empty output + exit 4 (missing unit template) + failing disable -> skips disable and uninstalls cleanly!
+    setVpsFlags({ failStop: false, stayActiveAfterStop: false, failDisable: true, emptyIsEnabledRc: 4 })
+    const rEmptyRc4 = spawnSync(installedBin, ['--instance', 'now1', 'uninstall', '--purge-state', '--confirm-instance', 'now1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
+    assert.equal(rEmptyRc4.status, 0, `empty is-enabled exit 4 must be treated as not-enabled: ${rEmptyRc4.stderr}`)
     assert.equal(fs.existsSync(envFile), false)
     assert.equal(fs.existsSync(stateDir), false)
   } finally {
