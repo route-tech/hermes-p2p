@@ -214,12 +214,32 @@ test('supply chain: vendored Node release keys, build-tarball.sh hardening, Dock
   assert.ok(buildSh.includes('NODEJS-LICENSE'), 'build-tarball.sh must ship Node LICENSE')
   assert.ok(buildSh.includes('libexec/install.sh'), 'build-tarball.sh must bundle libexec/install.sh')
 
-  // 3. Dockerfile + bundled license notices
+  // 3. Dockerfile + bundled license notices + vendored Nayuki QR encoder provenance
   const df = fs.readFileSync(DOCKERFILE, 'utf8')
   assert.ok(df.includes('/usr/local/LICENSE'), 'Dockerfile must preserve Node LICENSE')
   assert.ok(df.includes('NODEJS-LICENSE'), 'Dockerfile must copy NODEJS-LICENSE')
   assert.ok(df.includes('COPY --chown=root:root licenses/'), 'Dockerfile must copy licenses/')
+  assert.ok(df.includes('qrcodegen-MIT.txt'), 'Dockerfile must verify qrcodegen-MIT.txt')
+  assert.ok(df.includes('/opt/hermes-p2p/src/qrcodegen.mjs'), 'Dockerfile must syntax-check src/qrcodegen.mjs')
+  assert.ok(df.includes('/opt/hermes-p2p/src/pairing-link.mjs'), 'Dockerfile must syntax-check src/pairing-link.mjs')
+  assert.ok(df.includes('/opt/hermes-p2p/src/qr-render.mjs'), 'Dockerfile must syntax-check src/qr-render.mjs')
   assert.ok(fs.existsSync(path.join(REPO, 'licenses', 'noise-curve-ed-ISC.txt')), 'noise-curve-ed ISC notice must exist')
+  assert.ok(fs.existsSync(path.join(REPO, 'licenses', 'qrcodegen-MIT.txt')), 'qrcodegen MIT notice must exist')
+  assert.ok(buildSh.includes('licenses/*'), 'build-tarball.sh must bundle licenses/* (including qrcodegen-MIT.txt)')
+  assert.ok(buildSh.includes('src/*.mjs'), 'build-tarball.sh must bundle src/*.mjs (including qrcodegen.mjs)')
+
+  const notices = fs.readFileSync(path.join(REPO, 'THIRD_PARTY_NOTICES'), 'utf8')
+  assert.ok(notices.includes('QR-Code-generator'), 'THIRD_PARTY_NOTICES must list Nayuki QR-Code-generator')
+  assert.ok(notices.includes('licenses/qrcodegen-MIT.txt'), 'THIRD_PARTY_NOTICES must reference licenses/qrcodegen-MIT.txt')
+
+  const qrVendorSrc = fs.readFileSync(path.join(REPO, 'src', 'qrcodegen.mjs'), 'utf8')
+  assert.match(qrVendorSrc, /^\/\/ Upstream URL: https:\/\/raw\.githubusercontent\.com\/nayuki\/QR-Code-generator\/[0-9a-f]{40}\/typescript-javascript\/qrcodegen\.ts$/m)
+  assert.match(qrVendorSrc, /^\/\/ Upstream commit: [0-9a-f]{40}$/m)
+  assert.match(qrVendorSrc, /^\/\/ Upstream file sha256 \(qrcodegen\.ts\): [0-9a-f]{64}$/m)
+
+  // Verify no new npm dependencies were added (qrcodegen is vendored, zero extra deps)
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'))
+  assert.deepEqual(Object.keys(pkg.dependencies).sort(), ['b4a', 'hyperdht'])
 
   // 4. .gitlab-ci.yml static security & digest-pinning audit
   const ci = fs.readFileSync(GITLAB_CI, 'utf8')

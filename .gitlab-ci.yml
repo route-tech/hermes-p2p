@@ -248,6 +248,10 @@ smoke:tarball-matrix:
       test -f /tmp/smoke-unpack/node/LICENSE
       test -f /tmp/smoke-unpack/licenses/NODEJS-LICENSE
       test -f /tmp/smoke-unpack/licenses/noise-curve-ed-ISC.txt
+      test -f /tmp/smoke-unpack/licenses/qrcodegen-MIT.txt
+      test -f /tmp/smoke-unpack/src/qrcodegen.mjs
+      test -f /tmp/smoke-unpack/src/pairing-link.mjs
+      test -f /tmp/smoke-unpack/src/qr-render.mjs
       test -x /tmp/smoke-unpack/libexec/install.sh
       test -x /usr/bin/flock
       runuser -u nobody -- /tmp/smoke-unpack/node/bin/node /tmp/smoke-unpack/src/server.mjs --smoke-test
