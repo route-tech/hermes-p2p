@@ -95,11 +95,94 @@ function httpGetStatus (dht, serverPubKeyBuf, keyPair, pathStr = '/api/status', 
   }), timeoutMs, `REST GET ${pathStr}`)
 }
 
-function wsUpgradeCheck (dht, serverPubKeyBuf, keyPair, pathStr = '/api/ws', timeoutMs = 15000) {
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+function encodeClientWsFrame (opcode, payloadBuf = Buffer.alloc(0)) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf)
+  const maskKey = crypto.randomBytes(4)
+  let header
+  if (payload.length < 126) {
+    header = Buffer.allocUnsafe(2)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | payload.length
+  } else if (payload.length < 65536) {
+    header = Buffer.allocUnsafe(4)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | 126
+    header.writeUInt16BE(payload.length, 2)
+  } else {
+    header = Buffer.allocUnsafe(10)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | 127
+    header.writeBigUInt64BE(BigInt(payload.length), 2)
+  }
+  const masked = Buffer.allocUnsafe(payload.length)
+  for (let i = 0; i < payload.length; i++) {
+    masked[i] = payload[i] ^ maskKey[i & 3]
+  }
+  return Buffer.concat([header, maskKey, masked])
+}
+
+function tryPopWsFrame (buf) {
+  if (buf.length < 2) return null
+  const b0 = buf[0]
+  const b1 = buf[1]
+  const fin = (b0 & 0x80) !== 0
+  const opcode = b0 & 0x0f
+  const masked = (b1 & 0x80) !== 0
+  let len = b1 & 0x7f
+  let offset = 2
+  if (len === 126) {
+    if (buf.length < offset + 2) return null
+    len = buf.readUInt16BE(offset)
+    offset += 2
+  } else if (len === 127) {
+    if (buf.length < offset + 8) return null
+    const big = buf.readBigUInt64BE(offset)
+    if (big > 16n * 1024n * 1024n) throw new Error('WS frame too large')
+    len = Number(big)
+    offset += 8
+  }
+  let maskKey = null
+  if (masked) {
+    if (buf.length < offset + 4) return null
+    maskKey = buf.subarray(offset, offset + 4)
+    offset += 4
+  }
+  if (buf.length < offset + len) return null
+  const rawPayload = Buffer.from(buf.subarray(offset, offset + len))
+  if (maskKey) {
+    for (let i = 0; i < rawPayload.length; i++) rawPayload[i] ^= maskKey[i & 3]
+  }
+  return {
+    frame: { fin, opcode, payload: rawPayload },
+    rest: buf.subarray(offset + len)
+  }
+}
+
+function parseHttpHeaders (headerText) {
+  const lines = headerText.split('\r\n')
+  const statusLine = lines[0] || ''
+  const headers = Object.create(null)
+  for (let i = 1; i < lines.length; i++) {
+    const colon = lines[i].indexOf(':')
+    if (colon <= 0) continue
+    const k = lines[i].slice(0, colon).trim().toLowerCase()
+    const v = lines[i].slice(colon + 1).trim()
+    headers[k] = headers[k] ? `${headers[k]}, ${v}` : v
+  }
+  return { statusLine, headers }
+}
+
+function wsRoundTripCheck (dht, serverPubKeyBuf, keyPair, pathStr = '/api/ws', timeoutMs = 15000) {
   return withTimeout(new Promise((resolve, reject) => {
     const wsKey = crypto.randomBytes(16).toString('base64')
+    const expectedAccept = crypto.createHash('sha1').update(wsKey + WS_MAGIC_GUID).digest('base64')
+    const pingId = `e2e-ping-${crypto.randomBytes(12).toString('hex')}`
+    const outboundText = JSON.stringify({ jsonrpc: '2.0', id: pingId, method: 'gateway.ping' })
     const sock = dht.connect(serverPubKeyBuf, { keyPair })
-    let raw = ''
+    let rawBuf = Buffer.alloc(0)
+    let upgraded = false
     let done = false
     const finish = (err, val) => {
       if (done) return
@@ -110,13 +193,79 @@ function wsUpgradeCheck (dht, serverPubKeyBuf, keyPair, pathStr = '/api/ws', tim
     }
     sock.on('error', err => finish(err))
     sock.on('close', () => {
-      if (!done) finish(new Error(`WS upgrade stream closed before headers (got=${JSON.stringify(raw.slice(0, 120))})`))
+      if (!done) {
+        const stage = upgraded ? 'after HTTP 101 before receiving WebSocket frame reply' : 'before HTTP 101 headers'
+        finish(new Error(`WS stream closed ${stage}`))
+      }
     })
-    sock.on('data', c => {
-      raw += c.toString('utf8')
-      const sep = raw.indexOf('\r\n\r\n')
-      if (sep >= 0) {
-        finish(null, raw.slice(0, sep))
+    sock.on('end', () => {
+      if (!done) {
+        const stage = upgraded ? 'after HTTP 101 before receiving WebSocket frame reply' : 'before HTTP 101 headers'
+        finish(new Error(`WS stream ended ${stage}`))
+      }
+    })
+    sock.on('data', chunk => {
+      if (done) return
+      rawBuf = Buffer.concat([rawBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)])
+      if (!upgraded) {
+        const sep = rawBuf.indexOf('\r\n\r\n')
+        if (sep < 0) return
+        const headText = rawBuf.subarray(0, sep).toString('utf8')
+        rawBuf = rawBuf.subarray(sep + 4)
+        const { statusLine, headers } = parseHttpHeaders(headText)
+        if (!/^HTTP\/1\.1 101\b/.test(statusLine)) {
+          return finish(new Error(`WS ${pathStr} upgrade failed: ${statusLine}`))
+        }
+        if ((headers.upgrade || '').toLowerCase() !== 'websocket') {
+          return finish(new Error(`WS ${pathStr} missing Upgrade: websocket header`))
+        }
+        if (!(headers.connection || '').toLowerCase().includes('upgrade')) {
+          return finish(new Error(`WS ${pathStr} missing Connection: Upgrade header`))
+        }
+        if (headers['sec-websocket-accept'] !== expectedAccept) {
+          return finish(new Error(`WS ${pathStr} Sec-WebSocket-Accept mismatch`))
+        }
+        upgraded = true
+        // Send a real masked RFC 6455 text frame and require a matching reply frame beyond HTTP 101!
+        sock.write(encodeClientWsFrame(0x1, Buffer.from(outboundText, 'utf8')))
+      }
+      while (!done) {
+        let popped
+        try {
+          popped = tryPopWsFrame(rawBuf)
+        } catch (e) {
+          return finish(e)
+        }
+        if (!popped) break
+        rawBuf = popped.rest
+        const { opcode, payload } = popped.frame
+        if (opcode === 0x9) {
+          // Server Ping -> answer with Pong
+          try { sock.write(encodeClientWsFrame(0xA, payload)) } catch {}
+          continue
+        }
+        if (opcode === 0x8) {
+          return finish(new Error('WS server sent Close frame before replying to round-trip frame'))
+        }
+        if (opcode === 0x1) {
+          const text = payload.toString('utf8').trim()
+          if (text === outboundText) {
+            const closeBody = Buffer.alloc(2)
+            closeBody.writeUInt16BE(1000, 0)
+            try { sock.write(encodeClientWsFrame(0x8, closeBody)) } catch {}
+            return finish(null, { status: 101, ws_roundtrip: true, ws_reply_kind: 'echo', ping_id: pingId })
+          }
+          try {
+            const msg = JSON.parse(text)
+            if (msg && typeof msg === 'object' && msg.id === pingId && msg.result && msg.result.ok === true) {
+              const closeBody = Buffer.alloc(2)
+              closeBody.writeUInt16BE(1000, 0)
+              try { sock.write(encodeClientWsFrame(0x8, closeBody)) } catch {}
+              return finish(null, { status: 101, ws_roundtrip: true, ws_reply_kind: 'jsonrpc_ok', ping_id: pingId })
+            }
+          } catch {}
+          // Ignore unsolicited initial server frames (e.g. Hermes `gateway.ready`) and keep reading for pingId reply.
+        }
       }
     })
     sock.write(
@@ -127,7 +276,7 @@ function wsUpgradeCheck (dht, serverPubKeyBuf, keyPair, pathStr = '/api/ws', tim
       `Sec-WebSocket-Key: ${wsKey}\r\n` +
       'Sec-WebSocket-Version: 13\r\n\r\n'
     )
-  }), timeoutMs, `WS upgrade ${pathStr}`)
+  }), timeoutMs, `WS round-trip ${pathStr}`)
 }
 
 export async function runPairE2e ({
@@ -178,10 +327,7 @@ export async function runPairE2e ({
         throw new Error(`REST ${restPath} failed: ${restRaw.slice(0, 200)}`)
       }
 
-      const wsHead = await wsUpgradeCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs)
-      if (!/^HTTP\/1\.1 101\b/.test(wsHead)) {
-        throw new Error(`WS ${wsPath} upgrade failed: ${wsHead.slice(0, 200)}`)
-      }
+      const wsRes = await wsRoundTripCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs)
 
       return {
         ok: true,
@@ -189,7 +335,9 @@ export async function runPairE2e ({
         server_pubkey: inv.s,
         client_pubkey: clientPubHex,
         rest_status: 200,
-        ws_status: 101
+        ws_status: wsRes.status,
+        ws_roundtrip: wsRes.ws_roundtrip,
+        ws_reply_kind: wsRes.ws_reply_kind
       }
     }
 
@@ -203,12 +351,17 @@ export async function runPairE2e ({
         throw new Error(`post-reconcile REST ${restPath} failed: ${restRaw.slice(0, 200)}`)
       }
 
+      const wsRes = await wsRoundTripCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs)
+
       return {
         ok: true,
         mode: 'reconnect',
         server_pubkey: cleanSrv,
         client_pubkey: clientPubHex,
-        rest_status: 200
+        rest_status: 200,
+        ws_status: wsRes.status,
+        ws_roundtrip: wsRes.ws_roundtrip,
+        ws_reply_kind: wsRes.ws_reply_kind
       }
     }
 

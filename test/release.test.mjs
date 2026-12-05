@@ -17,8 +17,14 @@ const GITLAB_CI = path.join(REPO, '.gitlab-ci.yml')
 const DOCKERFILE = path.join(REPO, 'Dockerfile')
 
 function findPythonWithYaml () {
+  const explicit = process.env.HERMES_P2P_PYTHON_YAML
+  if (explicit) {
+    const r = spawnSync(explicit, ['-c', 'import yaml'], { encoding: 'utf8' })
+    if (!r.error && r.status === 0) return explicit
+    throw new Error(`HERMES_P2P_PYTHON_YAML=${explicit} cannot import yaml (status=${r.status ?? r.error?.code})`)
+  }
   const candidates = [
-    process.env.HERMES_P2P_PYTHON_YAML,
+    process.env.VIRTUAL_ENV ? path.join(process.env.VIRTUAL_ENV, 'bin', 'python3') : null,
     'python3',
     '/usr/bin/python3'
   ].filter(Boolean)
@@ -219,16 +225,24 @@ test('supply chain: vendored Node release keys, build-tarball.sh hardening, Dock
   const ci = fs.readFileSync(GITLAB_CI, 'utf8')
   assert.ok(!/systemd-analyze verify[^\n]*\|\|\s*true/.test(ci), 'lint:systemd must not ignore systemd-analyze verify errors')
   assert.ok(ci.includes('lint:ci:'), 'CI must run scripts/ci-check.py in lint stage')
+  assert.ok(ci.includes('/usr/bin/python3 scripts/ci-check.py'), 'lint:ci must invoke the interpreter that owns python3-yaml')
+  assert.ok(ci.includes('RestartPreventExitStatus=78'), 'lint:systemd must assert RestartPreventExitStatus=78')
   assert.ok(ci.includes('test:busybox:'), 'CI must run BusyBox portability job')
+  assert.ok(ci.includes('-f - test/e2e'), 'CI e2e must build ci-e2e from test/e2e context (bypassing root .dockerignore)')
   assert.ok(ci.includes('test/e2e/pair-client.mjs'), 'CI e2e must run committed pair-client.mjs')
+  assert.ok(ci.includes('os.networkInterfaces()'), 'CI e2e testnet must resolve real container IPv4 (never 0.0.0.0)')
+  assert.ok(!ci.includes("host:'0.0.0.0'") && !ci.includes('host: "0.0.0.0"'), 'CI e2e testnet must not bind 0.0.0.0')
+  assert.ok(ci.includes('(.sidecar.ts // "") > $prev'), 'CI e2e must wait for fresh status.json after reconcile')
+  assert.ok(ci.includes('.ws_roundtrip == true'), 'CI e2e must assert real WS frame round trip')
+  assert.ok(ci.includes('iptables -I OUTPUT 1 -j DROP'), 'CI host-network e2e must install fail-closed iptables OUTPUT DROP')
+  assert.ok(ci.includes('host-network egress drop verification failed'), 'CI host-network e2e must verify outbound egress drop before starting stock Hermes')
+  assert.ok(ci.includes('e2e-hermes-host'), 'CI must cover host-network stock-Hermes e2e variant')
   assert.ok(ci.includes('.status == "OK"'), 'CI e2e doctor assertion must match OK status string')
   assert.ok(!ci.includes('UPSTREAM_HERMES_REF: "main"'), 'UPSTREAM_HERMES_REF must be pinned instead of floating main')
   assert.ok(!ci.includes('--gid hermes-p2p-ipc-default hermes-p2p-default'), 'lint:systemd must create hermes-p2p-default primary group')
   assert.ok(ci.includes('runuser -u node'), 'CI tests must run as non-root node user')
   assert.ok(ci.includes('tonistiigi/binfmt:latest@sha256:'), 'CI multi-arch builds must register QEMU binfmt')
-  assert.ok(ci.includes('docker network create --internal'), 'e2e must use --internal network (D19)')
-  const ciNoComments = ci.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join('\n')
-  assert.ok(!ciNoComments.includes('--network host'), 'D19: stock-Hermes CI e2e must not launch host-networked container in dind')
+  assert.ok(ci.includes('docker network create --internal'), 'e2e bridge variant must use --internal network (D19)')
   assert.ok(ci.includes('push-by-digest=true'), 'release must push immutable digest first')
   assert.ok(ci.includes('docker buildx imagetools create'), 'release must move tags only after guard + signing')
   assert.ok(ci.includes('scripts/check-route-drift.py'), 'route-drift CI job must run Python AST script')
@@ -243,10 +257,10 @@ test('supply chain: vendored Node release keys, build-tarball.sh hardening, Dock
   }
 })
 
-test('scripts/ci-check.py: validates real .gitlab-ci.yml with PyYAML + sh -n and rejects YAML errors, unpinned images, ! cmd lines, and folded test scripts', (t) => {
+test('scripts/ci-check.py: validates real .gitlab-ci.yml with PyYAML + sh -n and rejects YAML errors, unpinned images, ! cmd lines, folded scripts, and python:* + apt python3-yaml mismatches', (t) => {
   const py = findPythonWithYaml()
   if (!py) {
-    if (process.env.CI) {
+    if (process.env.CI || process.env.GITLAB_CI) {
       assert.fail('PyYAML must be installed in CI to run scripts/ci-check.py')
     }
     t.skip('PyYAML not installed in system python3 (install python3-yaml or set HERMES_P2P_PYTHON_YAML)')
@@ -299,6 +313,13 @@ test('scripts/ci-check.py: validates real .gitlab-ci.yml with PyYAML + sh -n and
     const rBadSh = spawnSync(py, [CI_CHECK, '--file', badSh], { encoding: 'utf8' })
     assert.equal(rBadSh.status, 1)
     assert.match(rBadSh.stdout, /failed `sh -n`/)
+
+    // 7. Rejects python:* image + apt-get install python3-yaml + bare python3
+    const badPy = path.join(tmp, 'bad-py.yml')
+    fs.writeFileSync(badPy, 'lint:\n  image: "python:3.13-slim@sha256:' + 'a'.repeat(64) + '"\n  script:\n    - apt-get update && apt-get install -y python3-yaml\n    - python3 scripts/ci-check.py\n')
+    const rBadPy = spawnSync(py, [CI_CHECK, '--file', badPy], { encoding: 'utf8' })
+    assert.equal(rBadPy.status, 1)
+    assert.match(rBadPy.stdout, /invisible to \/usr\/local\/bin\/python3/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

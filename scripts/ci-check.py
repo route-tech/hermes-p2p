@@ -218,6 +218,13 @@ def check_ci_file(
                         )
 
         # 2. Extract and validate every before_script / script / after_script block
+        resolved_job_images = [
+            expand_vars(raw_img, {**job_vars, **m_env}) for m_env in matrix_envs
+        ] if raw_img else []
+        uses_official_python_img = any(
+            re.match(r"^(?:docker\.io/(?:library/)?)?python:", img) for img in resolved_job_images
+        )
+
         for section in ("before_script", "script", "after_script"):
             if section not in val:
                 continue
@@ -258,6 +265,17 @@ def check_ci_file(
                         f"job '{key}' {section}[{idx}] failed `sh -n`: {(r_sh.stderr or r_sh.stdout).strip()}"
                     )
                 combined_lines.append(item)
+
+            joined_section = "\n".join(combined_lines)
+            if (
+                uses_official_python_img
+                and re.search(r"\bapt-get\b[^\n]*\bpython3-yaml\b", joined_section)
+                and re.search(r"(?:^|[;&|\s])python3\s+", joined_section, re.MULTILINE)
+            ):
+                errors.append(
+                    f"job '{key}' {section}: official python:* image installs apt python3-yaml into /usr/bin/python3, "
+                    "which is invisible to /usr/local/bin/python3; use debian:trixie-slim, /usr/bin/python3, or a venv"
+                )
 
             if combined_lines and sc_bin:
                 # Run shellcheck on the combined section script (CI Runner executes items sequentially in one shell)
