@@ -9,7 +9,6 @@ Type=simple
 User=hermes-p2p-%i
 Group=hermes-p2p-%i
 SupplementaryGroups=hermes-p2p-ipc-%i
-EnvironmentFile=-/etc/hermes-p2p/%i.env
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=HOME=/tmp
 Environment=NODE_PATH=
@@ -32,7 +31,7 @@ CapabilityBoundingSet=
 UMask=0077
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ReadWritePaths=/var/lib/hermes-p2p/%i
-ReadOnlyPaths=/run/hermes-p2p/%i
+ReadOnlyPaths=-/run/hermes-p2p/%i
 MemoryMax=256M
 
 [Install]

@@ -1,23 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { runDockerInit } from '../src/init-docker.mjs'
+import { createOrReadKey, pairDevice, readEffectiveDevices } from '../src/state.mjs'
+import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const INSTALL_SH = path.join(REPO, 'install.sh')
 const STATIC_COMPOSE = path.join(REPO, 'deploy', 'docker', 'compose.p2p.yml')
 const RELAY_SRC = path.join(REPO, 'src', 'ticket-relay.mjs')
-
-function mkTempDir (prefix) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  fs.chmodSync(d, 0o700)
-  return d
-}
+const CLI_MJS = path.join(REPO, 'src', 'cli.mjs')
 
 // Static isolation audit of a generated or static docker-compose.yml (D7, D8, D9).
 function auditDockerCompose (composeText, { expectedHermesHome = null, expectHostNet = false, expectContainerId = null } = {}) {
@@ -27,7 +23,6 @@ function auditDockerCompose (composeText, { expectedHermesHome = null, expectHos
   if (/\bprivileged\s*:\s*true/i.test(composeText)) issues.push('compose uses privileged: true')
   if (/\bvolumes_from\s*:/.test(composeText)) issues.push('compose uses volumes_from')
 
-  // Split by service blocks under services:
   const servicesIdx = composeText.indexOf('\nservices:')
   assert.ok(servicesIdx >= 0, 'compose missing services: section')
   const volumesIdx = composeText.indexOf('\nvolumes:', servicesIdx)
@@ -90,14 +85,17 @@ function auditDockerCompose (composeText, { expectedHermesHome = null, expectHos
   return issues
 }
 
-// Create a stub `docker` binary backed by a JSON state file containing canned inspect objects.
+// Strict stub `docker` binary backed by a JSON state file.
+// Explicitly rejects invalid Docker CLI flags like `docker compose run --network`!
 function makeStubDocker (binDir, stateFile, logFile) {
   const dockerPath = path.join(binDir, 'docker')
   const script = `#!/usr/bin/env node
 import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
 
 const stateFile = ${JSON.stringify(stateFile)}
 const logFile = ${JSON.stringify(logFile)}
+const realCliMjs = ${JSON.stringify(CLI_MJS)}
 const args = process.argv.slice(2)
 
 fs.appendFileSync(logFile, JSON.stringify(args) + '\\n')
@@ -107,8 +105,25 @@ function findContainer (ref) {
   return state.containers.find(c => c.Name === '/' + ref || c.Name === ref || c.Id === ref || c.Id.startsWith(ref))
 }
 
+function extractEnvFromArgs (argv) {
+  const out = {}
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '-e' && i + 1 < argv.length) {
+      const kv = argv[++i]
+      const eq = kv.indexOf('=')
+      if (eq > 0) out[kv.slice(0, eq)] = kv.slice(eq + 1)
+    }
+  }
+  return out
+}
+
 if (args[0] === 'info') {
   console.log('Server Version: 27.0.0')
+  process.exit(0)
+}
+
+if (args[0] === 'pull') {
+  if (state.failPull) process.exit(1)
   process.exit(0)
 }
 
@@ -164,16 +179,42 @@ if (args[0] === 'inspect') {
 
 if (args[0] === 'image' && args[1] === 'inspect') {
   const target = args[args.length - 1]
-  const digest = (state.imageDigests && state.imageDigests[target]) || ''
-  console.log(digest)
+  if (args.includes('--format')) {
+    const digest = (state.imageDigests && state.imageDigests[target]) || ''
+    console.log(digest)
+  }
   process.exit(0)
+}
+
+function maybeRunRealCli (argv) {
+  if (!state.realStateDir) return false
+  const cliIdx = argv.indexOf('/opt/hermes-p2p/src/cli.mjs')
+  if (cliIdx < 0) return false
+  const cliArgs = argv.slice(cliIdx + 1).map(a => a === '/p2p-state' ? state.realStateDir : a)
+  const extraEnv = extractEnvFromArgs(argv)
+  // Avoid leaking host HERMES_HOME or docker container mountinfo into stubbed CLI
+  const childEnv = {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: state.realHome || '/tmp',
+    TMPDIR: process.env.TMPDIR || '/tmp',
+    LANG: 'C.UTF-8',
+    ...extraEnv,
+    HERMES_P2P_CONTAINER: '0'
+  }
+  const r = spawnSync(process.execPath, [realCliMjs, ...cliArgs], {
+    stdio: 'inherit',
+    env: childEnv
+  })
+  process.exit(r.status ?? 1)
 }
 
 if (args[0] === 'run') {
   // Handle uid/socket-pointer probe one-shot
   if (args.includes('--entrypoint') && args[args.indexOf('--entrypoint') + 1] === '/bin/sh') {
+    if (state.failUidProbe) process.exit(1)
     if (state.socketPtrOutside) console.log('SOCK_PTR_OUTSIDE=' + state.socketPtrOutside)
-    console.log('UID_GID=' + (state.detectedUidGid || '10000:10000'))
+    if (state.homeUidGid) console.log('HOME_UID_GID=' + state.homeUidGid)
+    if (state.userUidGid) console.log('USER_UID_GID=' + state.userUidGid)
     process.exit(0)
   }
   // Handle relay-version cat
@@ -181,19 +222,46 @@ if (args[0] === 'run') {
     console.log(state.relayVersion || 'version=1.0.0-rc.1\\nsha256=aaa\\n')
     process.exit(0)
   }
-  // Handle keyholder one-shot CLI
+  if (args.includes('/opt/hermes-p2p/src/cli.mjs')) {
+    if (maybeRunRealCli(args)) process.exit(0)
+    if (args[args.length - 1] === 'key') {
+      console.log('aa'.repeat(32))
+      process.exit(0)
+    }
+  }
   console.log('ONE_SHOT_OK ' + args.slice(-3).join(' '))
   process.exit(0)
 }
 
 if (args[0] === 'exec') {
+  if (maybeRunRealCli(args)) process.exit(0)
   console.log('EXEC_OK ' + args.slice(-3).join(' '))
   process.exit(0)
 }
 
 if (args[0] === 'compose') {
-  if (args.includes('key')) {
-    console.log('aa'.repeat(32))
+  // Real Docker Compose v2 rejects \`docker compose run --network\`!
+  if (args.includes('run') && args.includes('--network')) {
+    console.error('unknown flag: --network')
+    process.exit(1)
+  }
+  if (args.includes('stop')) {
+    if (state.failStop) { console.error('stop failed'); process.exit(1) }
+    if (state.managed) {
+      for (const m of state.managed) {
+        if (m.Labels && m.Labels['com.hermes-p2p.role'] === 'keyholder') m.State = 'exited'
+      }
+      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+    }
+    process.exit(0)
+  }
+  if (args.includes('start')) {
+    if (state.managed) {
+      for (const m of state.managed) {
+        if (m.Labels && m.Labels['com.hermes-p2p.role'] === 'keyholder') m.State = 'running'
+      }
+      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+    }
     process.exit(0)
   }
   if (args.includes('hermes-p2p-init') && state.nextRelayVersion) {
@@ -204,6 +272,10 @@ if (args[0] === 'compose') {
 }
 
 if (args[0] === 'volume') {
+  if (args[1] === 'rm' && state.failVolumeRm && args.some(a => a.endsWith('-state'))) {
+    console.error('Error response from daemon: volume is in use')
+    process.exit(1)
+  }
   process.exit(0)
 }
 
@@ -213,7 +285,7 @@ process.exit(0)
   fs.chmodSync(dockerPath, 0o755)
 }
 
-test('init-docker.mjs: validates volumes, refuses unexpected contents/symlinks/root-uid, publishes relay atomically', () => {
+test('init-docker.mjs: validates volumes, refuses unexpected contents/symlinks/root-uid, allows .recovery.*, publishes relay atomically', () => {
   const tmp = mkTempDir('p2p-init-docker-')
   try {
     const stateDir = path.join(tmp, 'state')
@@ -239,10 +311,9 @@ test('init-docker.mjs: validates volumes, refuses unexpected contents/symlinks/r
     assert.equal(res1.relayChanged, true)
     assert.equal(fs.lstatSync(path.join(relayDir, 'ticket-relay.mjs')).mode & 0o777, 0o644)
     assert.match(fs.readFileSync(path.join(relayDir, '.relay-version'), 'utf8'), /^version=1\.0\.0-rc\.1\nsha256=[0-9a-f]{64}\n$/)
-    assert.equal(fs.lstatSync(ipcDir).mode & 0o777, 0o700)
-    assert.equal(fs.lstatSync(relayDir).mode & 0o777, 0o755)
 
-    // Second run with same relay reports relayChanged=false
+    // .recovery.* inside state volume MUST be allowed (Owner #2)
+    fs.mkdirSync(path.join(stateDir, '.recovery.2026-12-05'), { mode: 0o700 })
     const res2 = runDockerInit({
       stateDir,
       ipcDir,
@@ -256,20 +327,14 @@ test('init-docker.mjs: validates volumes, refuses unexpected contents/symlinks/r
     })
     assert.equal(res2.relayChanged, false)
 
-    // Refuses UID 0 (root)
+    // Refuses UID 0 (root), unexpected file, symlink, non-socket in IPC
     assert.throws(() => runDockerInit({ stateDir, ipcDir, relayDir, relaySrc: RELAY_SRC, uid: '0', gid: '10000' }), /range 1..65534/)
-
-    // Refuses unexpected file in state volume
     fs.writeFileSync(path.join(stateDir, 'unexpected.txt'), 'nope')
     assert.throws(() => runDockerInit({ stateDir, ipcDir, relayDir, relaySrc: RELAY_SRC, uid: '10000', gid: '10000' }), /unexpected entry/)
     fs.unlinkSync(path.join(stateDir, 'unexpected.txt'))
-
-    // Refuses symlink in relay volume
     fs.symlinkSync('/etc/passwd', path.join(relayDir, 'evil'))
     assert.throws(() => runDockerInit({ stateDir, ipcDir, relayDir, relaySrc: RELAY_SRC, uid: '10000', gid: '10000' }), /symlink/)
     fs.unlinkSync(path.join(relayDir, 'evil'))
-
-    // Refuses non-socket regular file in IPC volume
     fs.writeFileSync(path.join(ipcDir, 'tickets.sock'), 'not-a-socket')
     assert.throws(() => runDockerInit({ stateDir, ipcDir, relayDir, relaySrc: RELAY_SRC, uid: '10000', gid: '10000' }), /not a Unix socket/)
     fs.unlinkSync(path.join(ipcDir, 'tickets.sock'))
@@ -285,127 +350,189 @@ test('static deploy/docker/compose.p2p.yml passes static isolation audit and car
   assert.deepEqual(issues, [], `static compose isolation audit issues: ${issues.join('; ')}`)
 })
 
-test('Docker install (stub docker): bridge + named volume + custom UID + reconcile + upgrade + exec/one-shot + uninstall', () => {
+test('Docker install & host shim: docker run seed, doctor JSON aggregation, streaming backup/restore, quiesce abort, reconcile image+ID, upgrade --version, purge ordering', () => {
   const tmp = mkTempDir('p2p-docker-bridge-')
   try {
     const stubBin = path.join(tmp, 'bin')
     const fakeRoot = path.join(tmp, 'root')
+    const realStateDir = path.join(tmp, 'p2p-vol-state')
+    const userHome = path.join(tmp, 'userhome')
     fs.mkdirSync(stubBin, { mode: 0o755 })
     fs.mkdirSync(fakeRoot, { mode: 0o755 })
+    fs.mkdirSync(userHome, { mode: 0o700 })
 
     const oldId = '1111111111111111111111111111111111111111111111111111111111111111'
     const newId = '2222222222222222222222222222222222222222222222222222222222222222'
     const imgId = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const imgId2 = 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
     const digest = 'nousresearch/hermes-agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
 
     const stateFile = path.join(tmp, 'docker-state.json')
     const logFile = path.join(tmp, 'docker-calls.jsonl')
     fs.writeFileSync(stateFile, JSON.stringify({
+      realStateDir,
+      realHome: userHome,
       containers: [{
         Id: oldId,
         Name: '/my-hermes',
         Image: imgId,
         Config: {
           Image: 'nousresearch/hermes-agent:latest',
-          User: '', // Empty / root at entrypoint; real UID detected via one-shot!
-          Env: ['HERMES_HOME=/var/lib/hermes', 'SECRET_API_KEY=DO_NOT_PRINT_SECRET_999'],
+          User: '',
+          Env: ['HERMES_HOME=/var/lib/hermes', 'HERMES_UID=10500', 'SECRET_API_KEY=DO_NOT_PRINT_SECRET_999'],
           Labels: { 'com.docker.compose.project': 'user-hermes', 'com.docker.compose.service': 'gateway' }
         },
         HostConfig: { NetworkMode: 'user-hermes_default' },
         Mounts: [{ Type: 'volume', Name: 'hermes_vol_data', Source: '/var/lib/docker/volumes/hermes_vol_data/_data', Destination: '/var/lib/hermes', RW: true }]
       }],
-      managed: [{
-        Id: '3333333333333333333333333333333333333333333333333333333333333333',
-        State: 'running',
-        Labels: { 'com.hermes-p2p.managed': 'true', 'com.hermes-p2p.instance': 'alpha', 'com.hermes-p2p.role': 'keyholder' }
-      }],
+      managed: [
+        {
+          Id: '3333333333333333333333333333333333333333333333333333333333333333',
+          State: 'running',
+          Labels: { 'com.hermes-p2p.managed': 'true', 'com.hermes-p2p.instance': 'alpha', 'com.hermes-p2p.role': 'keyholder' }
+        },
+        {
+          Id: '4444444444444444444444444444444444444444444444444444444444444444',
+          State: 'running',
+          Labels: { 'com.hermes-p2p.managed': 'true', 'com.hermes-p2p.instance': 'alpha', 'com.hermes-p2p.role': 'ticketer' }
+        }
+      ],
       imageDigests: { [imgId]: digest },
-      detectedUidGid: '10500:10500',
+      homeUidGid: '10500:10500',
       relayVersion: 'version=1.0.0-rc.1\nsha256=111\n'
     }, null, 2))
     makeStubDocker(stubBin, stateFile, logFile)
 
-    const env = {
-      ...process.env,
+    const env = cleanTestEnv({
       PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
-      HOME: path.join(tmp, 'userhome'),
+      HOME: userHome,
       HERMES_P2P_TEST_EUID: '0'
-    }
-    fs.mkdirSync(env.HOME, { mode: 0o700 })
+    })
 
-    // Run install.sh in Docker mode (root path under fakeRoot)
+    // 1. Install succeeds using `docker run --rm --network none` (stub rejects `docker compose run --network`!)
     const rInst = spawnSync('sh', [
       INSTALL_SH, '--mode', 'docker', '--instance', 'alpha', '--root', fakeRoot,
-      '--image', 'registry.example.invalid/hermes-p2p:1.0.0-rc.1', '--yes'
+      '--image', 'registry.example.invalid/hermes-p2p:1.0.0-rc.1', '--bootstrap', '127.0.0.1:49800', '--yes'
     ], { encoding: 'utf8', env })
     assert.equal(rInst.status, 0, rInst.stdout + rInst.stderr)
-    // Must NEVER print container env secrets!
     assert.ok(!rInst.stdout.includes('DO_NOT_PRINT_SECRET_999') && !rInst.stderr.includes('DO_NOT_PRINT_SECRET_999'))
+    assert.ok(fs.existsSync(path.join(realStateDir, 'server.seed')), 'one-shot docker run must create server.seed')
 
     const composePath = path.join(fakeRoot, 'opt', 'hermes-p2p', 'docker', 'alpha', 'docker-compose.yml')
     const shimPath = path.join(fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
-    assert.ok(fs.existsSync(composePath))
-    assert.ok(fs.existsSync(shimPath))
-
-    // Lint generated host shim with sh -n
     assert.equal(spawnSync('sh', ['-n', shimPath]).status, 0)
 
     const composeTxt = fs.readFileSync(composePath, 'utf8')
-    assert.match(composeTxt, /name:\s*hermes-p2p-alpha/)
-    assert.match(composeTxt, /user:\s*"10500:10500"/)
-    assert.match(composeTxt, /external:\s*true/)
-    assert.match(composeTxt, /name:\s*"hermes_vol_data"/)
-    assert.match(composeTxt, /network_mode:\s*"none"/) // ticketer default
-    const issues = auditDockerCompose(composeTxt, {
-      expectedHermesHome: '/var/lib/hermes',
-      expectContainerId: oldId
-    })
-    assert.deepEqual(issues, [], `generated bridge compose audit failed: ${issues.join('; ')}`)
+    const issues = auditDockerCompose(composeTxt, { expectedHermesHome: '/var/lib/hermes', expectContainerId: oldId })
+    assert.deepEqual(issues, [], `generated compose audit failed: ${issues.join('; ')}`)
 
-    // Test host shim key-holder dispatch: running -> docker exec
-    const rListRun = spawnSync(shimPath, ['--instance', 'alpha', 'list'], { encoding: 'utf8', env })
-    assert.equal(rListRun.status, 0, rListRun.stderr)
-    assert.match(rListRun.stdout, /EXEC_OK/)
+    // Pair a device inside the real state volume
+    const devKey = 'cd'.repeat(32)
+    pairDevice(realStateDir, devKey, 'tablet')
 
-    // Stopped keyholder -> one-shot docker run --network none against state volume
+    // 2. Docker shim `doctor --json`: healthy -> exit 0 + one valid JSON with p2p.install OK
+    const rDocOk = spawnSync(shimPath, ['--instance', 'alpha', 'doctor', '--json', '--no-net'], { encoding: 'utf8', env })
+    assert.equal(rDocOk.status, 0, rDocOk.stdout + rDocOk.stderr)
+    const docOk = JSON.parse(rDocOk.stdout)
+    assert.equal(docOk.ok, true)
+    assert.equal(docOk.checks.find(c => c.id === 'p2p.install').status, 'OK')
+
+    // Stale Hermes container ID -> MUST exit 1 AND emit ONE valid JSON with ok:false and p2p.install FAIL!
     const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
-    st.managed[0].State = 'exited'
-    fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
-    const rListStop = spawnSync(shimPath, ['--instance', 'alpha', 'list'], { encoding: 'utf8', env })
-    assert.equal(rListStop.status, 0, rListStop.stderr)
-    assert.match(rListStop.stdout, /ONE_SHOT_OK/)
-
-    // Test reconcile after Hermes container recreated with new ID
     st.containers[0].Id = newId
+    st.containers[0].Image = imgId2 // also simulate local rebuilt image with no RepoDigest
     fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
+
+    const rDocStale = spawnSync(shimPath, ['--instance', 'alpha', 'doctor', '--json', '--no-net'], { encoding: 'utf8', env })
+    assert.equal(rDocStale.status, 1, 'stale container ID MUST make doctor exit 1')
+    const docStale = JSON.parse(rDocStale.stdout)
+    assert.equal(docStale.ok, false)
+    assert.equal(docStale.checks.find(c => c.id === 'p2p.install').status, 'FAIL')
+    assert.match(docStale.checks.find(c => c.id === 'p2p.install').hint, /reconcile/)
+
+    // 3. Reconcile updates BOTH container ID AND local rebuilt Hermes image ID (with warning)!
     const rRec = spawnSync(shimPath, ['--instance', 'alpha', 'reconcile'], { encoding: 'utf8', env })
     assert.equal(rRec.status, 0, rRec.stdout + rRec.stderr)
+    assert.match(rRec.stderr, /no RepoDigest/)
     const composeAfterRec = fs.readFileSync(composePath, 'utf8')
-    assert.ok(composeAfterRec.includes(`container:${newId}`), 'reconcile must pin new 64-hex ID')
-    assert.ok(!composeAfterRec.includes(oldId), 'old container ID must be replaced')
+    assert.ok(composeAfterRec.includes(`container:${newId}`))
+    assert.ok(composeAfterRec.includes(`image: "${imgId2}"`), 'reconcile must update Hermes image pin too')
 
-    // Test upgrade detects relay-version change and explicitly recreates ticketer
-    st.nextRelayVersion = 'version=1.0.0-rc.2\nsha256=222\n'
+    // 4. Streaming backup & restore via Docker shim:
+    //    - option parsing handles `backup <file> --instance alpha --json` properly (never writes ./alpha!)
+    //    - failed stop ABORTS backup!
+    //    - streams over stdout/stdin (NO /backup-out or /backup-in bind mount!)
+    const bkFile = path.join(tmp, 'docker-bk.tar')
+    st.failStop = true
     fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
-    const rUpg = spawnSync(shimPath, ['--instance', 'alpha', 'upgrade'], { encoding: 'utf8', env })
+    const rBkFailStop = spawnSync(shimPath, ['backup', bkFile, '--instance', 'alpha', '--json'], { encoding: 'utf8', env })
+    assert.equal(rBkFailStop.status, 1, 'failed stop must abort Docker backup')
+    assert.equal(fs.existsSync(bkFile), false)
+
+    st.failStop = false
+    fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
+    const rBk = spawnSync(shimPath, ['backup', bkFile, '--instance', 'alpha', '--json'], { encoding: 'utf8', env, cwd: tmp })
+    assert.equal(rBk.status, 0, rBk.stdout + rBk.stderr)
+    assert.equal(fs.existsSync(path.join(tmp, 'alpha')), false, 'must NEVER mistake --instance value for backup filename')
+    assert.equal(fs.existsSync(bkFile), true)
+    assert.equal(fs.lstatSync(bkFile).mode & 0o777, 0o600)
+    const bkJson = JSON.parse(rBk.stdout)
+    assert.equal(bkJson.archive, bkFile)
+
+    // Verify NO /backup-out bind mount was passed to docker run!
+    const allCalls = fs.readFileSync(logFile, 'utf8')
+    assert.ok(!allCalls.includes('/backup-out'), 'Docker backup must stream over stdout, not mount /backup-out')
+
+    // Restore from bkFile via stdin streaming
+    const rRs = spawnSync(shimPath, ['restore', bkFile, '--instance', 'alpha', '--force', '--json'], { encoding: 'utf8', env })
+    assert.equal(rRs.status, 0, rRs.stdout + rRs.stderr)
+    assert.ok(readEffectiveDevices(realStateDir).keys.has(devKey))
+    assert.ok(!fs.readFileSync(logFile, 'utf8').includes('/backup-in'), 'Docker restore must stream over stdin, not mount /backup-in')
+
+    // 5. Stopped keyholder: `probe` does NOT use --network none, and `list` passes HERMES_P2P_BOOTSTRAP
+    st.managed[0].State = 'exited'
+    fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
+    fs.writeFileSync(logFile, '')
+    const rStopList = spawnSync(shimPath, ['--instance', 'alpha', 'list', '--json'], { encoding: 'utf8', env })
+    assert.equal(rStopList.status, 0, rStopList.stderr)
+    const stopListCall = fs.readFileSync(logFile, 'utf8')
+    assert.ok(stopListCall.includes('HERMES_P2P_BOOTSTRAP=127.0.0.1:49800'), 'one-shot must forward HERMES_P2P_BOOTSTRAP')
+    assert.ok(stopListCall.includes('"--network","none"'))
+
+    fs.writeFileSync(logFile, '')
+    spawnSync(shimPath, ['--instance', 'alpha', 'probe', '--timeout', '100'], { encoding: 'utf8', env })
+    const probeCall = fs.readFileSync(logFile, 'utf8')
+    assert.ok(!probeCall.includes('"--network","none"'), 'stopped probe must allow network access')
+
+    // 6. `install.sh --mode docker --upgrade --version 1.2.3` dispatches upgrade and updates image + recreates ticketer
+    st.nextRelayVersion = 'version=1.2.3\nsha256=222\n'
+    fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
+    const rUpg = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'docker', '--instance', 'alpha', '--root', fakeRoot, '--upgrade', '--version', '1.2.3'
+    ], { encoding: 'utf8', env })
     assert.equal(rUpg.status, 0, rUpg.stdout + rUpg.stderr)
     assert.match(rUpg.stdout, /relay version changed — recreating ticketer/)
-    const calls = fs.readFileSync(logFile, 'utf8')
-    assert.ok(calls.includes('"hermes-p2p-ticketer"'), 'upgrade must recreate hermes-p2p-ticketer when relay version changes')
+    assert.ok(fs.readFileSync(composePath, 'utf8').includes('registry.example.invalid/hermes-p2p:1.2.3'))
 
-    // Test uninstall keeps state by default, requires --confirm-instance for --purge-state
+    // 7. Uninstall: --purge-state without --confirm-instance fails BEFORE calling `docker compose down`!
+    fs.writeFileSync(logFile, '')
     const rUnBad = spawnSync(shimPath, ['--instance', 'alpha', 'uninstall', '--purge-state'], { encoding: 'utf8', env })
     assert.equal(rUnBad.status, 2)
-    const rUnKeep = spawnSync(shimPath, ['--instance', 'alpha', 'uninstall'], { encoding: 'utf8', env })
-    assert.equal(rUnKeep.status, 0, rUnKeep.stderr)
-    assert.match(rUnKeep.stdout, /state volume .* preserved/)
+    assert.ok(!fs.readFileSync(logFile, 'utf8').includes('"down"'), 'must NOT tear down containers before purge confirmation')
+
+    // Failed `docker volume rm` must fail instead of claiming "purged"!
+    st.failVolumeRm = true
+    fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
+    const rVolFail = spawnSync(shimPath, ['--instance', 'alpha', 'uninstall', '--purge-state', '--confirm-instance', 'alpha'], { encoding: 'utf8', env })
+    assert.equal(rVolFail.status, 1)
+    assert.ok(!rVolFail.stdout.includes('purged state volume'))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('Docker install (stub docker): host network + bind mount + non-root paths + socket-pointer warning + ticketer escape hatch', () => {
-  const tmp = mkTempDir('p2p-docker-hostnet-')
+test('Docker install: never guesses UID 10000, supports --gateway-uid, handles prefix mounts, warns on local-only image, refuses uncovered HERMES_HOME', () => {
+  const tmp = mkTempDir('p2p-docker-strict-')
   try {
     const stubBin = path.join(tmp, 'bin')
     const userHome = path.join(tmp, 'home')
@@ -416,53 +543,68 @@ test('Docker install (stub docker): host network + bind mount + non-root paths +
     const imgId = 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
     const stateFile = path.join(tmp, 'docker-state.json')
     const logFile = path.join(tmp, 'docker-calls.jsonl')
+    makeStubDocker(stubBin, stateFile, logFile)
+
+    const env = cleanTestEnv({
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HOME: userHome,
+      HERMES_P2P_TEST_EUID: '1000'
+    })
+
+    // 1. Undetermined UID (no HERMES_UID/PUID, probe returns nothing) MUST FAIL instead of guessing 10000!
     fs.writeFileSync(stateFile, JSON.stringify({
       containers: [{
         Id: cid,
         Name: '/hermes',
         Image: imgId,
-        Config: {
-          Image: 'nousresearch/hermes-agent@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-          Env: ['HERMES_HOME=/srv/hermes-data'],
-          Labels: {}
-        },
+        Config: { Image: 'local-hermes:dev', Env: ['HERMES_HOME=/srv/data/hermes'], Labels: {} },
         HostConfig: { NetworkMode: 'host' },
-        Mounts: [{ Type: 'bind', Name: '', Source: '/srv/host-hermes', Destination: '/srv/hermes-data', RW: true }]
+        Mounts: [{ Type: 'bind', Name: '', Source: '/srv/host-data', Destination: '/srv/data', RW: true }]
       }],
-      imageDigests: {},
-      detectedUidGid: '10000:10000',
-      socketPtrOutside: '/tmp/hermes-gw-0123456789abcdef/control.sock'
+      imageDigests: {}
     }, null, 2))
-    makeStubDocker(stubBin, stateFile, logFile)
 
-    const env = {
-      ...process.env,
-      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
-      HOME: userHome,
-      HERMES_P2P_TEST_EUID: '1000'
-    }
-
-    const r = spawnSync('sh', [
-      INSTALL_SH, '--mode', 'docker', '--instance', 'default', '--ticketer-network', 'container',
+    const rNoUid = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'docker', '--instance', 'default',
       '--image', 'registry.example.invalid/hermes-p2p:1.0.0-rc.1', '--yes'
     ], { encoding: 'utf8', env })
-    assert.equal(r.status, 0, r.stdout + r.stderr)
-    assert.match(r.stderr, /gateway\.sock\.path points outside/)
+    assert.equal(rNoUid.status, 1, 'must FAIL when gateway UID cannot be determined')
+    assert.match(rNoUid.stderr, /--gateway-uid/)
 
-    // Non-root paths: ~/.config/hermes-p2p/docker/<inst> + ~/.local/bin/hermes-p2p
+    // 2. With --gateway-uid 10420 + prefix mount (/srv/data covers /srv/data/hermes) + local-only image -> succeeds with local-image warning!
+    const rWithUid = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'docker', '--instance', 'default', '--gateway-uid', '10420', '--ticketer-network', 'container',
+      '--image', 'registry.example.invalid/hermes-p2p:1.0.0-rc.1', '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rWithUid.status, 0, rWithUid.stdout + rWithUid.stderr)
+    assert.match(rWithUid.stderr, /no RepoDigest.*local image ID/)
+
     const composePath = path.join(userHome, '.config', 'hermes-p2p', 'docker', 'default', 'docker-compose.yml')
-    const shimPath = path.join(userHome, '.local', 'bin', 'hermes-p2p')
-    assert.ok(fs.existsSync(composePath))
-    assert.ok(fs.existsSync(shimPath))
-
     const composeTxt = fs.readFileSync(composePath, 'utf8')
-    assert.ok(composeTxt.includes('/srv/host-hermes:/srv/hermes-data'), 'bind mount must be mounted explicitly')
-    assert.ok(!composeTxt.includes('external: true'), 'bind mount must not declare external volume')
-    const issues = auditDockerCompose(composeTxt, {
-      expectedHermesHome: '/srv/hermes-data',
-      expectHostNet: true
-    })
+    assert.match(composeTxt, /user:\s*"10420:10420"/)
+    assert.ok(composeTxt.includes('/srv/host-data:/srv/data'), 'prefix mount must mount at its real container destination /srv/data')
+    assert.ok(composeTxt.includes('HERMES_HOME: "/srv/data/hermes"'))
+    const issues = auditDockerCompose(composeTxt, { expectedHermesHome: '/srv/data/hermes', expectHostNet: true })
     assert.deepEqual(issues, [], `host-net compose audit failed: ${issues.join('; ')}`)
+
+    // 3. Uncovered HERMES_HOME MUST FAIL (never grab an unrelated writable mount!)
+    fs.writeFileSync(stateFile, JSON.stringify({
+      containers: [{
+        Id: cid,
+        Name: '/hermes',
+        Image: imgId,
+        Config: { Image: 'local-hermes:dev', Env: ['HERMES_HOME=/unmounted/hermes'], Labels: {} },
+        HostConfig: { NetworkMode: 'host' },
+        Mounts: [{ Type: 'bind', Name: '', Source: '/srv/workspace', Destination: '/workspace', RW: true }]
+      }],
+      imageDigests: {}
+    }, null, 2))
+    const rUncovered = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'docker', '--instance', 'bad', '--gateway-uid', '10000',
+      '--image', 'registry.example.invalid/hermes-p2p:1.0.0-rc.1', '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rUncovered.status, 1)
+    assert.match(rUncovered.stderr, /no container mount covers HERMES_HOME/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

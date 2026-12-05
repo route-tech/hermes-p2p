@@ -97,9 +97,11 @@ Commands:
   doctor [--no-net]                        Run host, key-holder, and relay diagnostics
   backup <file.tar>                        Create 0600 owner-equivalent backup of auth state
   restore <file.tar> [--force]             Validate and restore auth state from backup
-  reconcile                                Re-pin Docker container network after Hermes recreate
+  reconcile                                Re-pin Docker container or refresh VPS systemd units
   upgrade [--version VER]                  Upgrade release (preserves previous version for rollback)
-  uninstall [--purge-state] [--yes]        Uninstall instance services (keeps state by default)
+  rollback                                 Atomically roll back VPS release to previous version
+  uninstall [--purge-state --confirm-instance NAME]
+                                           Uninstall instance services (keeps state by default)
   version                                  Print version information
 
 Exit codes:
@@ -679,23 +681,46 @@ function cmdProbe (opts, ctx) {
   return r.status ?? 1
 }
 
-function runHostLifecycleScript (subcmd, opts, ctx) {
-  const mode = (ctx.instanceCfg && ctx.instanceCfg.MODE) || null
-  const msg = {
-    reconcile: 'reconcile is supported for Docker-mode installations via the installed host shim (see docs/docker.md)',
-    upgrade: 'upgrade is managed by the installed host shim or install.sh (see docs/vps.md and docs/docker.md)',
-    uninstall: 'uninstall is managed by the installed host shim or install.sh --uninstall (see docs/vps.md and docs/docker.md)'
-  }
-  if (mode === 'systemd' && subcmd === 'reconcile') {
-    if (opts.asJson) {
-      console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ok: true, mode: 'systemd', message: 'reconcile is a no-op for systemd installations' }, null, 2))
-    } else {
-      console.log('reconcile: not needed for systemd installations')
+function runHostLifecycleScript (subcmd, opts, _ctx, rawArgv = []) {
+  const candidates = [
+    path.join(REPO, 'libexec', 'install.sh'),
+    path.join(REPO, 'install.sh')
+  ]
+  const scriptPath = candidates.find(p => {
+    try {
+      const st = fs.lstatSync(p)
+      return !st.isSymbolicLink() && st.isFile()
+    } catch {
+      return false
     }
-    return 0
+  })
+  if (!scriptPath) {
+    console.error(`hermes-p2p ${subcmd}: host lifecycle script (install.sh) not found under ${REPO}`)
+    return 1
   }
-  console.error(`hermes-p2p ${subcmd}: ${msg[subcmd]}`)
-  return 1
+  const forwarded = ['--mode', 'systemd', `--${subcmd}`]
+  let removed = false
+  let skipNext = false
+  const valFlags = new Set(['--instance', '-i', '--state', '--config-dir', '--version', '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image', '--gateway-uid', '--gateway-gid'])
+  for (const a of rawArgv) {
+    if (skipNext) {
+      skipNext = false
+      forwarded.push(a)
+      continue
+    }
+    if (!removed && a === subcmd) {
+      removed = true
+      continue
+    }
+    if (valFlags.has(a)) skipNext = true
+    forwarded.push(a)
+  }
+  const r = spawnSync('sh', [scriptPath, ...forwarded], { stdio: 'inherit' })
+  if (r.error) {
+    console.error(`hermes-p2p ${subcmd}: failed to execute ${scriptPath}: ${r.error.message}`)
+    return 1
+  }
+  return r.status ?? 1
 }
 
 export async function main (argv = process.argv.slice(2)) {
@@ -1188,8 +1213,9 @@ export async function main (argv = process.argv.slice(2)) {
 
       case 'reconcile':
       case 'upgrade':
+      case 'rollback':
       case 'uninstall':
-        return runHostLifecycleScript(opts.cmd, opts, ctx)
+        return runHostLifecycleScript(opts.cmd, opts, ctx, argv)
 
       default:
         throw new UsageError(`unknown command: ${opts.cmd} (run --help)`)

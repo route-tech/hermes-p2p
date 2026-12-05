@@ -19,6 +19,7 @@ RestartSec=5s
 # - No ProtectHome (gateway home may reside under /home/<user>).
 NoNewPrivileges=yes
 CapabilityBoundingSet=
+UMask=0077
 RestrictAddressFamilies=AF_UNIX
 
 [Install]
