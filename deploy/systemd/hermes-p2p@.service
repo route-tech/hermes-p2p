@@ -17,6 +17,7 @@ Environment=HERMES_P2P_TICKET_SOCK=/run/hermes-p2p/%i/tickets.sock
 ExecStart=/opt/hermes-p2p/current/node/bin/node /opt/hermes-p2p/current/src/server.mjs --state /var/lib/hermes-p2p/%i --ticket-sock /run/hermes-p2p/%i/tickets.sock
 Restart=on-failure
 RestartSec=5s
+RestartPreventExitStatus=78
 
 # Isolation & hardening (D10, I2):
 # - Never sees Hermes home (ProtectHome=yes + per-instance InaccessiblePaths drop-in).

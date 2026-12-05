@@ -5,7 +5,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { configSha, createOrReadKey, pairDevice, parseBootstrapList } from '../src/state.mjs'
-import { formatDoctorHuman, inspectHermesHomeHost, parseMountinfo, runDoctor } from '../src/doctor.mjs'
+import { checkHostInstall, execBounded, formatDoctorHuman, inspectHermesHomeHost, parseMountinfo, runDoctor } from '../src/doctor.mjs'
 import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -481,6 +481,72 @@ process.exit(r.status ?? 1)
     })
     assert.ok(!JSON.stringify(ansiRep).includes('\x1b'), 'doctor output must never contain raw ANSI escapes from gateway.sock.path')
     assert.ok(!formatDoctorHuman(ansiRep).includes('\x1b'))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('doctor: reports exit-78 restore journal refusal on systemd & Docker, and execBounded kills whole setsid process group on timeout', () => {
+  // 1. systemd exit-78 journal refusal
+  const sysCheck = checkHostInstall({
+    instanceName: 'prod',
+    instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'hermes' },
+    execFn: (cmd, argv) => {
+      if (cmd === 'systemctl' && argv[0] === 'is-active' && argv[1] === 'hermes-p2p@prod.service') {
+        return { status: 3, stdout: 'failed\n', stderr: '', error: null }
+      }
+      if (cmd === 'systemctl' && argv[0] === 'show' && argv[1] === 'hermes-p2p@prod.service') {
+        return { status: 0, stdout: '78\n', stderr: '', error: null }
+      }
+      return { status: 0, stdout: 'active\n', stderr: '', error: null }
+    }
+  })
+  assert.equal(sysCheck.status, 'FAIL')
+  assert.equal(sysCheck.details.keyholder_exit_status, 78)
+  assert.match(sysCheck.summary, /exit 78.*interrupted restore journal/)
+  assert.match(sysCheck.hint, /restore --rollback/)
+
+  // 2. Docker exit-78 journal refusal
+  const docCheck = checkHostInstall({
+    instanceName: 'prod',
+    instanceCfg: { MODE: 'docker', TARGET_CONTAINER_NAME: 'hermes', TARGET_CONTAINER_ID: 'a'.repeat(64), NETWORK_MODE: 'bridge' },
+    execFn: (cmd, argv) => {
+      if (cmd === 'docker' && argv[0] === 'inspect' && argv[2] === '{{.Id}}') {
+        return { status: 0, stdout: 'a'.repeat(64) + '\n', stderr: '', error: null }
+      }
+      if (cmd === 'docker' && argv[0] === 'ps' && argv.includes('label=com.hermes-p2p.role=keyholder')) {
+        if (argv.includes('{{.ID}}')) return { status: 0, stdout: 'kh123456\n', stderr: '', error: null }
+        return { status: 0, stdout: 'restarting\n', stderr: '', error: null }
+      }
+      if (cmd === 'docker' && argv[0] === 'inspect' && argv[2] === '{{.State.ExitCode}}') {
+        return { status: 0, stdout: '78\n', stderr: '', error: null }
+      }
+      return { status: 0, stdout: 'running\n', stderr: '', error: null }
+    }
+  })
+  assert.equal(docCheck.status, 'FAIL')
+  assert.equal(docCheck.details.keyholder_exit_status, 78)
+  assert.match(docCheck.summary, /exit 78.*interrupted restore journal/)
+  assert.match(docCheck.hint, /restore --rollback/)
+
+  // 3. execBounded unescapable timeout: kills entire setsid process group even when grandchild traps TERM and holds stdout open!
+  const tmp = mkTempDir('p2p-doc-timeout-')
+  try {
+    const childPidFile = path.join(tmp, 'grandchild.pid')
+    const setsidBin = fs.existsSync('/usr/bin/setsid') ? '/usr/bin/setsid' : 'setsid'
+    const t0 = Date.now()
+    const res = execBounded(setsidBin, [
+      '-w', '/bin/sh', '-c',
+      `sh -c 'trap "" TERM; echo $$ > "$1"; sleep 30' _ ${JSON.stringify(childPidFile)} & echo STARTED; sleep 30`
+    ], { timeoutMs: 800 })
+    const elapsed = Date.now() - t0
+    assert.ok(elapsed < 4000, `execBounded must not hang on leaked grandchild stdout (elapsed=${elapsed}ms)`)
+    assert.equal(res.error, 'ETIMEDOUT')
+    const gpid = Number(fs.readFileSync(childPidFile, 'utf8').trim())
+    assert.ok(Number.isInteger(gpid) && gpid > 1)
+    let alive = true
+    try { process.kill(gpid, 0) } catch (e) { if (e.code === 'ESRCH') alive = false }
+    assert.equal(alive, false, `grandchild pid ${gpid} must be SIGKILLed when setsid process group times out`)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

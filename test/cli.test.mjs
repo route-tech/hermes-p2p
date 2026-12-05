@@ -11,8 +11,12 @@ import b4a from 'b4a'
 import {
   InviteError,
   LockError,
+  RESTORE_JOURNAL_EXIT_CODE,
+  RESTORE_JOURNAL_LOG_MARKER,
+  SERVER_RUNTIME_LOCK_NAME,
   SafeFsError,
   acquireAllowLock,
+  acquireServerQuiescenceLock,
   allowTestHooks,
   createInvite,
   createOrReadKey,
@@ -903,19 +907,25 @@ test('Hermes-home exclusion enforced on ALL commands and test hooks disabled in 
   }
 })
 
-test('journaled restore atomicity: crash at every stage fails closed across server.mjs and CLI, supports --rollback and roll-forward', () => {
+test('journaled restore atomicity: crash at every stage fails closed (exit 78 + container log rate-limit), binds journal & recovery snapshot to identity, blocks cross-identity mixing, resists tampering/broken symlinks, and sweeps stale .tmp.restore.*', async () => {
   const tmp = mkTempDir('p2p-restore-journal-')
   try {
     const stateA = path.join(tmp, 'state-a')
     const stateB = path.join(tmp, 'state-b')
+    const stateC = path.join(tmp, 'state-c')
     const { publicKey: pubA } = createOrReadKey(stateA)
     const { publicKey: pubB } = createOrReadKey(stateB)
+    const { publicKey: pubC } = createOrReadKey(stateC)
     assert.notEqual(pubA, pubB)
+    assert.notEqual(pubA, pubC)
+    assert.notEqual(pubB, pubC)
 
     const devA1 = '11'.repeat(32)
     const devA2 = '22'.repeat(32)
+    const devA3 = '33'.repeat(32)
     const devB1 = '44'.repeat(32)
     const devB2 = '55'.repeat(32)
+    const devC1 = '66'.repeat(32)
     pairDevice(stateA, devA1, 'a-manual')
     fs.mkdirSync(path.join(stateA, 'redeemed'), { mode: 0o700 })
     fs.writeFileSync(path.join(stateA, 'redeemed', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json'), JSON.stringify({
@@ -928,8 +938,14 @@ test('journaled restore atomicity: crash at every stage fails closed across serv
       version: 1, id: 'cccccccccccccccccccccccccccccccc', device_public_key: devB2, label: 'b-red', redeemed_at: 1700000200
     }, null, 2) + '\n', { mode: 0o600 })
 
+    pairDevice(stateC, devC1, 'c-manual')
+
+    const bkA = path.join(tmp, 'bk-a.tar')
     const bkB = path.join(tmp, 'bk-b.tar')
+    const bkC = path.join(tmp, 'bk-c.tar')
+    createStateBackup(stateA, bkA, { instanceName: 'a' })
     createStateBackup(stateB, bkB, { instanceName: 'b' })
+    createStateBackup(stateC, bkC, { instanceName: 'c' })
 
     const stages = [
       'after_journal',
@@ -941,8 +957,8 @@ test('journaled restore atomicity: crash at every stage fails closed across serv
     ]
     const serverMjs = path.join(REPO, 'src', 'server.mjs')
 
+    // 1. A -> B crash injection at EVERY stage:
     for (const failStage of stages) {
-      // Inject crash (simulated ENOSPC) at failStage
       assert.throws(() => {
         restoreStateBackup(stateA, bkB, {
           force: true,
@@ -956,25 +972,42 @@ test('journaled restore atomicity: crash at every stage fails closed across serv
         })
       }, /simulated ENOSPC/)
 
-      // 1. Journal marker MUST exist
+      // 1a. Journal marker MUST exist and bind both previous_public_key and target_public_key
       const j = inspectRestoreJournal(stateA)
       assert.equal(j.exists, true, `journal must exist after crash at ${failStage}`)
       assert.equal(j.valid, true)
+      assert.equal(j.journal.previous_public_key, pubA)
+      assert.equal(j.journal.target_public_key, pubB)
+      assert.equal(j.journal.same_identity, false)
 
-      // 2. Direct JS state readers MUST refuse to treat mixed state as valid!
+      // 1b. Direct JS state readers MUST refuse to treat mixed state as valid!
       assert.equal(inspectSeed(stateA).state, 'restore_in_progress', `inspectSeed must fail closed at ${failStage}`)
       assert.equal(readEffectiveDevices(stateA).ok, false, `readEffectiveDevices must fail closed at ${failStage}`)
 
-      // 3. Key holder (server.mjs startup) MUST refuse to start while journal exists!
+      // 1c. Key holder (server.mjs startup) MUST refuse to start with dedicated exit code 78!
       const rSrv = spawnSync(process.execPath, [serverMjs, '--state', stateA, '--bootstrap', '127.0.0.1:49800'], {
         encoding: 'utf8',
         timeout: 5000,
         env: cleanTestEnv()
       })
-      assert.equal(rSrv.status, 1, `server.mjs must refuse startup at ${failStage}`)
+      assert.equal(rSrv.status, RESTORE_JOURNAL_EXIT_CODE, `server.mjs must exit ${RESTORE_JOURNAL_EXIT_CODE} at ${failStage}`)
       assert.match(rSrv.stderr, /interrupted restore|\.restore\.journal/)
 
-      // 4. Every CLI command MUST fail closed while journal exists!
+      // 1d. Attempting to restore Identity A (or Identity C) while A->B journal is open
+      //     MUST FAIL CLOSED with IDENTITY_MISMATCH — NEVER merge B's partially installed redeemed/ into A!
+      assert.throws(
+        () => restoreStateBackup(stateA, bkA, { force: true }),
+        err => err instanceof SafeFsError && err.code === 'IDENTITY_MISMATCH',
+        `restoring bkA during interrupted A->B at ${failStage} must fail closed`
+      )
+      assert.throws(
+        () => restoreStateBackup(stateA, bkC, { force: true }),
+        err => err instanceof SafeFsError && err.code === 'IDENTITY_MISMATCH',
+        `restoring bkC during interrupted A->B at ${failStage} must fail closed`
+      )
+      assert.equal(inspectRestoreJournal(stateA).exists, true, 'failed wrong-identity roll-forward must leave journal intact')
+
+      // 1e. Every normal CLI command MUST fail closed while journal exists!
       for (const cmdArgs of [
         ['--state', stateA, 'key'],
         ['--state', stateA, 'list'],
@@ -988,7 +1021,7 @@ test('journaled restore atomicity: crash at every stage fails closed across serv
         assert.equal(rCmd.status, 1, `${cmdArgs.join(' ')} must fail closed at ${failStage} (got ${rCmd.status})`)
       }
 
-      // 5. `restore --rollback` restores original Identity A completely and clears journal!
+      // 1f. `restore --rollback` restores original Identity A completely and clears journal!
       const rRb = runCli(['--state', stateA, 'restore', '--rollback', '--json'])
       assert.equal(rRb.status, 0, `rollback failed at ${failStage}: ${rRb.stderr}`)
       const rbDoc = JSON.parse(rRb.stdout)
@@ -1002,14 +1035,138 @@ test('journaled restore atomicity: crash at every stage fails closed across serv
       assert.ok(!effA.keys.has(devB1) && !effA.keys.has(devB2), `Identity B devices must not exist after rollback at ${failStage}`)
     }
 
-    // 6. Roll-forward after crash at `after_redeemed_install`: re-running `restore bkB --force` completes cleanly to Identity B!
+    // 2. Same-identity (A -> A) crash-injection at EVERY stage:
+    //    add a post-backup revocation (devA3) & verify wrong-identity rejected + roll-forward preserves revocations + rollback works!
+    pairDevice(stateA, devA3, 'a-later')
+    unpairDevice(stateA, devA3, { waitSecs: 0 })
+    for (const failStage of ['after_journal', 'after_revoked', 'after_allow', 'after_redeemed_install', 'before_journal_clear']) {
+      assert.throws(() => {
+        restoreStateBackup(stateA, bkA, {
+          force: true,
+          onStage: (st) => { if (st === failStage) throw new Error(`same-id crash at ${failStage}`) }
+        })
+      }, /same-id crash/)
+
+      // Rejecting different identity during A->A journal
+      assert.throws(
+        () => restoreStateBackup(stateA, bkB, { force: true }),
+        err => err instanceof SafeFsError && err.code === 'IDENTITY_MISMATCH'
+      )
+
+      // Roll forward with bkA succeeds cleanly and preserves devA3 revocation!
+      const rSameFwd = restoreStateBackup(stateA, bkA, { force: true })
+      assert.equal(rSameFwd.public_key, pubA)
+      assert.equal(inspectRestoreJournal(stateA).exists, false)
+      const effSame = readEffectiveDevices(stateA)
+      assert.equal(effSame.ok, true)
+      assert.ok(effSame.keys.has(devA1) && effSame.keys.has(devA2))
+      assert.ok(!effSame.keys.has(devA3), `devA3 revocation must survive A->A roll-forward at ${failStage}`)
+    }
+
+    // 3. Crash-injection during rollbackStateRestore itself at EVERY stage -> idempotent re-run succeeds!
+    for (const rbStage of ['after_redeemed_replace', 'after_revoked_replace', 'after_allow_replace', 'after_seed_replace', 'before_journal_clear']) {
+      assert.throws(() => {
+        restoreStateBackup(stateA, bkB, {
+          force: true,
+          onStage: (st) => { if (st === 'after_redeemed_install') throw new Error('interrupt before seed') }
+        })
+      }, /interrupt before seed/)
+      assert.throws(() => {
+        rollbackStateRestore(stateA, {
+          onStage: (st) => { if (st === rbStage) throw new Error(`rollback crash at ${rbStage}`) }
+        })
+      }, /rollback crash/)
+      assert.equal(inspectRestoreJournal(stateA).exists, true, `journal must stay present on rollback crash at ${rbStage}`)
+      const rbDone = rollbackStateRestore(stateA)
+      assert.equal(rbDone.rolled_back, true)
+      assert.equal(rbDone.public_key, pubA)
+      const effAfterRb = readEffectiveDevices(stateA)
+      assert.equal(effAfterRb.ok, true)
+      assert.ok(effAfterRb.keys.has(devA1) && effAfterRb.keys.has(devA2) && !effAfterRb.keys.has(devB1) && !effAfterRb.keys.has(devB2))
+    }
+
+    // 4. Recovery copy tampering AND broken symlinks MUST fail closed BEFORE modifying live files!
     assert.throws(() => {
       restoreStateBackup(stateA, bkB, {
         force: true,
-        onStage: (st) => { if (st === 'after_redeemed_install') throw new Error('crash before seed') }
+        onStage: (st) => { if (st === 'after_redeemed_install') throw new Error('interrupt for tamper') }
       })
-    }, /crash before seed/)
-    assert.equal(inspectRestoreJournal(stateA).exists, true)
+    }, /interrupt for tamper/)
+    const jTamper = inspectRestoreJournal(stateA)
+    const recDir = path.join(stateA, jTamper.journal.recovery_dir)
+    const origRecSeed = fs.readFileSync(path.join(recDir, 'server.seed'))
+    const origRecAllow = fs.readFileSync(path.join(recDir, 'allow.txt'))
+
+    // 4a. Swapped server.seed in recovery copy -> fails closed (IDENTITY_MISMATCH)!
+    fs.copyFileSync(path.join(stateC, 'server.seed'), path.join(recDir, 'server.seed'))
+    fs.chmodSync(path.join(recDir, 'server.seed'), 0o600)
+    assert.throws(
+      () => rollbackStateRestore(stateA),
+      err => err instanceof SafeFsError && err.code === 'IDENTITY_MISMATCH'
+    )
+    assert.throws(
+      () => restoreStateBackup(stateA, bkB, { force: true }),
+      err => err instanceof SafeFsError && err.code === 'IDENTITY_MISMATCH'
+    )
+    fs.writeFileSync(path.join(recDir, 'server.seed'), origRecSeed, { mode: 0o600 })
+
+    // 4b. Broken symlink in recovery copy (fs.existsSync would return false and delete live file!) -> fails closed with SYMLINK!
+    fs.unlinkSync(path.join(recDir, 'allow.txt'))
+    fs.symlinkSync(path.join(tmp, 'does-not-exist-target'), path.join(recDir, 'allow.txt'))
+    assert.equal(fs.existsSync(path.join(recDir, 'allow.txt')), false, 'fixture must be a broken symlink')
+    const liveAllowBefore = fs.readFileSync(path.join(stateA, 'allow.txt'))
+    assert.throws(
+      () => rollbackStateRestore(stateA),
+      err => err instanceof SafeFsError && err.code === 'SYMLINK'
+    )
+    assert.deepEqual(fs.readFileSync(path.join(stateA, 'allow.txt')), liveAllowBefore, 'broken recovery symlink must NOT delete live allow.txt')
+    fs.unlinkSync(path.join(recDir, 'allow.txt'))
+    fs.writeFileSync(path.join(recDir, 'allow.txt'), origRecAllow, { mode: 0o600 })
+
+    // 4c. Tampered allow.txt content in recovery copy -> fails closed (RECOVERY_CORRUPT)!
+    fs.writeFileSync(path.join(recDir, 'allow.txt'), '# tampered\n', { mode: 0o600 })
+    assert.throws(
+      () => rollbackStateRestore(stateA),
+      err => err instanceof SafeFsError && err.code === 'RECOVERY_CORRUPT'
+    )
+    fs.writeFileSync(path.join(recDir, 'allow.txt'), origRecAllow, { mode: 0o600 })
+
+    // 5. Docker container journal log rate-limiting: at most 1 log line per interval across restarts!
+    const rLog1 = spawnSync(process.execPath, [serverMjs, '--state', stateA, '--bootstrap', '127.0.0.1:49800'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: cleanTestEnv({ HERMES_P2P_CONTAINER: '1', P2P_JOURNAL_LOG_INTERVAL_MS: '200' })
+    })
+    assert.equal(rLog1.status, RESTORE_JOURNAL_EXIT_CODE)
+    assert.match(rLog1.stderr, /interrupted restore/)
+    const rLog2 = spawnSync(process.execPath, [serverMjs, '--state', stateA, '--bootstrap', '127.0.0.1:49800'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: cleanTestEnv({ HERMES_P2P_CONTAINER: '1', P2P_JOURNAL_LOG_INTERVAL_MS: '60000' })
+    })
+    assert.equal(rLog2.status, RESTORE_JOURNAL_EXIT_CODE)
+    assert.equal(rLog2.stderr.trim(), '', 'repeat container restart within 60s must rate-limit stderr log')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    const rLog3 = spawnSync(process.execPath, [serverMjs, '--state', stateA, '--bootstrap', '127.0.0.1:49800'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      env: cleanTestEnv({ HERMES_P2P_CONTAINER: '1', P2P_JOURNAL_LOG_INTERVAL_MS: '200' })
+    })
+    assert.equal(rLog3.status, RESTORE_JOURNAL_EXIT_CODE)
+    assert.match(rLog3.stderr, /interrupted restore/, 'log line must resume after interval elapses')
+
+    // 6. Stale `.tmp.restore.*` & `.tmp.backup.*` sweep without following symlinks!
+    const staleRestore = path.join(stateA, '.tmp.restore.stale999')
+    fs.mkdirSync(path.join(staleRestore, 'extracted'), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(staleRestore, 'input.tar'), 'SECRET_ARCHIVE_BYTES', { mode: 0o600 })
+    fs.writeFileSync(path.join(staleRestore, 'extracted', 'server.seed'), 'a'.repeat(64) + '\n', { mode: 0o600 })
+    const staleBackup = path.join(stateA, '.tmp.backup.stale999')
+    fs.mkdirSync(staleBackup, { mode: 0o700 })
+    fs.writeFileSync(path.join(staleBackup, 'server.seed'), 'b'.repeat(64) + '\n', { mode: 0o600 })
+    const outsideKeep = path.join(tmp, 'outside-do-not-delete')
+    fs.mkdirSync(outsideKeep, { mode: 0o700 })
+    fs.writeFileSync(path.join(outsideKeep, 'keep.txt'), 'safe\n')
+    fs.symlinkSync(outsideKeep, path.join(stateA, '.tmp.restore.symlinked'))
 
     // 7. Root wrapper MUST NOT restart systemd unit when restore fails leaving .restore.journal!
     const cfgDir = path.join(tmp, 'etc')
@@ -1046,10 +1203,15 @@ process.exit(0)
     assert.match(rNoRestart.stderr, /NOT restarting/)
     assert.ok(!fs.readFileSync(sysLog, 'utf8').includes('"start"'), 'must NEVER restart unit while .restore.journal exists')
 
+    // 8. Roll-forward with matching bkB completes cleanly to Identity B, clears journal + log marker, and sweeps stale temps!
     const rFwd = runCli(['--state', stateA, 'restore', bkB, '--force', '--json'])
     assert.equal(rFwd.status, 0, rFwd.stderr)
     assert.equal(JSON.parse(rFwd.stdout).public_key, pubB)
     assert.equal(inspectRestoreJournal(stateA).exists, false)
+    assert.equal(fs.existsSync(path.join(stateA, RESTORE_JOURNAL_LOG_MARKER)), false, 'journal log marker must be cleaned up on clear')
+    assert.equal(fs.existsSync(staleRestore), false, 'stale .tmp.restore.* must be swept')
+    assert.equal(fs.existsSync(staleBackup), false, 'stale .tmp.backup.* must be swept')
+    assert.equal(fs.readFileSync(path.join(outsideKeep, 'keep.txt'), 'utf8'), 'safe\n', 'symlinked .tmp.restore.* must NEVER delete outside dir')
     const effB = readEffectiveDevices(stateA)
     assert.equal(effB.ok, true)
     assert.ok(effB.keys.has(devB1) && effB.keys.has(devB2))
@@ -1059,57 +1221,119 @@ process.exit(0)
   }
 })
 
-test('quiescence fails closed: stale-timestamp live sidecar, missing-status running sidecar, corrupt status, unknown systemctl state, root backup symlink escape, and invite-revoke nlink>=3', () => {
+test('authoritative runtime-lock quiescence: real server.mjs (relative --state & pid:1 Docker status.json), reverse lock exclusion, flock errors fail closed, systemd checks, backup parent symlink, invite-revoke nlink>=3', async () => {
   const tmp = mkTempDir('p2p-quiesce-edge-')
+  let srvProc = null
   try {
-    const stateDir = path.join(tmp, 'state')
+    const stateDir = path.join(tmp, 'rel-state')
     const { publicKey } = createOrReadKey(stateDir)
     const dev1 = '11'.repeat(32)
     pairDevice(stateDir, dev1, 'd1')
+    const bkInitial = path.join(tmp, 'init-bk.tar')
+    createStateBackup(stateDir, bkInitial)
 
-    // 1. Fake /proc with a LIVE process (parent PID is guaranteed alive) running `server.mjs --state <stateDir>`
-    const livePid = process.ppid > 1 ? process.ppid : process.pid
-    const fakeProc = path.join(tmp, 'proc')
-    fs.mkdirSync(path.join(fakeProc, String(livePid)), { recursive: true })
-    fs.writeFileSync(
-      path.join(fakeProc, String(livePid), 'cmdline'),
-      `/usr/local/bin/node\0/opt/hermes-p2p/src/server.mjs\0--state\0${stateDir}\0`
+    // 1. Launch a REAL src/server.mjs with a RELATIVE `--state ./rel-state`
+    //    and wait until it holds `.server.lock` (even if status.json is removed!).
+    const serverMjs = path.join(REPO, 'src', 'server.mjs')
+    srvProc = spawn(process.execPath, [serverMjs, '--state', './rel-state', '--bootstrap', '127.0.0.1:1'], {
+      cwd: tmp,
+      env: cleanTestEnv({ P2P_HOST: '127.0.0.1' }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+
+    // Wait for status.json to appear (proving server acquired .server.lock and initialized)
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline && !fs.existsSync(path.join(stateDir, 'status.json'))) {
+      if (srvProc.exitCode !== null) throw new Error(`server.mjs exited unexpectedly: ${srvProc.exitCode}`)
+      await new Promise(r => setTimeout(r, 50))
+    }
+    assert.ok(fs.existsSync(path.join(stateDir, SERVER_RUNTIME_LOCK_NAME)), 'server.mjs must create and lock .server.lock')
+
+    // 1a. Live server with status.json DELETED MUST STILL BLOCK backup & restore (authoritative runtime lock)!
+    try { fs.unlinkSync(path.join(stateDir, 'status.json')) } catch {}
+    assert.throws(
+      () => createStateBackupBuffer(stateDir),
+      err => err instanceof LockError && err.code === 'SIDECAR_RUNNING'
+    )
+    assert.throws(
+      () => restoreStateBackup(stateDir, bkInitial, { force: true }),
+      err => err instanceof LockError && err.code === 'SIDECAR_RUNNING'
     )
 
-    // 1a. Live sidecar with STALE timestamp (2 hours old!) MUST STILL BLOCK backup!
+    // 1b. Stop real server.mjs, then write a REALISTIC Docker container `status.json` with `pid: 1`!
+    srvProc.kill('SIGTERM')
+    await new Promise(resolve => srvProc.once('exit', resolve))
+    srvProc = null
+
     fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify({
       version: 1,
-      ts: new Date(Date.now() - 7200 * 1000).toISOString(),
-      pid: livePid
-    }), { mode: 0o600 })
-    assert.throws(
-      () => createStateBackupBuffer(stateDir, { procRoot: fakeProc }),
-      /still running|currently running/
-    )
+      ts: new Date().toISOString(),
+      pid: 1,
+      public_key: publicKey,
+      dht: 'ok',
+      announced: true,
+      tickets: 'ok',
+      api_port: 8642,
+      paired: 1,
+      connections: 0,
+      last_error: null
+    }, null, 2) + '\n', { mode: 0o600 })
 
-    // 1b. Live sidecar with MISSING status.json MUST STILL BLOCK backup via /proc scan!
-    fs.unlinkSync(path.join(stateDir, 'status.json'))
-    assert.throws(
-      () => createStateBackupBuffer(stateDir, { procRoot: fakeProc }),
-      /currently running/
-    )
+    // Stopped server with realistic Docker `pid: 1` status.json -> backup, restore, AND rollback MUST SUCCEED!
+    const bkPid1 = createStateBackupBuffer(stateDir)
+    assert.equal(bkPid1.public_key, publicKey)
+    bkPid1.tarBuffer.fill(0)
+    const rsPid1 = restoreStateBackup(stateDir, bkInitial, { force: true })
+    assert.equal(rsPid1.public_key, publicKey)
 
-    // 1c. Corrupt or missing-pid status.json MUST FAIL CLOSED!
-    const emptyProc = path.join(tmp, 'empty-proc')
-    fs.mkdirSync(emptyProc, { recursive: true })
-    fs.writeFileSync(path.join(stateDir, 'status.json'), '{not-valid-json', { mode: 0o600 })
-    assert.throws(
-      () => createStateBackupBuffer(stateDir, { procRoot: emptyProc }),
-      /status\.json is invalid/
-    )
-    fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify({ version: 1, ts: new Date().toISOString() }), { mode: 0o600 })
-    assert.throws(
-      () => createStateBackupBuffer(stateDir, { procRoot: emptyProc }),
-      /missing a valid pid/
-    )
-    fs.unlinkSync(path.join(stateDir, 'status.json'))
+    // Also verify `restore --rollback` succeeds when status.json has `pid: 1`!
+    assert.throws(() => {
+      restoreStateBackup(stateDir, bkInitial, {
+        force: true,
+        onStage: (st) => { if (st === 'after_journal') throw new Error('stop for pid1 rollback') }
+      })
+    }, /stop for pid1 rollback/)
+    fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify({ version: 1, ts: new Date().toISOString(), pid: 1 }), { mode: 0o600 })
+    const rbPid1 = rollbackStateRestore(stateDir)
+    assert.equal(rbPid1.rolled_back, true)
+    assert.equal(rbPid1.public_key, publicKey)
 
-    // 2. Root wrapper systemctl is-active returning unknown/error MUST FAIL CLOSED (never treat as inactive!)
+    // 1c. Reverse exclusion: while backup/restore holds LOCK_EX on .server.lock, server.mjs refuses to start!
+    const qLock = acquireServerQuiescenceLock(stateDir)
+    try {
+      const rSrvBlocked = spawnSync(process.execPath, [serverMjs, '--state', stateDir, '--bootstrap', '127.0.0.1:1'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env: cleanTestEnv({ P2P_HOST: '127.0.0.1' })
+      })
+      assert.equal(rSrvBlocked.status, 1, 'server.mjs must refuse startup while backup/restore holds .server.lock')
+      assert.match(rSrvBlocked.stderr, /runtime lock/)
+    } finally {
+      qLock.release()
+    }
+
+    // 1d. Fail-closed on ANY lock uncertainty/error (missing flock, non-1 error exit, symlinked .server.lock)!
+    assert.throws(
+      () => createStateBackupBuffer(stateDir, { lockOpts: { flockBin: path.join(tmp, 'no-such-flock') } }),
+      err => err instanceof LockError && err.code === 'FLOCK_MISSING'
+    )
+    const badFlock = path.join(tmp, 'bad-flock')
+    fs.writeFileSync(badFlock, '#!/bin/sh\nexit 2\n', { mode: 0o755 })
+    fs.chmodSync(badFlock, 0o755)
+    assert.throws(
+      () => createStateBackupBuffer(stateDir, { lockOpts: { flockBin: badFlock } }),
+      err => err instanceof LockError
+    )
+    const lockPath = path.join(stateDir, SERVER_RUNTIME_LOCK_NAME)
+    fs.unlinkSync(lockPath)
+    fs.symlinkSync(path.join(tmp, 'outside-lock'), lockPath)
+    assert.throws(
+      () => createStateBackupBuffer(stateDir),
+      err => err instanceof SafeFsError && err.code === 'NOT_REGULAR'
+    )
+    fs.unlinkSync(lockPath)
+
+    // 2. systemd mode quiescence: BOTH root wrapper AND non-root CLI fail closed on active or unknown `systemctl is-active`!
     const cfgDir = path.join(tmp, 'etc')
     const stubBin = path.join(tmp, 'stub-bin')
     fs.mkdirSync(cfgDir, { mode: 0o755 })
@@ -1126,8 +1350,15 @@ test('quiescence fails closed: stale-timestamp live sidecar, missing-status runn
       HERMES_P2P_TEST_FORCE_ROOT: '1',
       HERMES_P2P_RUNUSER_BIN: stubRunuser
     })
-    assert.equal(rUnknownSys.status, 1, 'unknown systemctl is-active state must fail closed')
+    assert.equal(rUnknownSys.status, 1, 'root unknown systemctl is-active state must fail closed')
     assert.match(rUnknownSys.stderr, /cannot verify .* is stopped/)
+
+    // Non-root systemd mode (without --state) also queries systemctl is-active and fails closed on unknown/active!
+    const rNonRootUnknown = runCli(['--instance', 'prod', '--config-dir', cfgDir, 'backup', path.join(tmp, 'out2.tar')], {
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`
+    })
+    assert.equal(rNonRootUnknown.status, 1, 'non-root unknown systemctl is-active state must fail closed')
+    assert.match(rNonRootUnknown.stderr, /cannot verify .* is stopped/)
 
     // 3. Symlinked parent directory pointing into stateDir/redeemed MUST be refused on backup!
     const redDir = path.join(stateDir, 'redeemed')
@@ -1135,7 +1366,7 @@ test('quiescence fails closed: stale-timestamp live sidecar, missing-status runn
     const evilLink = path.join(tmp, 'link-to-redeemed')
     fs.symlinkSync(redDir, evilLink)
     assert.throws(
-      () => createStateBackup(stateDir, path.join(evilLink, 'drop.tar'), { procRoot: emptyProc }),
+      () => createStateBackup(stateDir, path.join(evilLink, 'drop.tar')),
       err => err instanceof SafeFsError && (err.code === 'SYMLINK' || err.code === 'NOT_DIR' || err.code === 'UNSAFE_PATH')
     )
     assert.deepEqual(fs.readdirSync(redDir), [])
@@ -1157,6 +1388,9 @@ test('quiescence fails closed: stale-timestamp live sidecar, missing-status runn
     assert.ok(fs.readFileSync(path.join(stateDir, 'revoked.txt'), 'utf8').includes(devRed))
     assert.equal(inspectSeed(stateDir).public_key, publicKey)
   } finally {
+    if (srvProc && srvProc.exitCode === null) {
+      try { srvProc.kill('SIGKILL') } catch {}
+    }
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

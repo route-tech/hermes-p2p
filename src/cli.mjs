@@ -366,6 +366,24 @@ function parseSudoOwner (realEuid) {
   return { uid: null, gid: null }
 }
 
+function assertSystemdUnitInactive (instName, cfg, realEuid) {
+  if (!cfg || cfg.MODE !== 'systemd') return
+  const systemctl = resolveSystemctlBin(realEuid)
+  const unit = `hermes-p2p@${instName}.service`
+  const st = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  if (st.error) {
+    throw new Error(`cannot verify ${unit} is stopped via ${systemctl} (${st.error.code || st.error.message}); aborting backup/restore`)
+  }
+  const state = (st.stdout || '').trim()
+  if ((state === 'inactive' || state === 'failed') && (st.status === 3 || st.status === 0)) {
+    return
+  }
+  if (state === 'active' || state === 'activating' || state === 'reloading' || state === 'deactivating') {
+    throw new Error(`${unit} is ${state}; stop it before backup/restore (or run via sudo to quiesce automatically)`)
+  }
+  throw new Error(`cannot verify ${unit} is stopped (systemctl is-active exited ${st.status}, state=${JSON.stringify(state || 'empty')}); aborting backup/restore`)
+}
+
 function quiesceSystemdUnit (instName, cfg, realEuid) {
   if (!cfg || cfg.MODE !== 'systemd') return null
   const systemctl = resolveSystemctlBin(realEuid)
@@ -452,8 +470,7 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
   const quiesced = quiesceSystemdUnit(instName, cfg, realEuid)
   let exitCode = 1
   try {
-    const childArgs = ['--instance', instName, '--config-dir', opts.configDir]
-    if (opts.state) childArgs.push('--state', opts.state)
+    const childArgs = ['--instance', instName, '--config-dir', opts.configDir, '--state', stateCheckDir]
 
     if (isBackup) {
       childArgs.push('backup', '--stdout')
@@ -564,6 +581,7 @@ function parseWaitSecs (raw, fallback = 5.0) {
 async function cmdRootDoctor (opts, { realEuid, requireRootConfig, instName, scriptPath }) {
   const {
     checkHostInstall,
+    execBounded,
     formatDoctorHuman,
     inspectHermesHomeHost,
     mergeDoctorReports
@@ -582,18 +600,7 @@ async function cmdRootDoctor (opts, { realEuid, requireRootConfig, instName, scr
   }
   const execFn = (cmd, argv) => {
     const bin = cmd === 'systemctl' ? systemctlBin : cmd
-    const r = spawnSync(bin, argv, {
-      encoding: 'utf8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: cleanChildEnv
-    })
-    return {
-      status: r.status ?? 1,
-      stdout: r.stdout || '',
-      stderr: r.stderr || '',
-      error: r.error ? (r.error.code || r.error.message) : null
-    }
+    return execBounded(bin, argv, { timeoutMs: 5000, env: cleanChildEnv })
   }
 
   const hostCheck = checkHostInstall({
@@ -1200,6 +1207,9 @@ export async function main (argv = process.argv.slice(2)) {
         return await cmdDoctor(opts, ctx)
 
       case 'backup': {
+        if (!ctx.explicitState && ctx.instanceCfg && ctx.instanceCfg.MODE === 'systemd') {
+          assertSystemdUnitInactive(ctx.instanceName, ctx.instanceCfg, realEuid)
+        }
         const toStdout = Boolean(opts.cmdFlags.stdout) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-')
         if (toStdout) {
           if (opts.cmdArgs.length > 1) throw new UsageError('usage: hermes-p2p backup <archive.tar|->')
@@ -1231,6 +1241,9 @@ export async function main (argv = process.argv.slice(2)) {
       }
 
       case 'restore': {
+        if (!ctx.explicitState && ctx.instanceCfg && ctx.instanceCfg.MODE === 'systemd') {
+          assertSystemdUnitInactive(ctx.instanceName, ctx.instanceCfg, realEuid)
+        }
         if (opts.cmdFlags.rollback) {
           if (opts.cmdArgs.length > 0 || opts.cmdFlags.stdin) {
             throw new UsageError('usage: hermes-p2p restore --rollback')

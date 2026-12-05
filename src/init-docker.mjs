@@ -26,6 +26,7 @@ const ALLOWED_STATE_EXACT = new Set([
   'revoked.txt',
   'status.json',
   '.allow.lock',
+  '.server.lock',
   '.restore.journal',
   'invites',
   'redeemed',

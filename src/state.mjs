@@ -1135,7 +1135,108 @@ export function withAllowLock (stateDir, fn, opts = {}) {
 // ---------- Seed inspection & creation (O_EXCL, never regenerates) ----------
 
 export const RESTORE_JOURNAL_NAME = '.restore.journal'
+export const RESTORE_JOURNAL_LOG_MARKER = '.tmp.restore-journal.log'
+export const RESTORE_JOURNAL_EXIT_CODE = 78
+export const SERVER_RUNTIME_LOCK_NAME = '.server.lock'
 const RECOVERY_DIR_BASENAME_RE = /^\.recovery\.[A-Za-z0-9._-]+$/
+const RECOVERY_META_NAME = '.recovery.json'
+
+function lstatNoSymlinkOrNull (filePath, expectedKind, { label = path.basename(filePath), expectedUid = currentUid() } = {}) {
+  let st
+  try {
+    st = fs.lstatSync(filePath)
+  } catch (e) {
+    if (e.code === 'ENOENT') return null
+    throw new SafeFsError(`cannot inspect ${label}: ${e.code || e.message}`, 'UNSAFE_PATH')
+  }
+  if (st.isSymbolicLink()) {
+    throw new SafeFsError(`${label} must not be a symlink`, 'SYMLINK')
+  }
+  if (expectedKind === 'file' && !st.isFile()) {
+    throw new SafeFsError(`${label} is not a regular file`, 'NOT_REGULAR')
+  }
+  if (expectedKind === 'dir' && !st.isDirectory()) {
+    throw new SafeFsError(`${label} is not a real directory`, 'NOT_DIR')
+  }
+  if (expectedUid !== null && st.uid !== expectedUid) {
+    throw new SafeFsError(`${label} has unexpected owner uid ${st.uid}`, 'BAD_OWNER')
+  }
+  return st
+}
+
+export function acquireServerQuiescenceLock (stateDir, { flockBin = undefined, expectedUid = currentUid(), forbiddenHomes = [] } = {}) {
+  const resolvedFlockBin = flockBin !== undefined
+    ? flockBin
+    : (allowTestHooks() && process.env.HERMES_P2P_FLOCK_BIN ? process.env.HERMES_P2P_FLOCK_BIN : '/usr/bin/flock')
+  const { abs } = validateExistingStateDir(stateDir, { expectedUid, forbiddenHomes })
+  const lockPath = path.join(abs, SERVER_RUNTIME_LOCK_NAME)
+
+  let fd
+  try {
+    fd = fs.openSync(lockPath, fs.constants.O_RDWR | fs.constants.O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+  } catch (e) {
+    if (e.code === 'ELOOP' || e.code === 'EISDIR' || e.code === 'ENXIO' || e.code === 'EOPNOTSUPP') {
+      throw new SafeFsError(`${SERVER_RUNTIME_LOCK_NAME} is not a regular file`, 'NOT_REGULAR')
+    }
+    throw new LockError(`cannot verify key-holder sidecar is stopped (failed to open ${SERVER_RUNTIME_LOCK_NAME}: ${e.code || e.message})`, 'LOCK_ERROR')
+  }
+
+  try {
+    const st = fs.fstatSync(fd)
+    if (!st.isFile()) {
+      throw new SafeFsError(`${SERVER_RUNTIME_LOCK_NAME} is not a regular file`, 'NOT_REGULAR')
+    }
+    if (expectedUid !== null && st.uid !== expectedUid) {
+      throw new SafeFsError(`${SERVER_RUNTIME_LOCK_NAME} has unexpected owner uid ${st.uid}`, 'BAD_OWNER')
+    }
+    if (st.nlink > 1) {
+      throw new SafeFsError(`${SERVER_RUNTIME_LOCK_NAME} is hard-linked (nlink=${st.nlink})`, 'HARDLINK')
+    }
+    fs.fchmodSync(fd, 0o600)
+
+    const r = spawnSync(resolvedFlockBin, ['-x', '-n', '3'], {
+      stdio: ['ignore', 'ignore', 'pipe', fd],
+      encoding: 'utf8'
+    })
+    if (r.error) {
+      throw new LockError(`cannot verify key-holder sidecar is stopped (failed to execute ${resolvedFlockBin}: ${r.error.code || r.error.message})`, 'FLOCK_MISSING')
+    }
+    if (r.signal) {
+      throw new LockError(`cannot verify key-holder sidecar is stopped (${resolvedFlockBin} terminated by ${r.signal})`, 'LOCK_ERROR')
+    }
+    if (r.status === 1) {
+      throw new LockError(
+        `key-holder sidecar is currently running (runtime lock ${SERVER_RUNTIME_LOCK_NAME} is held); stop it before backup/restore (or run via sudo/host shim to quiesce)`,
+        'SIDECAR_RUNNING'
+      )
+    }
+    if (r.status !== 0) {
+      throw new LockError(`cannot verify key-holder sidecar is stopped (${resolvedFlockBin} exited ${r.status})`, 'LOCK_ERROR')
+    }
+  } catch (e) {
+    try { fs.closeSync(fd) } catch {}
+    throw e
+  }
+
+  let released = false
+  return {
+    fd,
+    release () {
+      if (released) return
+      released = true
+      try { fs.closeSync(fd) } catch {}
+    }
+  }
+}
+
+export function withServerQuiescenceLock (stateDir, fn, opts = {}) {
+  const lock = acquireServerQuiescenceLock(stateDir, opts)
+  try {
+    return fn()
+  } finally {
+    lock.release()
+  }
+}
 
 export function inspectRestoreJournal (stateDir, { expectedUid = currentUid() } = {}) {
   const abs = path.resolve(stateDir)
@@ -1159,8 +1260,27 @@ export function inspectRestoreJournal (stateDir, { expectedUid = currentUid() } 
     if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.version !== 1 || doc.op !== 'restore') {
       return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} is corrupt or unsupported` }
     }
-    if (doc.recovery_dir !== null && (typeof doc.recovery_dir !== 'string' || !RECOVERY_DIR_BASENAME_RE.test(doc.recovery_dir))) {
-      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} has invalid recovery_dir` }
+    if (typeof doc.target_public_key !== 'string' || !HEX64_LOWER_RE.test(doc.target_public_key)) {
+      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} is missing a valid target_public_key` }
+    }
+    if (doc.previous_public_key !== null && (typeof doc.previous_public_key !== 'string' || !HEX64_LOWER_RE.test(doc.previous_public_key))) {
+      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} has invalid previous_public_key` }
+    }
+    const expectedSame = Boolean(doc.previous_public_key && doc.previous_public_key === doc.target_public_key)
+    if (typeof doc.same_identity !== 'boolean' || doc.same_identity !== expectedSame) {
+      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} has inconsistent same_identity binding` }
+    }
+    if (doc.recovery_dir === null) {
+      if (doc.previous_public_key !== null || doc.recovery_meta_sha256 !== null) {
+        return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} is missing recovery_dir for prior identity` }
+      }
+    } else {
+      if (typeof doc.recovery_dir !== 'string' || !RECOVERY_DIR_BASENAME_RE.test(doc.recovery_dir)) {
+        return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} has invalid recovery_dir` }
+      }
+      if (typeof doc.recovery_meta_sha256 !== 'string' || !HEX64_LOWER_RE.test(doc.recovery_meta_sha256)) {
+        return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} is missing valid recovery_meta_sha256` }
+      }
     }
     return { exists: true, valid: true, path: journalPath, journal: doc, error: null }
   } catch (e) {
@@ -2747,7 +2867,9 @@ function writeNewFileSafe (dirPath, filename, dataBuf, mode = 0o600) {
 function copyRegularFileSafe (srcPath, dstDir, dstName, { expectedUid = currentUid(), maxBytes = MAX_ALLOW_BYTES, maxNlink = 1, zeroAfter = false } = {}) {
   const { data } = openRegularReadSafe(srcPath, { label: dstName, expectedUid, maxBytes, maxNlink })
   try {
+    const sha256 = crypto.createHash('sha256').update(data).digest('hex')
     writeNewFileSafe(dstDir, dstName, data, 0o600)
+    return { sha256 }
   } finally {
     if (zeroAfter) data.fill(0)
   }
@@ -2761,198 +2883,161 @@ function resolveRealOrLexical (p) {
   }
 }
 
-function scanProcForRunningSidecar (abs, procRoot) {
-  let entries
+export function assertSidecarNotRunning (abs, { expectedUid = currentUid(), forbiddenHomes = [], lockOpts = {} } = {}) {
+  const lock = acquireServerQuiescenceLock(abs, { expectedUid, forbiddenHomes, ...lockOpts })
+  lock.release()
+}
+
+const STALE_STAGE_DIR_PREFIXES = [
+  '.tmp.backup.',
+  '.tmp.restore.',
+  '.tmp.redeemed-old.',
+  '.tmp.redeemed-new.',
+  '.tmp.rollback-red-old.',
+  '.tmp.rollback-red-new.'
+]
+
+function wipeRegularFileBestEffort (filePath) {
+  let fd
   try {
-    entries = fs.readdirSync(procRoot)
-  } catch {
-    return
-  }
-  const realAbs = resolveRealOrLexical(abs)
-  for (const name of entries) {
-    if (!/^[0-9]+$/.test(name)) continue
-    const pid = Number(name)
-    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue
-    let cmdRaw
-    try {
-      cmdRaw = fs.readFileSync(path.join(procRoot, name, 'cmdline'), 'utf8')
-    } catch {
-      continue
+    const st = fs.lstatSync(filePath)
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_BACKUP_ARCHIVE_BYTES) return
+    fd = fs.openSync(filePath, fs.constants.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+    const fst = fs.fstatSync(fd)
+    if (!fst.isFile() || fst.size !== st.size) return
+    const zeros = Buffer.alloc(Math.min(65536, fst.size))
+    let rem = fst.size
+    let pos = 0
+    while (rem > 0) {
+      const chunk = rem >= zeros.length ? zeros : zeros.subarray(0, rem)
+      const n = fs.writeSync(fd, chunk, 0, chunk.length, pos)
+      if (n <= 0) break
+      pos += n
+      rem -= n
     }
-    if (!cmdRaw.includes('server.mjs')) continue
-    const argv = cmdRaw.split('\0').filter(Boolean)
-    let targetState = null
-    for (let i = 0; i < argv.length; i++) {
-      if (argv[i] === '--state' && i + 1 < argv.length) {
-        targetState = argv[i + 1]
-        break
-      }
-      if (argv[i].startsWith('--state=')) {
-        targetState = argv[i].slice('--state='.length)
-        break
-      }
-    }
-    if (!targetState) {
-      try {
-        const envRaw = fs.readFileSync(path.join(procRoot, name, 'environ'), 'utf8')
-        for (const kv of envRaw.split('\0')) {
-          if (kv.startsWith('HERMES_P2P_STATE=')) {
-            targetState = kv.slice('HERMES_P2P_STATE='.length)
-            break
-          }
-        }
-      } catch {}
-    }
-    if (targetState) {
-      const normTarget = resolveRealOrLexical(targetState)
-      if (normTarget === realAbs || path.resolve(targetState) === abs) {
-        throw new Error(`key-holder sidecar (pid ${pid}) is currently running against ${abs}; stop it before backup/restore (or run via sudo/host shim to quiesce)`)
-      }
+    try { fs.fsyncSync(fd) } catch {}
+  } catch {} finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch {}
     }
   }
 }
 
-export function assertSidecarNotRunning (abs, { expectedUid = currentUid(), procRoot = '/proc' } = {}) {
-  const { state, doc } = readStatusJson(abs, { expectedUid })
-  if (state !== 'missing') {
-    if (state !== 'ok' || !doc) {
-      throw new Error(`cannot verify key-holder sidecar is stopped: status.json is ${state}; stop the sidecar and inspect ${path.join(abs, 'status.json')}`)
+function secureRemoveStageDir (dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath)
+    if (st.isSymbolicLink() || !st.isDirectory()) return
+    for (const rel of ['server.seed', 'input.tar', path.join('extracted', 'server.seed')]) {
+      wipeRegularFileBestEffort(path.join(dirPath, rel))
     }
-    if (!Number.isInteger(doc.pid) || doc.pid <= 1) {
-      throw new Error('cannot verify key-holder sidecar is stopped: status.json is missing a valid pid')
-    }
-    if (doc.pid !== process.pid) {
-      let pidAlive = false
-      let epermAlive = false
-      try {
-        process.kill(doc.pid, 0)
-        pidAlive = true
-      } catch (e) {
-        if (e.code === 'EPERM') {
-          pidAlive = true
-          epermAlive = true
-        } else if (e.code !== 'ESRCH') {
-          throw new Error(`cannot verify whether key-holder pid ${doc.pid} is stopped (${e.code || e.message})`)
-        }
-      }
-      if (pidAlive) {
-        let cmdline = null
-        try {
-          cmdline = fs.readFileSync(path.join(procRoot, String(doc.pid), 'cmdline'), 'utf8')
-        } catch (e) {
-          if (e.code === 'ENOENT') {
-            // Process may have just exited; re-verify with kill(0) before accepting.
-            try {
-              process.kill(doc.pid, 0)
-              throw new Error(`cannot verify whether live pid ${doc.pid} is the key-holder sidecar (${procRoot}/${doc.pid}/cmdline missing)`)
-            } catch (e2) {
-              if (e2.code !== 'ESRCH') throw e2
-              pidAlive = false
-            }
-          } else {
-            throw new Error(`cannot verify whether live pid ${doc.pid} is the key-holder sidecar (${e.code || e.message}; eperm=${epermAlive})`)
-          }
-        }
-        if (pidAlive) {
-          if (!cmdline || cmdline.includes('server.mjs')) {
-            throw new Error(`key-holder sidecar (pid ${doc.pid}) is still running; stop it before backup/restore (or run via sudo/host shim to quiesce)`)
-          }
-        }
-      }
-    }
-  }
-  scanProcForRunningSidecar(abs, procRoot)
+    fs.rmSync(dirPath, { recursive: true, force: true })
+  } catch {}
 }
 
-function cleanupStaleBackupTemps (abs) {
+function cleanupStaleStageTemps (abs, { expectedUid = currentUid(), excludeName = null } = {}) {
   try {
     for (const name of fs.readdirSync(abs)) {
-      if (!name.startsWith('.tmp.backup.')) continue
+      if (excludeName && name === excludeName) continue
       const p = path.join(abs, name)
-      try {
-        const st = fs.lstatSync(p)
-        if (!st.isSymbolicLink() && st.isDirectory()) {
-          fs.rmSync(p, { recursive: true, force: true })
-        }
-      } catch {}
+      if (STALE_STAGE_DIR_PREFIXES.some(pref => name.startsWith(pref))) {
+        try {
+          const st = fs.lstatSync(p)
+          if (!st.isSymbolicLink() && st.isDirectory() && (expectedUid === null || st.uid === expectedUid)) {
+            secureRemoveStageDir(p)
+          }
+        } catch {}
+        continue
+      }
+      if (name.startsWith('.tmp.restore-journal.log.')) {
+        try {
+          const st = fs.lstatSync(p)
+          if (!st.isSymbolicLink() && st.isFile() && (expectedUid === null || st.uid === expectedUid)) {
+            fs.unlinkSync(p)
+          }
+        } catch {}
+      }
     }
   } catch {}
 }
 
-export function createStateBackupBuffer (stateDir, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true, procRoot = '/proc' } = {}) {
+export function createStateBackupBuffer (stateDir, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true } = {}) {
   const { abs } = validateExistingStateDir(stateDir, { expectedUid, requireMode0700: true, forbiddenHomes })
 
   return withAllowLock(abs, () => {
-    assertNoRestoreJournal(abs)
-    if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid, procRoot })
-    cleanupStaleBackupTemps(abs)
+    const runBody = () => {
+      assertNoRestoreJournal(abs)
+      cleanupStaleStageTemps(abs, { expectedUid })
 
-    const seed = inspectSeed(abs, { expectedUid })
-    if (seed.state !== 'ok') throw new Error(`cannot backup state: ${seed.error}`)
-    const al = readAllowlist(abs, { expectedUid })
-    if (al.state !== 'ok') throw new Error(`cannot backup state: allow.txt is ${al.state}`)
-    const red = readRedeemed(abs, { serverPk: seed.public_key, expectedUid, recover: true })
-    if (!red.ok) throw new Error(`cannot backup state: redeemed/ is ${red.error}`)
-    const rev = readRevoked(abs, { expectedUid })
-    if (!rev.ok) throw new Error(`cannot backup state: revoked.txt is ${rev.error}`)
+      const seed = inspectSeed(abs, { expectedUid })
+      if (seed.state !== 'ok') throw new Error(`cannot backup state: ${seed.error}`)
+      const al = readAllowlist(abs, { expectedUid })
+      if (al.state !== 'ok') throw new Error(`cannot backup state: allow.txt is ${al.state}`)
+      const red = readRedeemed(abs, { serverPk: seed.public_key, expectedUid, recover: true })
+      if (!red.ok) throw new Error(`cannot backup state: redeemed/ is ${red.error}`)
+      const rev = readRevoked(abs, { expectedUid })
+      if (!rev.ok) throw new Error(`cannot backup state: revoked.txt is ${rev.error}`)
 
-    // Stage inside stateDir (0700 owned by key holder) so backup works even when parent dir
-    // is root-owned 0711 (/var/lib/hermes-p2p) or read-only rootfs (/).
-    const stageDir = fs.mkdtempSync(path.join(abs, '.tmp.backup.'))
-    fs.chmodSync(stageDir, 0o700)
-    try {
-      const files = ['server.seed', 'allow.txt']
-      copyRegularFileSafe(path.join(abs, 'server.seed'), stageDir, 'server.seed', { expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1, zeroAfter: true })
-      copyRegularFileSafe(path.join(abs, 'allow.txt'), stageDir, 'allow.txt', { expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
-      if (rev.state === 'ok') {
-        copyRegularFileSafe(path.join(abs, 'revoked.txt'), stageDir, 'revoked.txt', { expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
-        files.push('revoked.txt')
-      }
-      if (red.state === 'ok' && red.entries.length > 0) {
-        const stageRed = path.join(stageDir, 'redeemed')
-        fs.mkdirSync(stageRed, { mode: 0o700 })
-        fs.chmodSync(stageRed, 0o700)
-        for (const rec of red.entries) {
-          const rf = `${rec.id}.json`
-          copyRegularFileSafe(path.join(abs, 'redeemed', rf), stageRed, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 2 })
-          files.push(`redeemed/${rf}`)
+      // Stage inside stateDir (0700 owned by key holder) so backup works even when parent dir
+      // is root-owned 0711 (/var/lib/hermes-p2p) or read-only rootfs (/).
+      const stageDir = fs.mkdtempSync(path.join(abs, '.tmp.backup.'))
+      fs.chmodSync(stageDir, 0o700)
+      try {
+        const files = ['server.seed', 'allow.txt']
+        copyRegularFileSafe(path.join(abs, 'server.seed'), stageDir, 'server.seed', { expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1, zeroAfter: true })
+        copyRegularFileSafe(path.join(abs, 'allow.txt'), stageDir, 'allow.txt', { expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+        if (rev.state === 'ok') {
+          copyRegularFileSafe(path.join(abs, 'revoked.txt'), stageDir, 'revoked.txt', { expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+          files.push('revoked.txt')
         }
-      }
-      const manifest = {
-        schema_version: 1,
-        classification: 'OWNER-EQUIVALENT-SECRET',
-        warning: 'Contains server.seed. Never run the same P2P identity on two hosts simultaneously.',
-        instance: instanceName,
-        public_key: seed.public_key,
-        created_at: new Date().toISOString(),
-        includes: files
-      }
-      writeNewFileSafe(stageDir, BACKUP_MANIFEST_NAME, Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'), 0o600)
-      files.push(BACKUP_MANIFEST_NAME)
+        if (red.state === 'ok' && red.entries.length > 0) {
+          const stageRed = path.join(stageDir, 'redeemed')
+          fs.mkdirSync(stageRed, { mode: 0o700 })
+          fs.chmodSync(stageRed, 0o700)
+          for (const rec of red.entries) {
+            const rf = `${rec.id}.json`
+            copyRegularFileSafe(path.join(abs, 'redeemed', rf), stageRed, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 2 })
+            files.push(`redeemed/${rf}`)
+          }
+        }
+        const manifest = {
+          schema_version: 1,
+          classification: 'OWNER-EQUIVALENT-SECRET',
+          warning: 'Contains server.seed. Never run the same P2P identity on two hosts simultaneously.',
+          instance: instanceName,
+          public_key: seed.public_key,
+          created_at: new Date().toISOString(),
+          includes: files
+        }
+        writeNewFileSafe(stageDir, BACKUP_MANIFEST_NAME, Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'), 0o600)
+        files.push(BACKUP_MANIFEST_NAME)
 
-      const r = spawnSync(tarBin, ['--owner=0', '--group=0', '--numeric-owner', '-cf', '-', '-C', stageDir, ...files], {
-        maxBuffer: MAX_BACKUP_ARCHIVE_BYTES
-      })
-      if (r.error) {
-        if (Buffer.isBuffer(r.stdout)) r.stdout.fill(0)
-        throw new Error(`tar failed: ${r.error.message}`)
-      }
-      if (r.status !== 0) {
-        if (Buffer.isBuffer(r.stdout)) r.stdout.fill(0)
-        throw new Error(`tar create failed (exit ${r.status}): ${Buffer.from(r.stderr || '').toString('utf8').trim()}`)
-      }
+        const r = spawnSync(tarBin, ['--owner=0', '--group=0', '--numeric-owner', '-cf', '-', '-C', stageDir, ...files], {
+          maxBuffer: MAX_BACKUP_ARCHIVE_BYTES
+        })
+        if (r.error) {
+          if (Buffer.isBuffer(r.stdout)) r.stdout.fill(0)
+          throw new Error(`tar failed: ${r.error.message}`)
+        }
+        if (r.status !== 0) {
+          if (Buffer.isBuffer(r.stdout)) r.stdout.fill(0)
+          throw new Error(`tar create failed (exit ${r.status}): ${Buffer.from(r.stderr || '').toString('utf8').trim()}`)
+        }
 
-      // Return the stdout Buffer directly without creating an extra unzeroed heap copy of server.seed.
-      const tarBuffer = Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.from(r.stdout || '')
-      return {
-        tarBuffer,
-        public_key: seed.public_key,
-        files,
-        classification: 'OWNER-EQUIVALENT-SECRET'
+        // Return the stdout Buffer directly without creating an extra unzeroed heap copy of server.seed.
+        const tarBuffer = Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.from(r.stdout || '')
+        return {
+          tarBuffer,
+          public_key: seed.public_key,
+          files,
+          classification: 'OWNER-EQUIVALENT-SECRET'
+        }
+      } finally {
+        secureRemoveStageDir(stageDir)
       }
-    } finally {
-      try { fs.rmSync(stageDir, { recursive: true, force: true }) } catch {}
     }
+    return checkNotRunning
+      ? withServerQuiescenceLock(abs, runBody, { expectedUid, forbiddenHomes, ...lockOpts })
+      : runBody()
   }, { expectedUid, forbiddenHomes, ...lockOpts })
 }
 
@@ -3033,10 +3118,10 @@ export function writeArchiveFileSafe (outputFile, tarBuffer, { stateDir = null, 
   }
 }
 
-export function createStateBackup (stateDir, outputFile, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true, procRoot = '/proc' } = {}) {
+export function createStateBackup (stateDir, outputFile, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true } = {}) {
   const stateAbs = path.resolve(stateDir)
   const { outAbs } = validateBackupOutputPath(outputFile, { stateDir: stateAbs })
-  const bk = createStateBackupBuffer(stateDir, { expectedUid, instanceName, forbiddenHomes, tarBin, lockOpts, checkNotRunning, procRoot })
+  const bk = createStateBackupBuffer(stateDir, { expectedUid, instanceName, forbiddenHomes, tarBin, lockOpts, checkNotRunning })
   try {
     writeArchiveFileSafe(outAbs, bk.tarBuffer, { stateDir: stateAbs })
     return {
@@ -3100,10 +3185,278 @@ function clearRestoreJournalLocked (abs) {
   } catch (e) {
     if (e.code !== 'ENOENT') throw e
   }
+  const mp = path.join(abs, RESTORE_JOURNAL_LOG_MARKER)
+  try {
+    const mst = fs.lstatSync(mp)
+    if (!mst.isSymbolicLink() && mst.isFile()) fs.unlinkSync(mp)
+  } catch {}
   fsyncDirBestEffort(abs)
 }
 
-export function restoreStateBackup (stateDir, archiveSource, { force = false, expectedUid = currentUid(), forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, fromBuffer = false, checkNotRunning = true, procRoot = '/proc', onStage = null } = {}) {
+const ALLOWED_RECOVERY_ENTRIES = new Set([RECOVERY_META_NAME, 'server.seed', 'allow.txt', 'revoked.txt', 'redeemed'])
+
+function createRecoverySnapshotLocked (abs, { expectedUid, seedInfo }) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const rand = crypto.randomBytes(3).toString('hex')
+  const recoveryBasename = `.recovery.${stamp}.${rand}`
+  const recoveryDir = path.join(abs, recoveryBasename)
+  fs.mkdirSync(recoveryDir, { mode: 0o700 })
+  fs.chmodSync(recoveryDir, 0o700)
+
+  try {
+    const filesMeta = {
+      'server.seed': false,
+      'allow.txt': null,
+      'revoked.txt': null,
+      redeemed: null
+    }
+
+    const seedSt = lstatNoSymlinkOrNull(path.join(abs, 'server.seed'), 'file', { label: 'server.seed', expectedUid })
+    if (seedSt) {
+      if (!seedInfo || seedInfo.state !== 'ok' || !seedInfo.public_key || !seedInfo.seed_sha256) {
+        throw new Error(`cannot snapshot existing server.seed: ${seedInfo?.error || seedInfo?.state || 'invalid'}`)
+      }
+      copyRegularFileSafe(path.join(abs, 'server.seed'), recoveryDir, 'server.seed', { expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1, zeroAfter: true })
+      filesMeta['server.seed'] = true
+    }
+
+    const allowSt = lstatNoSymlinkOrNull(path.join(abs, 'allow.txt'), 'file', { label: 'allow.txt', expectedUid })
+    if (allowSt) {
+      const { sha256 } = copyRegularFileSafe(path.join(abs, 'allow.txt'), recoveryDir, 'allow.txt', { expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+      filesMeta['allow.txt'] = sha256
+    }
+
+    const revSt = lstatNoSymlinkOrNull(path.join(abs, 'revoked.txt'), 'file', { label: 'revoked.txt', expectedUid })
+    if (revSt) {
+      const { sha256 } = copyRegularFileSafe(path.join(abs, 'revoked.txt'), recoveryDir, 'revoked.txt', { expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+      filesMeta['revoked.txt'] = sha256
+    }
+
+    const curRed = path.join(abs, 'redeemed')
+    const redSt = lstatNoSymlinkOrNull(curRed, 'dir', { label: 'redeemed/', expectedUid })
+    if (redSt) {
+      const recRed = path.join(recoveryDir, 'redeemed')
+      fs.mkdirSync(recRed, { mode: 0o700 })
+      fs.chmodSync(recRed, 0o700)
+      const redMap = {}
+      for (const rf of fs.readdirSync(curRed).sort()) {
+        if (!rf.endsWith('.json')) continue
+        if (!HEX32_LOWER_RE.test(rf.slice(0, -5))) {
+          throw new SafeFsError(`unexpected record filename in redeemed/: ${rf}`, 'UNSAFE_PATH')
+        }
+        const { sha256 } = copyRegularFileSafe(path.join(curRed, rf), recRed, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 2 })
+        redMap[rf] = sha256
+      }
+      fsyncDirBestEffort(recRed)
+      filesMeta.redeemed = redMap
+    }
+
+    const meta = {
+      version: 1,
+      public_key: seedSt ? seedInfo.public_key : null,
+      seed_sha256: seedSt ? seedInfo.seed_sha256 : null,
+      files: filesMeta
+    }
+    const metaBuf = Buffer.from(JSON.stringify(meta, null, 2) + '\n', 'utf8')
+    const metaSha256 = crypto.createHash('sha256').update(metaBuf).digest('hex')
+    writeNewFileSafe(recoveryDir, RECOVERY_META_NAME, metaBuf, 0o600)
+    fsyncDirBestEffort(recoveryDir)
+    fsyncDirBestEffort(abs)
+    return { recoveryBasename, recoveryDir, metaSha256 }
+  } catch (e) {
+    secureRemoveStageDir(recoveryDir)
+    throw e
+  }
+}
+
+function validateRecoverySnapshot (abs, journalDoc, { expectedUid = currentUid() } = {}) {
+  const recBase = journalDoc.recovery_dir
+  if (recBase === null) {
+    if (journalDoc.previous_public_key !== null || journalDoc.recovery_meta_sha256 !== null) {
+      throw new SafeFsError('restore journal is inconsistent: null recovery_dir with non-null prior identity', 'RECOVERY_CORRUPT')
+    }
+    return {
+      hasRecovery: false,
+      recDir: null,
+      publicKey: null,
+      seedSha256: null,
+      hasSeed: false,
+      hasAllow: false,
+      allowSha256: null,
+      hasRevoked: false,
+      revokedSha256: null,
+      revokedKeys: new Set(),
+      hasRedeemed: false,
+      redeemedFiles: null
+    }
+  }
+
+  const recDir = path.join(abs, recBase)
+  const recSt = lstatNoSymlinkOrNull(recDir, 'dir', { label: `recovery directory ${recDir}`, expectedUid })
+  if (!recSt) {
+    throw new SafeFsError(`recovery directory ${recDir} is missing`, 'RECOVERY_CORRUPT')
+  }
+  if ((recSt.mode & 0o077) !== 0) {
+    throw new SafeFsError(`recovery directory ${recDir} has unsafe mode ${(recSt.mode & 0o777).toString(8).padStart(4, '0')}`, 'BAD_PERMS')
+  }
+
+  // Refuse any unexpected file or symlink inside the recovery directory.
+  for (const name of fs.readdirSync(recDir)) {
+    if (!ALLOWED_RECOVERY_ENTRIES.has(name)) {
+      throw new SafeFsError(`recovery directory ${recDir} contains unexpected entry ${name}`, 'RECOVERY_CORRUPT')
+    }
+  }
+
+  const metaPath = path.join(recDir, RECOVERY_META_NAME)
+  const metaSt = lstatNoSymlinkOrNull(metaPath, 'file', { label: `recovery ${RECOVERY_META_NAME}`, expectedUid })
+  if (!metaSt) {
+    throw new SafeFsError(`recovery metadata ${RECOVERY_META_NAME} is missing`, 'RECOVERY_CORRUPT')
+  }
+  const metaRead = openRegularReadSafe(metaPath, { label: `recovery ${RECOVERY_META_NAME}`, expectedUid, maxBytes: 256 * 1024, maxNlink: 1 })
+  if ((metaRead.stat.mode & 0o077) !== 0) {
+    throw new SafeFsError(`recovery ${RECOVERY_META_NAME} has unsafe mode`, 'BAD_PERMS')
+  }
+  const gotMetaSha = crypto.createHash('sha256').update(metaRead.data).digest('hex')
+  if (gotMetaSha !== journalDoc.recovery_meta_sha256) {
+    throw new SafeFsError(`recovery metadata digest mismatch (expected ${journalDoc.recovery_meta_sha256}, got ${gotMetaSha})`, 'RECOVERY_CORRUPT')
+  }
+
+  let meta
+  try {
+    meta = JSON.parse(decodeUtf8StrictNoBom(metaRead.data))
+  } catch (e) {
+    throw new SafeFsError(`recovery metadata JSON invalid: ${e.message}`, 'RECOVERY_CORRUPT')
+  }
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta) || meta.version !== 1 || !meta.files || typeof meta.files !== 'object') {
+    throw new SafeFsError('recovery metadata has unsupported schema', 'RECOVERY_CORRUPT')
+  }
+  if (meta.public_key !== journalDoc.previous_public_key) {
+    throw new SafeFsError(
+      `recovery identity mismatch: journal previous_public_key=${journalDoc.previous_public_key} != recovery public_key=${meta.public_key}`,
+      'IDENTITY_MISMATCH'
+    )
+  }
+  const expectSeed = Boolean(meta.files['server.seed'])
+  if (expectSeed !== (meta.public_key !== null)) {
+    throw new SafeFsError('recovery metadata server.seed presence disagrees with public_key', 'RECOVERY_CORRUPT')
+  }
+
+  // Validate server.seed via lstat (NEVER existsSync, so broken symlinks ALWAYS throw SYMLINK!)
+  const recSeedPath = path.join(recDir, 'server.seed')
+  const recSeedSt = lstatNoSymlinkOrNull(recSeedPath, 'file', { label: 'recovery server.seed', expectedUid })
+  if (Boolean(recSeedSt) !== expectSeed) {
+    throw new SafeFsError(`recovery server.seed presence mismatch (expected=${expectSeed})`, 'RECOVERY_CORRUPT')
+  }
+  if (expectSeed) {
+    const recSeedInfo = inspectSeed(recDir, { expectedUid, allowDuringRestore: true })
+    if (recSeedInfo.state !== 'ok') {
+      throw new SafeFsError(`recovery server.seed is invalid: ${recSeedInfo.error}`, 'RECOVERY_CORRUPT')
+    }
+    if (recSeedInfo.public_key !== meta.public_key || recSeedInfo.seed_sha256 !== meta.seed_sha256) {
+      throw new SafeFsError('recovery server.seed does not match bound identity digest', 'IDENTITY_MISMATCH')
+    }
+  }
+
+  // Validate allow.txt
+  const recAllowPath = path.join(recDir, 'allow.txt')
+  const recAllowSt = lstatNoSymlinkOrNull(recAllowPath, 'file', { label: 'recovery allow.txt', expectedUid })
+  const wantAllowSha = meta.files['allow.txt']
+  if (Boolean(recAllowSt) !== (wantAllowSha !== null)) {
+    throw new SafeFsError('recovery allow.txt presence mismatch', 'RECOVERY_CORRUPT')
+  }
+  if (recAllowSt) {
+    if (typeof wantAllowSha !== 'string' || !HEX64_LOWER_RE.test(wantAllowSha)) {
+      throw new SafeFsError('recovery metadata has invalid allow.txt digest', 'RECOVERY_CORRUPT')
+    }
+    const { data } = openRegularReadSafe(recAllowPath, { label: 'recovery allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+    const gotSha = crypto.createHash('sha256').update(data).digest('hex')
+    if (gotSha !== wantAllowSha) {
+      throw new SafeFsError('recovery allow.txt digest mismatch', 'RECOVERY_CORRUPT')
+    }
+  }
+
+  // Validate revoked.txt
+  const recRevPath = path.join(recDir, 'revoked.txt')
+  const recRevSt = lstatNoSymlinkOrNull(recRevPath, 'file', { label: 'recovery revoked.txt', expectedUid })
+  const wantRevSha = meta.files['revoked.txt']
+  if (Boolean(recRevSt) !== (wantRevSha !== null)) {
+    throw new SafeFsError('recovery revoked.txt presence mismatch', 'RECOVERY_CORRUPT')
+  }
+  const revokedKeys = new Set()
+  if (recRevSt) {
+    if (typeof wantRevSha !== 'string' || !HEX64_LOWER_RE.test(wantRevSha)) {
+      throw new SafeFsError('recovery metadata has invalid revoked.txt digest', 'RECOVERY_CORRUPT')
+    }
+    const { data } = openRegularReadSafe(recRevPath, { label: 'recovery revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+    const gotSha = crypto.createHash('sha256').update(data).digest('hex')
+    if (gotSha !== wantRevSha) {
+      throw new SafeFsError('recovery revoked.txt digest mismatch', 'RECOVERY_CORRUPT')
+    }
+    const parsedRev = readRevoked(recDir, { expectedUid })
+    if (!parsedRev.ok) {
+      throw new SafeFsError(`recovery revoked.txt is invalid: ${parsedRev.error}`, 'RECOVERY_CORRUPT')
+    }
+    for (const k of parsedRev.keys) revokedKeys.add(k)
+  }
+
+  // Validate redeemed/
+  const recRedDir = path.join(recDir, 'redeemed')
+  const recRedSt = lstatNoSymlinkOrNull(recRedDir, 'dir', { label: 'recovery redeemed/', expectedUid })
+  const wantRedMap = meta.files.redeemed
+  if (Boolean(recRedSt) !== (wantRedMap !== null)) {
+    throw new SafeFsError('recovery redeemed/ presence mismatch', 'RECOVERY_CORRUPT')
+  }
+  let redeemedFiles = null
+  if (recRedSt) {
+    if (!wantRedMap || typeof wantRedMap !== 'object' || Array.isArray(wantRedMap)) {
+      throw new SafeFsError('recovery metadata has invalid redeemed map', 'RECOVERY_CORRUPT')
+    }
+    const actualNames = fs.readdirSync(recRedDir).sort()
+    const expectedNames = Object.keys(wantRedMap).sort()
+    if (actualNames.length !== expectedNames.length || actualNames.some((n, idx) => n !== expectedNames[idx])) {
+      throw new SafeFsError('recovery redeemed/ file list does not match bound metadata', 'RECOVERY_CORRUPT')
+    }
+    redeemedFiles = {}
+    for (const rf of actualNames) {
+      if (!rf.endsWith('.json') || !HEX32_LOWER_RE.test(rf.slice(0, -5))) {
+        throw new SafeFsError(`recovery redeemed/${rf} has invalid filename`, 'RECOVERY_CORRUPT')
+      }
+      const wantSha = wantRedMap[rf]
+      if (typeof wantSha !== 'string' || !HEX64_LOWER_RE.test(wantSha)) {
+        throw new SafeFsError(`recovery metadata has invalid digest for redeemed/${rf}`, 'RECOVERY_CORRUPT')
+      }
+      const { data } = openRegularReadSafe(path.join(recRedDir, rf), { label: `recovery redeemed/${rf}`, expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+      const gotSha = crypto.createHash('sha256').update(data).digest('hex')
+      if (gotSha !== wantSha) {
+        throw new SafeFsError(`recovery redeemed/${rf} digest mismatch`, 'RECOVERY_CORRUPT')
+      }
+      redeemedFiles[rf] = gotSha
+    }
+    if (meta.public_key !== null) {
+      const parsedRed = readRedeemed(recDir, { serverPk: meta.public_key, expectedUid })
+      if (!parsedRed.ok) {
+        throw new SafeFsError(`recovery redeemed/ failed identity validation: ${parsedRed.error}`, 'RECOVERY_CORRUPT')
+      }
+    }
+  }
+
+  return {
+    hasRecovery: true,
+    recDir,
+    publicKey: meta.public_key,
+    seedSha256: meta.seed_sha256,
+    hasSeed: expectSeed,
+    hasAllow: Boolean(recAllowSt),
+    allowSha256: wantAllowSha,
+    hasRevoked: Boolean(recRevSt),
+    revokedSha256: wantRevSha,
+    revokedKeys,
+    hasRedeemed: Boolean(recRedSt),
+    redeemedFiles
+  }
+}
+
+export function restoreStateBackup (stateDir, archiveSource, { force = false, expectedUid = currentUid(), forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, fromBuffer = false, checkNotRunning = true, onStage = null } = {}) {
   const abs = ensureStateDir(stateDir, { expectedUid, forbiddenHomes })
 
   // Stage inside stateDir (0700 owned by key holder) so restore works on VPS (parent root 0711)
@@ -3152,6 +3505,10 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
       if (typeChar !== '-' && typeChar !== 'd') {
         throw new SafeFsError(`refusing unsafe tar entry type '${typeChar}' for ${entryName}`, 'UNSAFE_ARCHIVE_ENTRY')
       }
+      // BusyBox tar prints hardlinks with leading '-' and ' -> target'; GNU tar prints 'link to'
+      if (verboseLines[i].includes(' -> ') || verboseLines[i].includes(' link to ')) {
+        throw new SafeFsError(`refusing hardlink/link tar entry: ${entryName}`, 'UNSAFE_ARCHIVE_ENTRY')
+      }
       if (typeChar === 'd' && !/^(?:\.\/)?redeemed\/?$/.test(entryName)) {
         throw new SafeFsError(`refusing unexpected directory in archive: ${entryName}`, 'UNSAFE_ARCHIVE_ENTRY')
       }
@@ -3169,7 +3526,7 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
       let st = null
       try { st = fs.lstatSync(p) } catch (e) { if (e.code !== 'ENOENT') throw e }
       if (st) {
-        if (st.isSymbolicLink() || !st.isFile()) throw new SafeFsError(`extracted ${fname} is not a regular file`, 'UNSAFE_ARCHIVE_ENTRY')
+        if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) throw new SafeFsError(`extracted ${fname} is not an unlinked regular file`, 'UNSAFE_ARCHIVE_ENTRY')
         fs.chmodSync(p, 0o600)
       }
     }
@@ -3182,7 +3539,7 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
       for (const rf of fs.readdirSync(stageRed)) {
         const rp = path.join(stageRed, rf)
         const st = fs.lstatSync(rp)
-        if (st.isSymbolicLink() || !st.isFile()) throw new SafeFsError(`extracted redeemed/${rf} is not a regular file`, 'UNSAFE_ARCHIVE_ENTRY')
+        if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) throw new SafeFsError(`extracted redeemed/${rf} is not an unlinked regular file`, 'UNSAFE_ARCHIVE_ENTRY')
         fs.chmodSync(rp, 0o600)
       }
     }
@@ -3206,469 +3563,481 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
     }
 
     return withAllowLock(abs, () => {
-      if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid, procRoot })
+      const runRestoreLocked = () => {
+        cleanupStaleStageTemps(abs, { expectedUid, excludeName: path.basename(stageDir) })
 
-      // Validate ALL destination paths (no symlinks, no wrong owners, no non-regular entries)
-      // BEFORE touching anything or creating recovery copies!
-      validateDestinationStateBeforeRestore(abs, { expectedUid })
+        // Validate ALL destination paths (no symlinks, no wrong owners, no non-regular entries)
+        // BEFORE touching anything or creating recovery copies!
+        validateDestinationStateBeforeRestore(abs, { expectedUid })
 
-      const existingJournal = inspectRestoreJournal(abs, { expectedUid })
-      if (existingJournal.exists && !existingJournal.valid) {
-        throw new SafeFsError(`cannot proceed with corrupt restore journal: ${existingJournal.error}`, 'RESTORE_IN_PROGRESS')
-      }
-
-      // Always validate current revoked.txt — a corrupt current revoked.txt MUST FAIL restore
-      // and NEVER be silently treated as empty (even when server.seed is absent)!
-      const curRev = readRevoked(abs, { expectedUid })
-      if (!curRev.ok) {
-        throw new Error(`refusing restore: current revoked.txt is ${curRev.state} (${curRev.error})`)
-      }
-      const existingRevKeys = new Set(curRev.keys)
-
-      const curSeedPath = path.join(abs, 'server.seed')
-      const hasExistingSeed = (() => {
-        try { fs.lstatSync(curSeedPath); return true } catch { return false }
-      })()
-
-      // When rolling forward over an existing journal, preserve the original recovery_dir and pre-restore identity!
-      let recoveryDir = null
-      let recoveryBasename = null
-      let existingPubKey = null
-      let hadPriorSeed = hasExistingSeed
-
-      if (existingJournal.exists && existingJournal.valid) {
-        const jdoc = existingJournal.journal
-        if (jdoc.previous_public_key && !force) {
-          throw new Error('interrupted restore journal exists for a prior identity; re-run with --force to roll forward or run `hermes-p2p restore --rollback`')
+        const existingJournal = inspectRestoreJournal(abs, { expectedUid })
+        if (existingJournal.exists && !existingJournal.valid) {
+          throw new SafeFsError(`cannot proceed with corrupt restore journal: ${existingJournal.error}`, 'RESTORE_IN_PROGRESS')
         }
-        existingPubKey = jdoc.previous_public_key || null
-        hadPriorSeed = Boolean(existingPubKey)
-        if (jdoc.recovery_dir) {
+
+        let recoveryDir = null
+        let recoveryBasename = null
+        let recoveryMetaSha256 = null
+        let existingPubKey = null
+        let hadPriorSeed = false
+        let sameIdentity = false
+        let validatedRec = null
+        let existingRevKeys = new Set()
+
+        if (existingJournal.exists && existingJournal.valid) {
+          const jdoc = existingJournal.journal
+          // Bind roll-forward strictly to the journal's target identity (NEVER mix identities across recovery!).
+          if (jdoc.target_public_key !== stagedSeed.public_key) {
+            throw new SafeFsError(
+              `interrupted restore journal is bound to target identity ${jdoc.target_public_key}, refusing archive for different identity ${stagedSeed.public_key}; complete with the matching archive or roll back first with \`hermes-p2p restore --rollback\``,
+              'IDENTITY_MISMATCH'
+            )
+          }
+          if (jdoc.previous_public_key && !force) {
+            throw new Error('interrupted restore journal exists for a prior identity; re-run with --force to roll forward or run `hermes-p2p restore --rollback`')
+          }
+          // Validate the recovery snapshot against the journal BEFORE mutating any live files!
+          validatedRec = validateRecoverySnapshot(abs, jdoc, { expectedUid })
+          existingPubKey = jdoc.previous_public_key
+          hadPriorSeed = Boolean(existingPubKey)
+          sameIdentity = jdoc.same_identity
           recoveryBasename = jdoc.recovery_dir
-          recoveryDir = path.join(abs, recoveryBasename)
-          // Merge any revocations from the original pre-restore recovery snapshot if rolling forward same-identity
-          const recRev = readRevoked(recoveryDir, { expectedUid })
-          if (recRev.ok) {
-            for (const k of recRev.keys) existingRevKeys.add(k)
-          }
-        }
-      } else {
-        if (hasExistingSeed && !force) {
-          throw new Error('server.seed already exists in state directory; re-run with --force to replace (existing state will be saved as a recovery copy)')
-        }
-        if (hasExistingSeed) {
-          const curSeedInfo = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
-          existingPubKey = curSeedInfo.public_key
-        }
-      }
-
-      const sameIdentity = Boolean(hadPriorSeed && existingPubKey && existingPubKey === stagedSeed.public_key)
-
-      // Check whether any existing auth state is present so we preserve a recovery copy inside stateDir.
-      const hasExistingAuth = hasExistingSeed ||
-        fs.existsSync(path.join(abs, 'allow.txt')) ||
-        curRev.state === 'ok' ||
-        fs.existsSync(path.join(abs, 'redeemed'))
-
-      if (!existingJournal.exists && sameIdentity) {
-        const curRed = readRedeemed(abs, { serverPk: existingPubKey, expectedUid, recover: true })
-        if (!curRed.ok) {
-          throw new Error(`refusing same-identity restore: current redeemed/ is ${curRed.state} (${curRed.error})`)
-        }
-      }
-
-      if (!existingJournal.exists && hasExistingAuth) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-        const rand = crypto.randomBytes(3).toString('hex')
-        recoveryBasename = `.recovery.${stamp}.${rand}`
-        recoveryDir = path.join(abs, recoveryBasename)
-        fs.mkdirSync(recoveryDir, { mode: 0o700 })
-        fs.chmodSync(recoveryDir, 0o700)
-        for (const [item, maxB, zero] of [
-          ['server.seed', MAX_SEED_BYTES, true],
-          ['allow.txt', MAX_ALLOW_BYTES, false],
-          ['revoked.txt', MAX_ALLOW_BYTES, false]
-        ]) {
-          const src = path.join(abs, item)
-          let st = null
-          try { st = fs.lstatSync(src) } catch (e) { if (e.code !== 'ENOENT') throw e }
-          if (st) {
-            copyRegularFileSafe(src, recoveryDir, item, { expectedUid, maxBytes: maxB, maxNlink: 1, zeroAfter: zero })
-          }
-        }
-        const curRed = path.join(abs, 'redeemed')
-        let redSt = null
-        try { redSt = fs.lstatSync(curRed) } catch (e) { if (e.code !== 'ENOENT') throw e }
-        if (redSt) {
-          const recRed = path.join(recoveryDir, 'redeemed')
-          fs.mkdirSync(recRed, { mode: 0o700 })
-          fs.chmodSync(recRed, 0o700)
-          for (const rf of fs.readdirSync(curRed).sort()) {
-            if (!rf.endsWith('.json')) continue
-            copyRegularFileSafe(path.join(curRed, rf), recRed, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 2 })
-          }
-          fsyncDirBestEffort(recRed)
-        }
-        fsyncDirBestEffort(recoveryDir)
-        fsyncDirBestEffort(abs)
-      }
-
-      // Journaled restore: write & fsync .restore.journal BEFORE ANY live-state mutation!
-      // While .restore.journal exists, server.mjs refuses startup and every CLI state command fails closed.
-      writeRestoreJournalLocked(abs, {
-        version: 1,
-        op: 'restore',
-        started_at: new Date().toISOString(),
-        same_identity: sameIdentity,
-        target_public_key: stagedSeed.public_key,
-        previous_public_key: existingPubKey,
-        recovery_dir: recoveryBasename
-      }, { expectedUid })
-      if (onStage) onStage('after_journal')
-
-      // Remove stale status.json and pending invites from previous state (never backed up).
-      try {
-        const stStat = fs.lstatSync(path.join(abs, 'status.json'))
-        if (stStat.isFile() && !stStat.isSymbolicLink()) fs.unlinkSync(path.join(abs, 'status.json'))
-      } catch {}
-      const curInvDir = path.join(abs, 'invites')
-      try {
-        const iStat = fs.lstatSync(curInvDir)
-        if (iStat.isDirectory() && !iStat.isSymbolicLink()) {
-          for (const f of fs.readdirSync(curInvDir)) {
-            if (f.endsWith('.json')) {
-              try { fs.unlinkSync(path.join(curInvDir, f)) } catch {}
-            }
-          }
-          fsyncDirBestEffort(curInvDir)
-        }
-      } catch {}
-
-      const seedData = openRegularReadSafe(path.join(extractDir, 'server.seed'), { label: 'staged server.seed', expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1 }).data
-      const allowData = openRegularReadSafe(path.join(extractDir, 'allow.txt'), { label: 'staged allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
-      let finalRevCount = stagedRev.keys.size
-      let finalRedeemedCount = stagedRed.entries.length
-
-      try {
-        if (sameIdentity) {
-          // Same-identity restore: union revocations FIRST so revocations (including manual unpairs)
-          // are never lost even on mid-restore crash.
-          if (stagedRev.state === 'ok') {
-            const revLines = splitLfLines(fs.readFileSync(path.join(extractDir, 'revoked.txt'), 'utf8'))
-            let extraAdded = false
-            for (const k of existingRevKeys) {
-              if (!stagedRev.keys.has(k)) {
-                revLines.push(k)
-                finalRevCount++
-                extraAdded = true
-              }
-            }
-            const revBuf = extraAdded
-              ? Buffer.from(bumpAllowRev(revLines).join('\n') + '\n', 'utf8')
-              : openRegularReadSafe(path.join(extractDir, 'revoked.txt'), { label: 'staged revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
-            atomicWriteFileSafe(abs, 'revoked.txt', revBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
-          } else if (existingRevKeys.size > 0) {
-            finalRevCount = existingRevKeys.size
-          }
-          if (onStage) onStage('after_revoked')
-
-          atomicWriteFileSafe(abs, 'allow.txt', allowData, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
-          if (onStage) onStage('after_allow')
-
-          // Install archive redeemed/ records (using .tmp.red. prefix so crash leftovers are never
-          // mistaken for corrupt records!) while preserving same-identity redemptions.
-          if (stagedRed.state === 'ok' && stagedRed.entries.length > 0) {
-            const targetRed = path.join(abs, 'redeemed')
-            try { fs.mkdirSync(targetRed, { mode: 0o700 }) } catch (e) { if (e.code !== 'EEXIST') throw e }
-            const trSt = fs.lstatSync(targetRed)
-            if (trSt.isSymbolicLink() || !trSt.isDirectory()) {
-              throw new SafeFsError('destination redeemed/ must be a real directory', 'NOT_DIR')
-            }
-            fs.chmodSync(targetRed, 0o700)
-            for (const rec of stagedRed.entries) {
-              const rf = `${rec.id}.json`
-              const rdata = openRegularReadSafe(path.join(stageRed, rf), { label: `staged redeemed/${rf}`, expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 }).data
-              atomicWriteFileSafe(targetRed, rf, rdata, { expectedUid, mode: 0o600, prefix: '.tmp.red.', maxExistingNlink: 2 })
-            }
-          }
-          if (onStage) onStage('after_redeemed_install')
-          const postRed = readRedeemed(abs, { serverPk: stagedSeed.public_key, expectedUid })
-          if (postRed.ok) finalRedeemedCount = postRed.entries.length
-
-          atomicWriteFileSafe(abs, 'server.seed', seedData, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
+          recoveryDir = validatedRec.recDir
+          recoveryMetaSha256 = jdoc.recovery_meta_sha256
+          existingRevKeys = new Set(validatedRec.revokedKeys)
         } else {
-          // Different-identity (or fresh) restore: REPLACE the entire authorization state
-          // (seed, allow, redeemed/, revoked). Never merge old redeemed devices into a new identity!
-          const targetRed = path.join(abs, 'redeemed')
-          let oldRedMoved = null
-          let newRedStaged = null
-          try {
-            // 1. Move any existing redeemed/ out of the live path FIRST (crash-safe: zero old devices leaked).
-            let hasCurRed = false
-            try { fs.lstatSync(targetRed); hasCurRed = true } catch (e) { if (e.code !== 'ENOENT') throw e }
-            if (hasCurRed) {
-              oldRedMoved = path.join(abs, `.tmp.redeemed-old.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
-              fs.renameSync(targetRed, oldRedMoved)
-              fsyncDirBestEffort(abs)
-            }
-            if (onStage) onStage('after_redeemed_move')
+          // Fresh restore (no active journal): validate current revoked.txt — a corrupt current
+          // revoked.txt MUST FAIL restore and NEVER be silently treated as empty!
+          const curRev = readRevoked(abs, { expectedUid })
+          if (!curRev.ok) {
+            throw new Error(`refusing restore: current revoked.txt is ${curRev.state} (${curRev.error})`)
+          }
+          existingRevKeys = new Set(curRev.keys)
 
-            // 2. Stage the new redeemed/ directory completely before swapping it in.
-            if (stagedRed.state === 'ok' && stagedRed.entries.length > 0) {
-              newRedStaged = path.join(abs, `.tmp.redeemed-new.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
-              fs.mkdirSync(newRedStaged, { mode: 0o700 })
-              fs.chmodSync(newRedStaged, 0o700)
-              for (const rec of stagedRed.entries) {
-                const rf = `${rec.id}.json`
-                copyRegularFileSafe(path.join(stageRed, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+          const curSeedSt = lstatNoSymlinkOrNull(path.join(abs, 'server.seed'), 'file', { label: 'server.seed', expectedUid })
+          const hasExistingSeed = Boolean(curSeedSt)
+          if (hasExistingSeed && !force) {
+            throw new Error('server.seed already exists in state directory; re-run with --force to replace (existing state will be saved as a recovery copy)')
+          }
+          let curSeedInfo = null
+          if (hasExistingSeed) {
+            curSeedInfo = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
+            if (curSeedInfo.state !== 'ok') {
+              throw new Error(`refusing restore: current server.seed is ${curSeedInfo.state} (${curSeedInfo.error})`)
+            }
+            existingPubKey = curSeedInfo.public_key
+          }
+          hadPriorSeed = hasExistingSeed
+          sameIdentity = Boolean(hadPriorSeed && existingPubKey && existingPubKey === stagedSeed.public_key)
+
+          if (sameIdentity) {
+            const curRed = readRedeemed(abs, { serverPk: existingPubKey, expectedUid, recover: true })
+            if (!curRed.ok) {
+              throw new Error(`refusing same-identity restore: current redeemed/ is ${curRed.state} (${curRed.error})`)
+            }
+          }
+
+          const hasExistingAllow = Boolean(lstatNoSymlinkOrNull(path.join(abs, 'allow.txt'), 'file', { label: 'allow.txt', expectedUid }))
+          const hasExistingRed = Boolean(lstatNoSymlinkOrNull(path.join(abs, 'redeemed'), 'dir', { label: 'redeemed/', expectedUid }))
+          const hasExistingAuth = hasExistingSeed || hasExistingAllow || curRev.state === 'ok' || hasExistingRed
+
+          if (hasExistingAuth) {
+            const snap = createRecoverySnapshotLocked(abs, { expectedUid, seedInfo: curSeedInfo })
+            recoveryBasename = snap.recoveryBasename
+            recoveryDir = snap.recoveryDir
+            recoveryMetaSha256 = snap.metaSha256
+          }
+
+          const newJournal = {
+            version: 1,
+            op: 'restore',
+            started_at: new Date().toISOString(),
+            same_identity: sameIdentity,
+            target_public_key: stagedSeed.public_key,
+            previous_public_key: existingPubKey,
+            recovery_dir: recoveryBasename,
+            recovery_meta_sha256: recoveryMetaSha256
+          }
+          validatedRec = validateRecoverySnapshot(abs, newJournal, { expectedUid })
+
+          // Journaled restore: write & fsync .restore.journal BEFORE ANY live-state mutation!
+          // While .restore.journal exists, server.mjs refuses startup (exit 78) and every CLI command fails closed.
+          writeRestoreJournalLocked(abs, newJournal, { expectedUid })
+        }
+        if (onStage) onStage('after_journal')
+
+        // Remove stale status.json and pending invites from previous state (never backed up).
+        try {
+          const stStat = fs.lstatSync(path.join(abs, 'status.json'))
+          if (stStat.isFile() && !stStat.isSymbolicLink()) fs.unlinkSync(path.join(abs, 'status.json'))
+        } catch {}
+        const curInvDir = path.join(abs, 'invites')
+        try {
+          const iStat = fs.lstatSync(curInvDir)
+          if (iStat.isDirectory() && !iStat.isSymbolicLink()) {
+            for (const f of fs.readdirSync(curInvDir)) {
+              if (f.endsWith('.json')) {
+                try { fs.unlinkSync(path.join(curInvDir, f)) } catch {}
               }
-              fsyncDirBestEffort(newRedStaged)
             }
+            fsyncDirBestEffort(curInvDir)
+          }
+        } catch {}
 
-            // 3. Replace revoked.txt cleanly (or preserve existing revocations only if there was NO prior identity seed).
-            const preserveSeedlessRev = !hadPriorSeed && existingRevKeys.size > 0
+        const seedData = openRegularReadSafe(path.join(extractDir, 'server.seed'), { label: 'staged server.seed', expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1 }).data
+        const allowData = openRegularReadSafe(path.join(extractDir, 'allow.txt'), { label: 'staged allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+        let finalRevCount = stagedRev.keys.size
+        let finalRedeemedCount = stagedRed.entries.length
+
+        try {
+          if (sameIdentity) {
+            // Same-identity restore (fresh OR roll-forward): always rebuild deterministically from the
+            // validated identity-bound recovery snapshot + incoming archive — NEVER trust partially
+            // mutated live files!
             if (stagedRev.state === 'ok') {
-              let revBuf
-              if (preserveSeedlessRev) {
-                const revLines = splitLfLines(fs.readFileSync(path.join(extractDir, 'revoked.txt'), 'utf8'))
-                let extraAdded = false
-                for (const k of existingRevKeys) {
-                  if (!stagedRev.keys.has(k)) {
-                    revLines.push(k)
-                    finalRevCount++
-                    extraAdded = true
-                  }
+              const revLines = splitLfLines(fs.readFileSync(path.join(extractDir, 'revoked.txt'), 'utf8'))
+              let extraAdded = false
+              for (const k of existingRevKeys) {
+                if (!stagedRev.keys.has(k)) {
+                  revLines.push(k)
+                  finalRevCount++
+                  extraAdded = true
                 }
-                revBuf = extraAdded
-                  ? Buffer.from(bumpAllowRev(revLines).join('\n') + '\n', 'utf8')
-                  : openRegularReadSafe(path.join(extractDir, 'revoked.txt'), { label: 'staged revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
-              } else {
-                revBuf = openRegularReadSafe(path.join(extractDir, 'revoked.txt'), { label: 'staged revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
               }
+              const revBuf = extraAdded
+                ? Buffer.from(bumpAllowRev(revLines).join('\n') + '\n', 'utf8')
+                : openRegularReadSafe(path.join(extractDir, 'revoked.txt'), { label: 'staged revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
               atomicWriteFileSafe(abs, 'revoked.txt', revBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
-            } else if (preserveSeedlessRev) {
+            } else if (validatedRec && validatedRec.hasRevoked) {
+              const recRevBuf = openRegularReadSafe(path.join(validatedRec.recDir, 'revoked.txt'), { label: 'recovery revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+              atomicWriteFileSafe(abs, 'revoked.txt', recRevBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
               finalRevCount = existingRevKeys.size
             } else {
-              // Archive has no revoked.txt and we are replacing an old identity -> remove old identity's revoked.txt
-              try {
-                fs.unlinkSync(path.join(abs, 'revoked.txt'))
-                fsyncDirBestEffort(abs)
-              } catch (e) {
-                if (e.code !== 'ENOENT') throw e
-              }
               finalRevCount = 0
             }
             if (onStage) onStage('after_revoked')
 
-            // 4. Install new allow.txt, swap new redeemed/ atomically, then install new server.seed.
             atomicWriteFileSafe(abs, 'allow.txt', allowData, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
             if (onStage) onStage('after_allow')
 
-            if (newRedStaged) {
-              fs.renameSync(newRedStaged, targetRed)
-              newRedStaged = null
-              fsyncDirBestEffort(abs)
+            // Rebuild redeemed/ atomically from validated same-identity recovery snapshot + archive records.
+            const targetRed = path.join(abs, 'redeemed')
+            const hasRecRed = Boolean(validatedRec && validatedRec.hasRedeemed && Object.keys(validatedRec.redeemedFiles || {}).length > 0)
+            const hasStagedRed = stagedRed.state === 'ok' && stagedRed.entries.length > 0
+            let oldRedMoved = null
+            let newRedStaged = null
+            try {
+              if (hasRecRed || hasStagedRed) {
+                newRedStaged = path.join(abs, `.tmp.redeemed-new.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+                fs.mkdirSync(newRedStaged, { mode: 0o700 })
+                fs.chmodSync(newRedStaged, 0o700)
+                const writtenIds = new Set()
+                if (hasStagedRed) {
+                  for (const rec of stagedRed.entries) {
+                    const rf = `${rec.id}.json`
+                    copyRegularFileSafe(path.join(stageRed, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+                    writtenIds.add(rf)
+                  }
+                }
+                if (hasRecRed) {
+                  const recRedDir = path.join(validatedRec.recDir, 'redeemed')
+                  for (const rf of Object.keys(validatedRec.redeemedFiles).sort()) {
+                    if (writtenIds.has(rf)) continue
+                    copyRegularFileSafe(path.join(recRedDir, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+                    writtenIds.add(rf)
+                  }
+                }
+                fsyncDirBestEffort(newRedStaged)
+              }
+              const curRedSt = lstatNoSymlinkOrNull(targetRed, 'dir', { label: 'redeemed/', expectedUid })
+              if (curRedSt) {
+                oldRedMoved = path.join(abs, `.tmp.redeemed-old.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+                fs.renameSync(targetRed, oldRedMoved)
+                fsyncDirBestEffort(abs)
+              }
+              if (newRedStaged) {
+                fs.renameSync(newRedStaged, targetRed)
+                newRedStaged = null
+                fsyncDirBestEffort(abs)
+              }
+            } finally {
+              if (oldRedMoved) secureRemoveStageDir(oldRedMoved)
+              if (newRedStaged) secureRemoveStageDir(newRedStaged)
             }
             if (onStage) onStage('after_redeemed_install')
+            const postRed = readRedeemed(abs, { serverPk: stagedSeed.public_key, expectedUid })
+            if (postRed.ok) finalRedeemedCount = postRed.entries.length
 
             atomicWriteFileSafe(abs, 'server.seed', seedData, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
-          } finally {
-            if (oldRedMoved) { try { fs.rmSync(oldRedMoved, { recursive: true, force: true }) } catch {} }
-            if (newRedStaged) { try { fs.rmSync(newRedStaged, { recursive: true, force: true }) } catch {} }
+          } else {
+            // Different-identity (or fresh) restore: REPLACE the entire authorization state
+            // (seed, allow, redeemed/, revoked). Never merge old redeemed devices into a new identity!
+            const targetRed = path.join(abs, 'redeemed')
+            let oldRedMoved = null
+            let newRedStaged = null
+            try {
+              // 1. Move any existing redeemed/ out of the live path FIRST (crash-safe: zero old devices leaked).
+              const curRedSt = lstatNoSymlinkOrNull(targetRed, 'dir', { label: 'redeemed/', expectedUid })
+              if (curRedSt) {
+                oldRedMoved = path.join(abs, `.tmp.redeemed-old.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+                fs.renameSync(targetRed, oldRedMoved)
+                fsyncDirBestEffort(abs)
+              }
+              if (onStage) onStage('after_redeemed_move')
+
+              // 2. Stage the new redeemed/ directory completely before swapping it in.
+              if (stagedRed.state === 'ok' && stagedRed.entries.length > 0) {
+                newRedStaged = path.join(abs, `.tmp.redeemed-new.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+                fs.mkdirSync(newRedStaged, { mode: 0o700 })
+                fs.chmodSync(newRedStaged, 0o700)
+                for (const rec of stagedRed.entries) {
+                  const rf = `${rec.id}.json`
+                  copyRegularFileSafe(path.join(stageRed, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+                }
+                fsyncDirBestEffort(newRedStaged)
+              }
+
+              // 3. Replace revoked.txt cleanly (preserve existing revocations ONLY if there was NO prior identity seed).
+              const preserveSeedlessRev = !hadPriorSeed && existingRevKeys.size > 0
+              if (stagedRev.state === 'ok') {
+                let revBuf
+                if (preserveSeedlessRev) {
+                  const revLines = splitLfLines(fs.readFileSync(path.join(extractDir, 'revoked.txt'), 'utf8'))
+                  let extraAdded = false
+                  for (const k of existingRevKeys) {
+                    if (!stagedRev.keys.has(k)) {
+                      revLines.push(k)
+                      finalRevCount++
+                      extraAdded = true
+                    }
+                  }
+                  revBuf = extraAdded
+                    ? Buffer.from(bumpAllowRev(revLines).join('\n') + '\n', 'utf8')
+                    : openRegularReadSafe(path.join(extractDir, 'revoked.txt'), { label: 'staged revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+                } else {
+                  revBuf = openRegularReadSafe(path.join(extractDir, 'revoked.txt'), { label: 'staged revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+                }
+                atomicWriteFileSafe(abs, 'revoked.txt', revBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
+              } else if (preserveSeedlessRev && validatedRec && validatedRec.hasRevoked) {
+                const recRevBuf = openRegularReadSafe(path.join(validatedRec.recDir, 'revoked.txt'), { label: 'recovery revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+                atomicWriteFileSafe(abs, 'revoked.txt', recRevBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
+                finalRevCount = existingRevKeys.size
+              } else if (preserveSeedlessRev) {
+                finalRevCount = existingRevKeys.size
+              } else {
+                // Archive has no revoked.txt and we are replacing an old identity -> remove old identity's revoked.txt
+                try {
+                  fs.unlinkSync(path.join(abs, 'revoked.txt'))
+                  fsyncDirBestEffort(abs)
+                } catch (e) {
+                  if (e.code !== 'ENOENT') throw e
+                }
+                finalRevCount = 0
+              }
+              if (onStage) onStage('after_revoked')
+
+              // 4. Install new allow.txt, swap new redeemed/ atomically, then install new server.seed.
+              atomicWriteFileSafe(abs, 'allow.txt', allowData, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
+              if (onStage) onStage('after_allow')
+
+              if (newRedStaged) {
+                fs.renameSync(newRedStaged, targetRed)
+                newRedStaged = null
+                fsyncDirBestEffort(abs)
+              }
+              if (onStage) onStage('after_redeemed_install')
+
+              atomicWriteFileSafe(abs, 'server.seed', seedData, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
+            } finally {
+              if (oldRedMoved) secureRemoveStageDir(oldRedMoved)
+              if (newRedStaged) secureRemoveStageDir(newRedStaged)
+            }
           }
+        } finally {
+          seedData.fill(0)
         }
-      } finally {
-        seedData.fill(0)
-      }
 
-      // Verify post-restore identity & authorization consistency BEFORE clearing .restore.journal!
-      const postSeed = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
-      if (postSeed.state !== 'ok' || postSeed.public_key !== stagedSeed.public_key) {
-        throw new Error(`post-restore verification failed: server.seed inconsistent (${postSeed.error || postSeed.state})`)
-      }
-      const postEff = readEffectiveDevices(abs, { serverPk: postSeed.public_key, expectedUid, allowDuringRestore: true })
-      if (!postEff.ok) {
-        throw new Error(`post-restore verification failed: ${postEff.errors.join('; ')}`)
-      }
-      fsyncDirBestEffort(abs)
-      if (onStage) onStage('before_journal_clear')
+        // Verify post-restore identity & authorization consistency BEFORE clearing .restore.journal!
+        const postSeed = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
+        if (postSeed.state !== 'ok' || postSeed.public_key !== stagedSeed.public_key || postSeed.seed_sha256 !== stagedSeed.seed_sha256) {
+          throw new Error(`post-restore verification failed: server.seed inconsistent (${postSeed.error || postSeed.state})`)
+        }
+        const postEff = readEffectiveDevices(abs, { serverPk: postSeed.public_key, expectedUid, allowDuringRestore: true })
+        if (!postEff.ok) {
+          throw new Error(`post-restore verification failed: ${postEff.errors.join('; ')}`)
+        }
+        fsyncDirBestEffort(abs)
+        if (onStage) onStage('before_journal_clear')
 
-      // Commit point: remove .restore.journal ONLY after complete, verified consistency!
-      clearRestoreJournalLocked(abs)
+        // Commit point: remove .restore.journal ONLY after complete, verified consistency!
+        clearRestoreJournalLocked(abs)
 
-      return {
-        public_key: stagedSeed.public_key,
-        recovery_dir: recoveryDir,
-        paired_allow: stagedAllow.entries.length,
-        redeemed_count: finalRedeemedCount,
-        revoked_count: finalRevCount,
-        warning: 'Never run the same P2P identity (server.seed) on two hosts simultaneously.'
+        return {
+          public_key: stagedSeed.public_key,
+          recovery_dir: recoveryDir,
+          paired_allow: stagedAllow.entries.length,
+          redeemed_count: finalRedeemedCount,
+          revoked_count: finalRevCount,
+          warning: 'Never run the same P2P identity (server.seed) on two hosts simultaneously.'
+        }
       }
+      return checkNotRunning
+        ? withServerQuiescenceLock(abs, runRestoreLocked, { expectedUid, forbiddenHomes, ...lockOpts })
+        : runRestoreLocked()
     }, { expectedUid, forbiddenHomes, ...lockOpts })
   } finally {
-    try { fs.rmSync(stageDir, { recursive: true, force: true }) } catch {}
+    secureRemoveStageDir(stageDir)
   }
 }
 
-export function rollbackStateRestore (stateDir, { expectedUid = currentUid(), forbiddenHomes = [], lockOpts = {}, checkNotRunning = true, procRoot = '/proc', onStage = null } = {}) {
+export function rollbackStateRestore (stateDir, { expectedUid = currentUid(), forbiddenHomes = [], lockOpts = {}, checkNotRunning = true, onStage = null } = {}) {
   const { abs } = validateExistingStateDir(stateDir, { expectedUid, requireMode0700: true, forbiddenHomes })
 
   return withAllowLock(abs, () => {
-    if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid, procRoot })
+    const runRollbackLocked = () => {
+      cleanupStaleStageTemps(abs, { expectedUid })
 
-    const j = inspectRestoreJournal(abs, { expectedUid })
-    if (!j.exists) {
-      throw new Error('no interrupted restore journal (.restore.journal) found; nothing to roll back')
-    }
-    if (!j.valid) {
-      throw new SafeFsError(`cannot roll back: ${j.error}`, 'RESTORE_IN_PROGRESS')
-    }
+      const j = inspectRestoreJournal(abs, { expectedUid })
+      if (!j.exists) {
+        throw new Error('no interrupted restore journal (.restore.journal) found; nothing to roll back')
+      }
+      if (!j.valid) {
+        throw new SafeFsError(`cannot roll back: ${j.error}`, 'RESTORE_IN_PROGRESS')
+      }
 
-    const doc = j.journal
-    const recBase = doc.recovery_dir
-    const targetRed = path.join(abs, 'redeemed')
+      const doc = j.journal
+      validateDestinationStateBeforeRestore(abs, { expectedUid })
 
-    if (!recBase) {
-      // Interrupted restore was into a previously empty state directory -> remove partial artifacts cleanly.
-      for (const fname of ['server.seed', 'allow.txt', 'revoked.txt', 'status.json']) {
-        const fp = path.join(abs, fname)
-        try {
-          const st = fs.lstatSync(fp)
-          if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(fp)
-        } catch (e) {
-          if (e.code !== 'ENOENT') throw e
+      // Validate the entire recovery snapshot (identity public key, digests, NO symlinks including broken symlinks!)
+      // BEFORE modifying a single live file!
+      const snap = validateRecoverySnapshot(abs, doc, { expectedUid })
+      const targetRed = path.join(abs, 'redeemed')
+
+      if (!snap.hasRecovery) {
+        // Interrupted restore was into a previously empty state directory -> remove partial artifacts cleanly.
+        for (const fname of ['server.seed', 'allow.txt', 'revoked.txt', 'status.json']) {
+          const fp = path.join(abs, fname)
+          const st = lstatNoSymlinkOrNull(fp, 'file', { label: fname, expectedUid })
+          if (st) fs.unlinkSync(fp)
+        }
+        const rst = lstatNoSymlinkOrNull(targetRed, 'dir', { label: 'redeemed/', expectedUid })
+        if (rst) fs.rmSync(targetRed, { recursive: true, force: true })
+        fsyncDirBestEffort(abs)
+        if (onStage) onStage('before_journal_clear')
+        clearRestoreJournalLocked(abs)
+        return {
+          rolled_back: true,
+          public_key: null,
+          recovery_dir: null
         }
       }
+
+      const recDir = snap.recDir
+      const recSeedPath = path.join(recDir, 'server.seed')
+      const recAllowPath = path.join(recDir, 'allow.txt')
+      const recRevPath = path.join(recDir, 'revoked.txt')
+      const recRedDir = path.join(recDir, 'redeemed')
+
+      let oldRedMoved = null
+      let newRedStaged = null
+      let seedBuf = null
       try {
-        const rst = fs.lstatSync(targetRed)
-        if (!rst.isSymbolicLink() && rst.isDirectory()) {
-          fs.rmSync(targetRed, { recursive: true, force: true })
+        // 1. Replace redeemed/ from validated recovery copy (or remove if absent in recovery)
+        const curRedSt = lstatNoSymlinkOrNull(targetRed, 'dir', { label: 'redeemed/', expectedUid })
+        if (curRedSt) {
+          oldRedMoved = path.join(abs, `.tmp.rollback-red-old.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+          fs.renameSync(targetRed, oldRedMoved)
+          fsyncDirBestEffort(abs)
         }
-      } catch (e) {
-        if (e.code !== 'ENOENT') throw e
+        if (snap.hasRedeemed) {
+          newRedStaged = path.join(abs, `.tmp.rollback-red-new.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+          fs.mkdirSync(newRedStaged, { mode: 0o700 })
+          fs.chmodSync(newRedStaged, 0o700)
+          for (const rf of Object.keys(snap.redeemedFiles).sort()) {
+            copyRegularFileSafe(path.join(recRedDir, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+          }
+          fsyncDirBestEffort(newRedStaged)
+          fs.renameSync(newRedStaged, targetRed)
+          newRedStaged = null
+          fsyncDirBestEffort(abs)
+        }
+        if (onStage) onStage('after_redeemed_replace')
+
+        // 2. Replace revoked.txt
+        if (snap.hasRevoked) {
+          const revBuf = openRegularReadSafe(recRevPath, { label: 'recovery revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+          atomicWriteFileSafe(abs, 'revoked.txt', revBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
+        } else {
+          try { fs.unlinkSync(path.join(abs, 'revoked.txt')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
+        }
+        if (onStage) onStage('after_revoked_replace')
+
+        // 3. Replace allow.txt
+        if (snap.hasAllow) {
+          const allowBuf = openRegularReadSafe(recAllowPath, { label: 'recovery allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+          atomicWriteFileSafe(abs, 'allow.txt', allowBuf, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
+        } else {
+          try { fs.unlinkSync(path.join(abs, 'allow.txt')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
+        }
+        if (onStage) onStage('after_allow_replace')
+
+        // 4. Replace server.seed
+        if (snap.hasSeed) {
+          seedBuf = openRegularReadSafe(recSeedPath, { label: 'recovery server.seed', expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1 }).data
+          atomicWriteFileSafe(abs, 'server.seed', seedBuf, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
+        } else {
+          try { fs.unlinkSync(path.join(abs, 'server.seed')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
+        }
+        if (onStage) onStage('after_seed_replace')
+      } finally {
+        if (seedBuf) seedBuf.fill(0)
+        if (oldRedMoved) secureRemoveStageDir(oldRedMoved)
+        if (newRedStaged) secureRemoveStageDir(newRedStaged)
+      }
+
+      // Verify rolled-back identity & file digests match recovery snapshot BEFORE removing .restore.journal!
+      if (snap.hasSeed) {
+        const postSeed = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
+        if (postSeed.state !== 'ok' || postSeed.public_key !== snap.publicKey || postSeed.seed_sha256 !== snap.seedSha256) {
+          throw new Error(`rollback verification failed: server.seed inconsistent (${postSeed.error || postSeed.state})`)
+        }
+        const postEff = readEffectiveDevices(abs, { serverPk: postSeed.public_key, expectedUid, allowDuringRestore: true })
+        if (!postEff.ok) {
+          throw new Error(`rollback verification failed: ${postEff.errors.join('; ')}`)
+        }
+      }
+      if (snap.hasAllow) {
+        const { data } = openRegularReadSafe(path.join(abs, 'allow.txt'), { label: 'allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+        if (crypto.createHash('sha256').update(data).digest('hex') !== snap.allowSha256) {
+          throw new Error('rollback verification failed: allow.txt digest mismatch')
+        }
+      }
+      if (snap.hasRevoked) {
+        const { data } = openRegularReadSafe(path.join(abs, 'revoked.txt'), { label: 'revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 })
+        if (crypto.createHash('sha256').update(data).digest('hex') !== snap.revokedSha256) {
+          throw new Error('rollback verification failed: revoked.txt digest mismatch')
+        }
+      }
+      if (snap.hasRedeemed) {
+        for (const [rf, wantSha] of Object.entries(snap.redeemedFiles)) {
+          const { data } = openRegularReadSafe(path.join(targetRed, rf), { label: `redeemed/${rf}`, expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+          if (crypto.createHash('sha256').update(data).digest('hex') !== wantSha) {
+            throw new Error(`rollback verification failed: redeemed/${rf} digest mismatch`)
+          }
+        }
       }
       fsyncDirBestEffort(abs)
       if (onStage) onStage('before_journal_clear')
+
       clearRestoreJournalLocked(abs)
       return {
         rolled_back: true,
-        public_key: null,
-        recovery_dir: null
+        public_key: snap.publicKey,
+        recovery_dir: recDir
       }
     }
-
-    const recDir = path.join(abs, recBase)
-    let recSt
-    try {
-      recSt = fs.lstatSync(recDir)
-    } catch (e) {
-      throw new SafeFsError(`recovery directory ${recDir} is missing or unreadable: ${e.code || e.message}`, 'UNSAFE_PATH')
-    }
-    if (recSt.isSymbolicLink() || !recSt.isDirectory()) {
-      throw new SafeFsError(`recovery directory ${recDir} is not a real directory`, 'NOT_DIR')
-    }
-    if (expectedUid !== null && recSt.uid !== expectedUid) {
-      throw new SafeFsError(`recovery directory ${recDir} has unexpected owner uid ${recSt.uid}`, 'BAD_OWNER')
-    }
-
-    validateDestinationStateBeforeRestore(abs, { expectedUid })
-
-    const recSeedPath = path.join(recDir, 'server.seed')
-    const recAllowPath = path.join(recDir, 'allow.txt')
-    const recRevPath = path.join(recDir, 'revoked.txt')
-    const recRedDir = path.join(recDir, 'redeemed')
-
-    const hasRecSeed = fs.existsSync(recSeedPath)
-    const hasRecAllow = fs.existsSync(recAllowPath)
-    const hasRecRev = fs.existsSync(recRevPath)
-    const hasRecRed = fs.existsSync(recRedDir)
-
-    let recSeedInfo = null
-    if (hasRecSeed) {
-      recSeedInfo = inspectSeed(recDir, { expectedUid, allowDuringRestore: true })
-      if (recSeedInfo.state !== 'ok') {
-        throw new Error(`recovery copy server.seed is invalid: ${recSeedInfo.error}`)
-      }
-    }
-
-    let oldRedMoved = null
-    let newRedStaged = null
-    let seedBuf = null
-    try {
-      // 1. Replace redeemed/ from recovery copy (or remove if absent in recovery)
-      let hasCurRed = false
-      try { fs.lstatSync(targetRed); hasCurRed = true } catch (e) { if (e.code !== 'ENOENT') throw e }
-      if (hasCurRed) {
-        oldRedMoved = path.join(abs, `.tmp.rollback-red-old.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
-        fs.renameSync(targetRed, oldRedMoved)
-        fsyncDirBestEffort(abs)
-      }
-      if (hasRecRed) {
-        const rrSt = fs.lstatSync(recRedDir)
-        if (rrSt.isSymbolicLink() || !rrSt.isDirectory()) {
-          throw new SafeFsError('recovery redeemed/ is not a real directory', 'NOT_DIR')
-        }
-        newRedStaged = path.join(abs, `.tmp.rollback-red-new.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
-        fs.mkdirSync(newRedStaged, { mode: 0o700 })
-        fs.chmodSync(newRedStaged, 0o700)
-        for (const rf of fs.readdirSync(recRedDir).sort()) {
-          if (!rf.endsWith('.json')) continue
-          copyRegularFileSafe(path.join(recRedDir, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
-        }
-        fsyncDirBestEffort(newRedStaged)
-        fs.renameSync(newRedStaged, targetRed)
-        newRedStaged = null
-        fsyncDirBestEffort(abs)
-      }
-
-      // 2. Replace revoked.txt
-      if (hasRecRev) {
-        const revBuf = openRegularReadSafe(recRevPath, { label: 'recovery revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
-        atomicWriteFileSafe(abs, 'revoked.txt', revBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
-      } else {
-        try { fs.unlinkSync(path.join(abs, 'revoked.txt')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
-      }
-
-      // 3. Replace allow.txt
-      if (hasRecAllow) {
-        const allowBuf = openRegularReadSafe(recAllowPath, { label: 'recovery allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
-        atomicWriteFileSafe(abs, 'allow.txt', allowBuf, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
-      } else {
-        try { fs.unlinkSync(path.join(abs, 'allow.txt')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
-      }
-
-      // 4. Replace server.seed
-      if (hasRecSeed) {
-        seedBuf = openRegularReadSafe(recSeedPath, { label: 'recovery server.seed', expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1 }).data
-        atomicWriteFileSafe(abs, 'server.seed', seedBuf, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
-      } else {
-        try { fs.unlinkSync(path.join(abs, 'server.seed')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
-      }
-    } finally {
-      if (seedBuf) seedBuf.fill(0)
-      if (oldRedMoved) { try { fs.rmSync(oldRedMoved, { recursive: true, force: true }) } catch {} }
-      if (newRedStaged) { try { fs.rmSync(newRedStaged, { recursive: true, force: true }) } catch {} }
-    }
-
-    // Verify rolled-back consistency BEFORE removing .restore.journal!
-    if (hasRecSeed) {
-      const postSeed = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
-      if (postSeed.state !== 'ok' || postSeed.public_key !== recSeedInfo.public_key) {
-        throw new Error(`rollback verification failed: server.seed inconsistent (${postSeed.error || postSeed.state})`)
-      }
-      const postEff = readEffectiveDevices(abs, { serverPk: postSeed.public_key, expectedUid, allowDuringRestore: true })
-      if (!postEff.ok) {
-        throw new Error(`rollback verification failed: ${postEff.errors.join('; ')}`)
-      }
-    }
-    fsyncDirBestEffort(abs)
-    if (onStage) onStage('before_journal_clear')
-
-    clearRestoreJournalLocked(abs)
-    return {
-      rolled_back: true,
-      public_key: recSeedInfo ? recSeedInfo.public_key : null,
-      recovery_dir: recDir
-    }
+    return checkNotRunning
+      ? withServerQuiescenceLock(abs, runRollbackLocked, { expectedUid, forbiddenHomes, ...lockOpts })
+      : runRollbackLocked()
   }, { expectedUid, forbiddenHomes, ...lockOpts })
 }

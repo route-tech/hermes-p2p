@@ -21,6 +21,7 @@ import dns from 'node:dns/promises'
 import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import DHT from 'hyperdht'
 import b4a from 'b4a'
 import {
@@ -215,10 +216,126 @@ const parsedBootstrap = bootstrapList.map(parseBootstrapSpec)
 const configSha = crypto.createHash('sha256').update('bootstrap=' + bootstrapList.join(',')).digest('hex')
 
 // ---------- strict state & seed validation (D2) ----------
-function failState (msg) {
+const RESTORE_JOURNAL_EXIT_CODE = 78
+const JOURNAL_LOG_INTERVAL_MS = envInt('P2P_JOURNAL_LOG_INTERVAL_MS', 60000, 100)
+
+function failState (msg, code = 1) {
   console.error('p2p-sidecar: state error:', msg)
-  process.exit(1)
+  process.exit(code)
 }
+
+function failRestoreJournal (msg, journalStat) {
+  let shouldLog = true
+  if (process.env.HERMES_P2P_CONTAINER === '1') {
+    const markerPath = path.join(stateDir, '.tmp.restore-journal.log')
+    const now = Date.now()
+    const jSig = journalStat ? `${journalStat.ino}:${Math.trunc(journalStat.mtimeMs)}:${journalStat.size}` : 'err'
+    try {
+      const st = fs.lstatSync(markerPath)
+      if (!st.isSymbolicLink() && st.isFile() && st.size <= 256) {
+        const fd = fs.openSync(markerPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0))
+        let prev = ''
+        try { prev = fs.readFileSync(fd, 'utf8').trim() } finally { fs.closeSync(fd) }
+        const tab = prev.indexOf('\t')
+        if (tab > 0) {
+          const prevSig = prev.slice(0, tab)
+          const prevMs = Number(prev.slice(tab + 1))
+          if (prevSig === jSig && Number.isFinite(prevMs) && now >= prevMs && (now - prevMs) < JOURNAL_LOG_INTERVAL_MS) {
+            shouldLog = false
+          }
+        }
+      }
+    } catch {}
+    if (shouldLog) {
+      try {
+        const tmp = path.join(stateDir, `.tmp.restore-journal.log.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+        const wfd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600)
+        try {
+          fs.fchmodSync(wfd, 0o600)
+          fs.writeFileSync(wfd, `${jSig}\t${now}\n`, 'utf8')
+        } finally {
+          fs.closeSync(wfd)
+        }
+        try {
+          const cur = fs.lstatSync(markerPath)
+          if (cur.isSymbolicLink() || !cur.isFile()) {
+            try { fs.unlinkSync(tmp) } catch {}
+          } else {
+            fs.renameSync(tmp, markerPath)
+          }
+        } catch (e) {
+          if (e.code === 'ENOENT') fs.renameSync(tmp, markerPath)
+          else { try { fs.unlinkSync(tmp) } catch {} }
+        }
+      } catch {}
+    }
+  }
+  if (shouldLog) {
+    console.error('p2p-sidecar: state error:', msg)
+  }
+  process.exit(RESTORE_JOURNAL_EXIT_CODE)
+}
+
+function checkNoRestoreJournal () {
+  const restoreJournalFile = path.join(stateDir, '.restore.journal')
+  let jSt = null
+  try {
+    jSt = fs.lstatSync(restoreJournalFile)
+  } catch (e) {
+    if (e.code === 'ENOENT') return
+    failRestoreJournal(`cannot inspect restore journal ${restoreJournalFile} (${e.code || e.message})`, null)
+  }
+  failRestoreJournal(
+    `interrupted restore in progress (${restoreJournalFile} exists); complete with \`hermes-p2p restore <archive.tar> --force\` or roll back with \`hermes-p2p restore --rollback\``,
+    jSt
+  )
+}
+
+// Narrow D2 startup/lifetime exception: hold a shared flock(2) on .server.lock for the server's
+// entire lifetime so backup/restore can authoritatively prove quiescence (including PID 1 containers).
+function acquireServerRuntimeLock () {
+  const lockFile = path.join(stateDir, '.server.lock')
+  const flockBin = '/usr/bin/flock'
+  let fd
+  try {
+    fd = fs.openSync(
+      lockFile,
+      fs.constants.O_RDWR | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_CLOEXEC || 0),
+      0o600
+    )
+  } catch (e) {
+    failState(`cannot open runtime lock ${lockFile} (${e.code || e.message})`)
+  }
+  try {
+    const st = fs.fstatSync(fd)
+    if (!st.isFile()) {
+      failState('.server.lock is not a regular file')
+    }
+    if (typeof process.geteuid === 'function' && st.uid !== process.geteuid()) {
+      failState(`.server.lock has unexpected owner uid ${st.uid}`)
+    }
+    if (st.nlink > 1) {
+      failState(`.server.lock is hard-linked (nlink=${st.nlink})`)
+    }
+    fs.fchmodSync(fd, 0o600)
+    const r = spawnSync(flockBin, ['-s', '-n', '3'], {
+      stdio: ['ignore', 'ignore', 'pipe', fd],
+      encoding: 'utf8'
+    })
+    if (r.error) {
+      failState(`cannot execute ${flockBin} for runtime lock ${lockFile} (${r.error.code || r.error.message})`)
+    }
+    if (r.status !== 0) {
+      failState(`cannot acquire runtime lock ${lockFile} (exit ${r.status}; backup/restore in progress?)`)
+    }
+  } catch (e) {
+    try { fs.closeSync(fd) } catch {}
+    failState(`runtime lock error on ${lockFile} (${e.code || e.message})`)
+  }
+  return fd
+}
+
+let serverRuntimeLockFd = null
 
 function loadAndValidateIdentity () {
   let dirSt
@@ -238,16 +355,12 @@ function loadAndValidateIdentity () {
     failState(`state directory ${stateDir} has mode ${dirMode.toString(8).padStart(4, '0')}, expected 0700`)
   }
 
-  // Narrow D2 startup-only exception: refuse to start while an interrupted restore journal exists.
-  const restoreJournalFile = path.join(stateDir, '.restore.journal')
-  try {
-    fs.lstatSync(restoreJournalFile)
-    failState(`interrupted restore in progress (${restoreJournalFile} exists); complete with \`hermes-p2p restore <archive.tar> --force\` or roll back with \`hermes-p2p restore --rollback\``)
-  } catch (e) {
-    if (e.code !== 'ENOENT') {
-      failState(`cannot inspect restore journal ${restoreJournalFile} (${e.code || e.message})`)
-    }
-  }
+  // Narrow D2 startup-only exception: refuse to start while an interrupted restore journal exists
+  // (dedicated exit code 78 for RestartPreventExitStatus=, rate-limited in Docker).
+  checkNoRestoreJournal()
+  serverRuntimeLockFd = acquireServerRuntimeLock()
+  // Re-check after acquiring .server.lock to close any startup race with a crashed restore.
+  checkNoRestoreJournal()
 
   const seedFile = path.join(stateDir, 'server.seed')
   let seedSt

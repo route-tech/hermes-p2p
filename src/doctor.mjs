@@ -9,10 +9,12 @@
 
 import fs from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import {
+  RESTORE_JOURNAL_EXIT_CODE,
   STATUS_FRESH_SECS,
   allowTestHooks,
   configSha,
@@ -64,14 +66,75 @@ function makeAgg () {
   }
 }
 
-function defaultExec (cmd, argv) {
-  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] })
-  return {
-    status: r.status ?? 1,
-    stdout: r.stdout || '',
-    stderr: r.stderr || '',
-    error: r.error ? (r.error.code || r.error.message) : null
+// Execute a child command with an unescapable timeout:
+// - Captures stdout/stderr via 0700 temp files (never pipes, so descendants holding stdout open cannot hang spawnSync).
+// - When launching a `setsid -w` child, records the session/pgrp leader PID before exec and SIGKILLs the entire
+//   process group (`-pgid`) in finally so no forked child can survive timeout or exit (D11 / TIOCSTI + DoS defense).
+export function execBounded (cmd, argv, { timeoutMs = 5000, env = undefined } = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-p2p-exec-'))
+  fs.chmodSync(tmpDir, 0o700)
+  const outPath = path.join(tmpDir, 'stdout')
+  const errPath = path.join(tmpDir, 'stderr')
+  const pgidPath = path.join(tmpDir, 'pgid')
+  let outFd
+  let errFd
+  const isSetsidW = (cmd === 'setsid' || cmd.endsWith('/setsid')) && Array.isArray(argv) && argv[0] === '-w'
+  const finalArgv = isSetsidW
+    ? ['-w', '/bin/sh', '-c', 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', '_', pgidPath, ...argv.slice(1)]
+    : argv
+  try {
+    outFd = fs.openSync(outPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+    errFd = fs.openSync(errPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+    const opts = {
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      stdio: ['ignore', outFd, errFd]
+    }
+    if (env !== undefined) opts.env = env
+    const r = spawnSync(cmd, finalArgv, opts)
+    if (isSetsidW) {
+      try {
+        const pg = Number(fs.readFileSync(pgidPath, 'utf8').trim())
+        if (Number.isInteger(pg) && pg > 1) {
+          try { process.kill(-pg, 'SIGKILL') } catch {}
+        }
+      } catch {}
+    }
+    const readBounded = (fd) => {
+      try {
+        const st = fs.fstatSync(fd)
+        const n = Math.min(st.size, 1024 * 1024)
+        if (n <= 0) return ''
+        const buf = Buffer.allocUnsafe(n)
+        const got = fs.readSync(fd, buf, 0, n, 0)
+        return buf.subarray(0, got).toString('utf8')
+      } catch {
+        return ''
+      }
+    }
+    return {
+      status: r.status ?? 1,
+      stdout: readBounded(outFd),
+      stderr: readBounded(errFd),
+      error: r.error ? (r.error.code || r.error.message) : null
+    }
+  } finally {
+    if (outFd !== undefined) { try { fs.closeSync(outFd) } catch {} }
+    if (errFd !== undefined) { try { fs.closeSync(errFd) } catch {} }
+    if (isSetsidW) {
+      try {
+        const pg = Number(fs.readFileSync(pgidPath, 'utf8').trim())
+        if (Number.isInteger(pg) && pg > 1) {
+          try { process.kill(-pg, 'SIGKILL') } catch {}
+        }
+      } catch {}
+    }
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
   }
+}
+
+function defaultExec (cmd, argv) {
+  return execBounded(cmd, argv, { timeoutMs: 5000 })
 }
 
 function sanitizeTerminalText (str, maxLen = 120) {
@@ -213,9 +276,41 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
         break
       }
       if (state === 'failed') {
-        agg.add('FAIL', `${unit} is failed`, `journalctl -u ${unit} -n 100`)
+        let isJournalExit = false
+        if (unit === `hermes-p2p@${instanceName}.service`) {
+          const ex = execFn('systemctl', ['show', unit, '-p', 'ExecMainStatus', '--value'])
+          if (!ex.error && ex.stdout.trim() === String(RESTORE_JOURNAL_EXIT_CODE)) {
+            isJournalExit = true
+            details.keyholder_exit_status = RESTORE_JOURNAL_EXIT_CODE
+          }
+        }
+        if (isJournalExit) {
+          agg.add(
+            'FAIL',
+            `${unit} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal present; restart prevented)`,
+            'run `hermes-p2p restore --rollback` or re-run `hermes-p2p restore <archive.tar> --force`'
+          )
+        } else {
+          agg.add('FAIL', `${unit} is failed`, `journalctl -u ${unit} -n 100`)
+        }
       } else if (state !== 'active') {
-        agg.add('WARN', `${unit} is ${state}`, `systemctl start ${unit}`)
+        let isJournalExit = false
+        if (unit === `hermes-p2p@${instanceName}.service`) {
+          const ex = execFn('systemctl', ['show', unit, '-p', 'ExecMainStatus', '--value'])
+          if (!ex.error && ex.stdout.trim() === String(RESTORE_JOURNAL_EXIT_CODE)) {
+            isJournalExit = true
+            details.keyholder_exit_status = RESTORE_JOURNAL_EXIT_CODE
+          }
+        }
+        if (isJournalExit) {
+          agg.add(
+            'FAIL',
+            `${unit} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal present; restart prevented)`,
+            'run `hermes-p2p restore --rollback` or re-run `hermes-p2p restore <archive.tar> --force`'
+          )
+        } else {
+          agg.add('WARN', `${unit} is ${state}`, `systemctl start ${unit}`)
+        }
       }
     }
 
@@ -274,8 +369,36 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
       if (ps.error) break
       const state = ps.stdout.trim().split('\n')[0] || 'missing'
       details[`container_${role}`] = state
-      if (state === 'restarting') {
-        agg.add('FAIL', `Docker ${role} container in project ${projectName} is in a restart loop`, `docker compose -p ${projectName} logs --tail=100`)
+      if (state === 'restarting' || (role === 'keyholder' && state === 'exited')) {
+        let isJournalExit = false
+        if (role === 'keyholder') {
+          const idRes = execFn('docker', [
+            'ps', '-a',
+            '--filter', 'label=com.hermes-p2p.managed=true',
+            '--filter', `label=com.hermes-p2p.instance=${instanceName}`,
+            '--filter', 'label=com.hermes-p2p.role=keyholder',
+            '--format', '{{.ID}}'
+          ])
+          const khId = !idRes.error ? idRes.stdout.trim().split('\n')[0] : ''
+          if (khId) {
+            const exRes = execFn('docker', ['inspect', '--format', '{{.State.ExitCode}}', khId])
+            if (!exRes.error && exRes.stdout.trim() === String(RESTORE_JOURNAL_EXIT_CODE)) {
+              isJournalExit = true
+              details.keyholder_exit_status = RESTORE_JOURNAL_EXIT_CODE
+            }
+          }
+        }
+        if (isJournalExit) {
+          agg.add(
+            'FAIL',
+            `Docker keyholder container in project ${projectName} refused startup (exit ${RESTORE_JOURNAL_EXIT_CODE}: interrupted restore journal present)`,
+            `hermes-p2p --instance ${instanceName} restore --rollback (or re-run restore <archive.tar> --force)`
+          )
+        } else if (state === 'restarting') {
+          agg.add('FAIL', `Docker ${role} container in project ${projectName} is in a restart loop`, `docker compose -p ${projectName} logs --tail=100`)
+        } else {
+          agg.add('WARN', `Docker ${role} container in project ${projectName} is ${state}`, `hermes-p2p --instance ${instanceName} reconcile`)
+        }
       } else if (state !== 'running') {
         agg.add('WARN', `Docker ${role} container in project ${projectName} is ${state}`, `hermes-p2p --instance ${instanceName} reconcile`)
       }
