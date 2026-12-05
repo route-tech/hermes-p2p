@@ -50,7 +50,7 @@ For manual Docker Compose deployment without the installer, see [`deploy/docker/
    ```
    When both `stdout` and `stderr` are interactive terminals, `invite` renders a QR code encoding `hermes-p2p://pair?code=<invite>` on `stderr`. Capturing or piping stdout (`CODE=$(hermes-p2p invite)` or `| pbcopy`) automatically suppresses the QR so it does not splash into scrollback.
    - Control QR output with `--qr` (force Unicode half-blocks), `--qr=unicode`, `--qr=ascii`, `--qr=auto`, or `--no-qr`.
-   - `NO_COLOR` suppresses automatic QR rendering with a hint (`--qr=ascii` forces uncoloured output meant for light terminal backgrounds). Narrow terminals and oversized links (> 2,953 bytes) print a note instead of wrapping.
+   - `NO_COLOR` (when present and non-empty, per [no-color.org](https://no-color.org/)) suppresses automatic QR rendering with a hint (`--qr=ascii` forces uncoloured output meant for light terminal backgrounds). Narrow terminals and oversized links (> 2,953 bytes) print a note instead of wrapping.
    - `--json` is unchanged (frozen schema v1, never emits QR art).
 2. Pair in Hermes Native (Angelos):
    - **Recommended:** scan the QR using **Angelos → Add gateway → Scan QR** (in-app scanner), or paste the `hermes-p2p-v1:...` code directly.

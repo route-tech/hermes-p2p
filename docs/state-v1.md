@@ -91,7 +91,7 @@ All `--json` outputs include `"schema_version": 1`.
 
 - **`hermes-p2p list --json`**: `{ schema_version, paired, pending_invites, expired_invites, revoked_count, bad_lines, allow_sha, redeemed_sha, revoked_sha }`
 - **`hermes-p2p status --json`**: `{ schema_version, version, instance, public_key, seed_state, effective_ok, auth_errors, paired, revoked, bad_lines, allow_sha, redeemed_sha, revoked_sha, pending_invites, expired_invites, bootstrap, bootstrap_error, config_sha, status_file, status_age_s, status_fresh, sidecar }`
-- **`hermes-p2p invite --json`**: `{ schema_version, id, label, created_at, expires_at, ttl_secs, name_hint, bootstrap, code, warnings }` (non-JSON mode prints **only** `code` to `stdout`, metadata/warnings to `stderr`)
+- **`hermes-p2p invite --json`**: `{ schema_version, id, label, created_at, expires_at, ttl_secs, name_hint, bootstrap, code, warnings }` (non-JSON mode prints **only** `code` to `stdout`; metadata, warnings, and optional QR code go to `stderr`)
 - **`hermes-p2p doctor --json`**: `{ schema_version, instance, ok, summary: { ok, warn, fail, skip, info }, checks: [{ id, group, status, summary, hint, details }] }`
 
 ### Stable Doctor Check IDs

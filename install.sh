@@ -922,8 +922,8 @@ find_subcmd() {
   for a in "$@"; do
     if [ "$skip_next" -eq 1 ]; then skip_next=0; continue; fi
     case "$a" in
-      --qr|--qr=*|--no-qr|--qr-columns=*|--qr-no-color) ;;
-      --instance|-i|--state|--config-dir|--label|--ttl|--bootstrap|--name-hint|--wait|--timeout|--version|--image|--confirm-instance)
+      --qr|--qr=*|--no-qr|--qr-columns=*|--qr-too-narrow=*|--qr-no-color) ;;
+      --instance|-i|--state|--config-dir|--label|--ttl|--bootstrap|--name-hint|--wait|--timeout|--version|--confirm-instance|--tarball|--sha256sums|--root|--prefix|--image|--gateway-uid|--gateway-gid)
         skip_next=1 ;;
       --) break ;;
       -*) ;;
@@ -931,6 +931,15 @@ find_subcmd() {
     esac
   done
   printf '\n'
+}
+
+is_invite_value_flag() {
+  case "$1" in
+    --instance|-i|--state|--config-dir|--label|--ttl|--bootstrap|--name-hint|--wait|--timeout|--confirm-instance|--tarball|--sha256sums|--root|--prefix|--image|--gateway-uid|--gateway-gid)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
 }
 
 detect_host_qr_style() {
@@ -947,7 +956,7 @@ detect_host_qr_style() {
   esac
 }
 
-clamp_host_qr_cols() {
+format_host_qr_cols_flag() {
   _v="$1"
   case "$_v" in
     ''|*[!0-9]*) return 1 ;;
@@ -962,20 +971,20 @@ clamp_host_qr_cols() {
     return 1
   fi
   if [ "${#_v}" -gt 4 ]; then
-    printf '1000\n'
+    printf '%s\n' '--qr-columns=1000'
     return 0
   fi
   if [ "$_v" -lt 20 ]; then
-    printf '20\n'
+    printf '%s=%s\n' '--qr-too-narrow' "$_v"
   elif [ "$_v" -gt 1000 ]; then
-    printf '1000\n'
+    printf '%s\n' '--qr-columns=1000'
   else
-    printf '%s\n' "$_v"
+    printf '%s=%s\n' '--qr-columns' "$_v"
   fi
   return 0
 }
 
-detect_host_qr_cols() {
+detect_host_qr_cols_flag() {
   if [ -t 2 ] && command -v stty >/dev/null 2>&1; then
     _stty_out="$(stty size <&2 2>/dev/null || true)"
     _stty_rows=""
@@ -985,14 +994,14 @@ detect_host_qr_cols() {
 ${_stty_out}
 STTY_EOF
     if [ -n "$_stty_rows" ] && [ -n "$_stty_cols" ] && [ -z "$_stty_extra" ]; then
-      if _c="$(clamp_host_qr_cols "$_stty_cols")"; then
+      if _c="$(format_host_qr_cols_flag "$_stty_cols")"; then
         printf '%s\n' "$_c"
         return 0
       fi
     fi
   fi
   if [ -n "${COLUMNS:-}" ]; then
-    if _c="$(clamp_host_qr_cols "$COLUMNS")"; then
+    if _c="$(format_host_qr_cols_flag "$COLUMNS")"; then
       printf '%s\n' "$_c"
       return 0
     fi
@@ -1003,39 +1012,47 @@ STTY_EOF
 run_invite_with_host_qr() {
   _has_json=0
   _has_help=0
+  _has_version=0
   _has_no_qr=0
-  _has_forced_qr=0
-  _has_auto_qr=0
+  _has_invalid_qr=0
+  _last_qr_mode="none"
   _has_qr_cols=0
   _has_qr_nocolor=0
+  _skip_next=0
   for _a in "$@"; do
+    if [ "$_skip_next" -eq 1 ]; then _skip_next=0; continue; fi
     case "$_a" in
       --) break ;;
       --json) _has_json=1 ;;
       -h|--help) _has_help=1 ;;
+      -V|--version) _has_version=1 ;;
       --no-qr) _has_no_qr=1 ;;
-      --qr|--qr=unicode|--qr=ascii) _has_forced_qr=1 ;;
-      --qr=auto) _has_auto_qr=1 ;;
-      --qr=*) _has_forced_qr=1 ;;
-      --qr-columns=*) _has_qr_cols=1 ;;
+      --qr|--qr=unicode|--qr=ascii) _last_qr_mode="forced" ;;
+      --qr=auto) _last_qr_mode="auto" ;;
+      --qr=*) _has_invalid_qr=1 ;;
+      --qr-columns=*|--qr-too-narrow=*) _has_qr_cols=1 ;;
       --qr-no-color) _has_qr_nocolor=1 ;;
+      *)
+        if is_invite_value_flag "$_a"; then _skip_next=1; fi
+        ;;
     esac
   done
 
-  if [ "$_has_json" -eq 1 ] || [ "$_has_help" -eq 1 ] || [ "$_has_no_qr" -eq 1 ]; then
+  if [ "$_has_json" -eq 1 ] || [ "$_has_help" -eq 1 ] || [ "$_has_version" -eq 1 ] || [ "$_has_no_qr" -eq 1 ] || [ "$_has_invalid_qr" -eq 1 ]; then
     run_in_keyholder_cmd none "$@"
     return $?
   fi
 
+  # Per https://no-color.org/, NO_COLOR applies only when present and non-empty.
   _host_nocolor=0
   if [ -n "${NO_COLOR:-}" ]; then _host_nocolor=1; fi
-  _host_cols="$(detect_host_qr_cols)"
+  _host_cols_flag="$(detect_host_qr_cols_flag)"
 
-  if [ "$_has_forced_qr" -eq 1 ]; then
+  if [ "$_last_qr_mode" = "forced" ]; then
     _extra1=""
     _extra2=""
-    if [ -n "$_host_cols" ] && [ "$_has_qr_cols" -eq 0 ]; then
-      _extra1="--qr-columns=${_host_cols}"
+    if [ -n "$_host_cols_flag" ] && [ "$_has_qr_cols" -eq 0 ]; then
+      _extra1="$_host_cols_flag"
     fi
     if [ "$_host_nocolor" -eq 1 ] && [ "$_has_qr_nocolor" -eq 0 ]; then
       if [ -z "$_extra1" ]; then _extra1="--qr-no-color"; else _extra2="--qr-no-color"; fi
@@ -1064,39 +1081,41 @@ run_invite_with_host_qr() {
   fi
 
   _extra_cols=""
-  if [ "$_will_render" -eq 1 ] && [ -n "$_host_cols" ] && [ "$_has_qr_cols" -eq 0 ]; then
-    _extra_cols="--qr-columns=${_host_cols}"
+  if [ "$_will_render" -eq 1 ] && [ -n "$_host_cols_flag" ] && [ "$_has_qr_cols" -eq 0 ]; then
+    _extra_cols="$_host_cols_flag"
   fi
 
-  if [ "$_has_auto_qr" -eq 1 ]; then
+  if [ "$_last_qr_mode" = "auto" ]; then
     _orig_n="$#"
     _idx=0
     _past_dd=0
-    _replaced=0
+    _skip_next=0
     while [ "$_idx" -lt "$_orig_n" ]; do
       _cur="$1"
       shift
       _idx=$((_idx + 1))
+      if [ "$_skip_next" -eq 1 ]; then
+        _skip_next=0
+        set -- "$@" "$_cur"
+        continue
+      fi
       if [ "$_past_dd" -eq 0 ] && [ "$_cur" = "--" ]; then
         _past_dd=1
         set -- "$@" "$_cur"
         continue
       fi
-      if [ "$_past_dd" -eq 0 ] && [ "$_cur" = "--qr=auto" ]; then
-        if [ "$_replaced" -eq 0 ]; then
-          set -- "$@" "$_resolved_flag"
-          _replaced=1
+      if [ "$_past_dd" -eq 0 ]; then
+        case "$_cur" in
+          --qr|--qr=unicode|--qr=ascii|--qr=auto)
+            continue
+            ;;
+        esac
+        if is_invite_value_flag "$_cur"; then
+          _skip_next=1
         fi
-        continue
       fi
       set -- "$@" "$_cur"
     done
-    if [ -n "$_extra_cols" ]; then
-      run_in_keyholder_cmd none "$_extra_cols" "$@"
-    else
-      run_in_keyholder_cmd none "$@"
-    fi
-    return $?
   fi
 
   if [ "$_resolved_flag" = "--qr-no-color" ] && [ "$_has_qr_nocolor" -eq 1 ]; then

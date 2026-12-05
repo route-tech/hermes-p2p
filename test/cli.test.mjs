@@ -45,8 +45,15 @@ import {
   validateTrustedAncestry
 } from '../src/state.mjs'
 import { runDockerInit } from '../src/init-docker.mjs'
-import { main as cliMain, parseArgv } from '../src/cli.mjs'
-import { QR_CAPTION, QR_NO_COLOR_AUTO_NOTE, QR_NO_COLOR_FORCED_NOTE, QR_SGR_BLACK_ON_WHITE } from '../src/qr-render.mjs'
+import { CLI_VALUE_FLAGS, INVITE_VALUE_FLAGS, main as cliMain, parseArgv } from '../src/cli.mjs'
+import {
+  QR_CAPTION,
+  QR_CAPTION_ASCII,
+  QR_FORWARD_VALUE_FLAGS,
+  QR_NO_COLOR_AUTO_NOTE,
+  QR_NO_COLOR_FORCED_NOTE,
+  QR_SGR_BLACK_ON_WHITE
+} from '../src/qr-render.mjs'
 import { cleanTestEnv, mkTempDir, runWithPty } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -1670,8 +1677,21 @@ test('QR invite stream contract matrix (real PTY + injected streams), flags, --j
       ['--state', stateDir, 'invite', '--qr-columns=1001'],
       ['--state', stateDir, 'invite', '--qr-columns=abc'],
       ['--state', stateDir, 'invite', '--qr-columns'],
+      ['--state', stateDir, 'invite', '--qr-too-narrow=0'],
+      ['--state', stateDir, 'invite', '--qr-too-narrow=20'],
+      ['--state', stateDir, 'invite', '--qr-too-narrow=abc'],
+      ['--state', stateDir, 'invite', '--qr-columns=80', '--qr-too-narrow=15'],
       ['--state', stateDir, 'invite', '--qr-only'],
-      ['--state', stateDir, 'invite', '--qr-file', '/tmp/nope.png']
+      ['--state', stateDir, 'invite', '--qr-file', '/tmp/nope.png'],
+      // QR flags outside `invite` MUST be rejected with UsageError (exit 2)
+      ['--state', stateDir, 'list', '--qr'],
+      ['--state', stateDir, '--qr', 'key'],
+      ['--state', stateDir, 'status', '--no-qr'],
+      ['--state', stateDir, 'key', '--qr-columns=80'],
+      ['--state', stateDir, 'key', '--qr-too-narrow=15'],
+      ['--state', stateDir, 'list', '--qr-no-color'],
+      ['--qr', 'version'],
+      ['--qr']
     ]
     for (const argv of badInvocations) {
       const rBad = runCli(argv)
@@ -1752,7 +1772,19 @@ test('QR invite stream contract matrix (real PTY + injected streams), flags, --j
     assert.ok(rPtyNoColor.stderr.includes(QR_NO_COLOR_AUTO_NOTE))
     assert.equal(rPtyNoColor.stderr.includes('\x1b'), false)
 
-    // 8. Forced --qr=ascii before subcommand (`bin/hermes-p2p --qr=ascii invite`) with NO_COLOR=1 -> uncoloured ASCII + polarity note
+    // 7b. Real PTY + empty NO_COLOR='' -> per no-color.org, empty NO_COLOR does NOT suppress colour!
+    const rPtyEmptyNoColor = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'pty-empty-nocolor'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8', NO_COLOR: '' }),
+      stdoutTty: true,
+      stderrTty: true,
+      cols: 100
+    })
+    assert.equal(rPtyEmptyNoColor.status, 0, rPtyEmptyNoColor.stderr)
+    assert.equal(rPtyEmptyNoColor.stderr.includes(QR_NO_COLOR_AUTO_NOTE), false)
+    assert.ok(rPtyEmptyNoColor.stderr.includes(QR_SGR_BLACK_ON_WHITE))
+    assert.ok(rPtyEmptyNoColor.stderr.includes(QR_CAPTION))
+
+    // 8. Forced --qr=ascii before subcommand (`bin/hermes-p2p --qr=ascii invite`) with NO_COLOR=1 -> uncoloured ASCII + polarity note + pure ASCII caption
     const rForcedAscii = runCli(['--qr=ascii', '--state', stateDir, 'invite', '--label', 'forced-ascii'], {
       NO_COLOR: '1',
       COLUMNS: '160'
@@ -1762,7 +1794,19 @@ test('QR invite stream contract matrix (real PTY + injected streams), flags, --j
     assert.equal(rForcedAscii.stderr.includes('\x1b'), false, 'forced NO_COLOR QR must contain zero ANSI escapes')
     assert.ok(rForcedAscii.stderr.includes('##'))
     assert.ok(rForcedAscii.stderr.includes(QR_NO_COLOR_FORCED_NOTE))
-    assert.ok(rForcedAscii.stderr.includes(QR_CAPTION))
+    assert.ok(rForcedAscii.stderr.includes(QR_CAPTION_ASCII))
+    assert.equal(/^[\x00-\x7f]*$/.test(rForcedAscii.stderr), true, 'ASCII-mode stderr output must be pure 7-bit ASCII')
+
+    // 8b. Width comes from stderr only: stdout TTY (60 cols) + stderr pipe + --qr=ascii must NOT suppress at 60 cols!
+    const rStdoutOnlyNarrow = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'stderr-only-width', '--qr=ascii'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      stdoutTty: true,
+      stderrTty: false,
+      cols: 60
+    })
+    assert.equal(rStdoutOnlyNarrow.status, 0, rStdoutOnlyNarrow.stderr)
+    assert.ok(rStdoutOnlyNarrow.stderr.includes('##'), 'piped stderr must not inherit narrow stdout TTY width')
+    assert.equal(rStdoutOnlyNarrow.stderr.includes('too narrow'), false)
 
     // 9. --json schema is completely unchanged (frozen: NO link field, NO QR art even on TTY or with --qr=ascii)
     const rJsonTty = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'json-tty', '--json', '--qr=ascii'], {
@@ -1780,12 +1824,18 @@ test('QR invite stream contract matrix (real PTY + injected streams), flags, --j
     )
     assert.equal('link' in jsonDoc, false, '--json schema is frozen and must NOT add a link field')
 
-    // 10. Narrow width (--qr-columns=40) -> NO QR + width note, exit 0, code printed
+    // 10. Narrow width (--qr-columns=40 and --qr-too-narrow=15) -> NO QR + exact real width note, exit 0, code printed
     const rNarrow = runCli(['--state', stateDir, 'invite', '--label', 'narrow', '--qr=unicode', '--qr-columns=40'])
     assert.equal(rNarrow.status, 0, rNarrow.stderr)
     assert.match(rNarrow.stdout, /^hermes-p2p-v1:/)
     assert.match(rNarrow.stderr, /40 cols.*too narrow/i)
     assert.equal(rNarrow.stderr.includes('\u2588'), false)
+
+    const rVeryNarrow = runCli(['--state', stateDir, 'invite', '--label', 'narrow15', '--qr=unicode', '--qr-too-narrow=15'])
+    assert.equal(rVeryNarrow.status, 0, rVeryNarrow.stderr)
+    assert.match(rVeryNarrow.stdout, /^hermes-p2p-v1:/)
+    assert.match(rVeryNarrow.stderr, /15 cols.*too narrow/i)
+    assert.equal(rVeryNarrow.stderr.includes('20 cols'), false)
 
     // 11. Injected throwing QR encoder -> invite STILL succeeds (exit 0, code printed, note on stderr)
     const outFail = makeMemStream(true, 120)
@@ -1920,7 +1970,92 @@ process.exit(r.status ?? 1)
     assert.ok(t6.cap.childArgv.includes('--qr-no-color'))
     assert.equal(t6.r.stderr.includes('\x1b'), false)
     assert.ok(t6.r.stderr.includes('##'))
+    assert.ok(t6.r.stderr.includes(QR_CAPTION_ASCII))
+
+    // 6. Option values shaped like QR flags stay intact (never rewritten or mistaken for flags)
+    const t7 = runRootPty(['invite', '--label', '--qr=auto', '--name-hint', '--no-qr'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: true, stderrTty: true, cols: 100 })
+    assert.equal(t7.r.status, 0, t7.r.stderr)
+    assert.equal(parseArgv(t7.cap.childArgv).cmdFlags.label, '--qr=auto')
+    assert.equal(parseArgv(t7.cap.childArgv).cmdFlags['name-hint'], '--no-qr')
+    assert.ok(t7.r.stderr.includes(QR_CAPTION))
+
+    const t7Pipe = runRootPty(['invite', '--label', '--qr=auto'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: false, stderrTty: false })
+    assert.equal(t7Pipe.r.status, 0, t7Pipe.r.stderr)
+    assert.equal(parseArgv(t7Pipe.cap.childArgv).cmdFlags.label, '--qr=auto')
+
+    // 7. Repeated --qr flags (--qr=ascii --qr=auto) follow last-flag-wins identically to direct CLI
+    const t8 = runRootPty(['invite', '--qr=ascii', '--qr=auto', '--label', 'repeat-pipe'], {
+      NO_COLOR: '1'
+    }, { stdoutTty: false, stderrTty: false })
+    assert.equal(t8.r.status, 0, t8.r.stderr)
+    assert.equal(t8.r.stderr.includes(QR_NO_COLOR_AUTO_NOTE), false)
+    assert.equal(t8.r.stderr.includes('##'), false)
+
+    // 8. Narrow 15-col TTY forwards --qr-too-narrow=15 and reports real width (15 cols, not 20 cols)
+    const t9 = runRootPty(['invite', '--label', 'root-narrow-15'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: true, stderrTty: true, cols: 15 })
+    assert.equal(t9.r.status, 0, t9.r.stderr)
+    assert.ok(t9.cap.childArgv.includes('--qr-too-narrow=15'))
+    assert.match(t9.r.stderr, /15 cols.*too narrow/i)
+    assert.equal(t9.r.stderr.includes('20 cols'), false)
+
+    // 9. Empty NO_COLOR='' on TTY renders coloured QR (per no-color.org)
+    const t10 = runRootPty(['invite', '--label', 'root-empty-nocolor'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      NO_COLOR: ''
+    }, { stdoutTty: true, stderrTty: true, cols: 100 })
+    assert.equal(t10.r.status, 0, t10.r.stderr)
+    assert.ok(t10.cap.childArgv.includes('--qr=unicode'))
+    assert.equal(t10.cap.childArgv.includes('--qr-no-color'), false)
+    assert.ok(t10.r.stderr.includes(QR_SGR_BLACK_ON_WHITE))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('forwarding & subcommand scanner value-flag lists stay in sync with parseArgv', () => {
+  const cliAll = [...CLI_VALUE_FLAGS].sort()
+  const inviteExpected = [...INVITE_VALUE_FLAGS].sort()
+  assert.deepEqual(
+    [...QR_FORWARD_VALUE_FLAGS].sort(),
+    inviteExpected,
+    'src/qr-render.mjs QR_FORWARD_VALUE_FLAGS must match INVITE_VALUE_FLAGS from parseArgv'
+  )
+
+  const extractCaseFlags = (src, fnName) => {
+    const fnRe = new RegExp(`^${fnName}\\(\\) \\{[\\s\\S]*?^\\}`, 'm')
+    const fnMatch = fnRe.exec(src)
+    assert.ok(fnMatch, `function ${fnName} not found`)
+    const lineMatch = /^\s*(--instance\|[^\n)]+)\)/m.exec(fnMatch[0])
+    assert.ok(lineMatch, `value-flag case arm not found in ${fnName}`)
+    return lineMatch[1].split('|').sort()
+  }
+
+  const binSrc = fs.readFileSync(BIN_CLI, 'utf8')
+  const installSrc = fs.readFileSync(path.join(REPO, 'install.sh'), 'utf8')
+
+  assert.deepEqual(
+    extractCaseFlags(binSrc, 'find_subcmd'),
+    cliAll,
+    'bin/hermes-p2p find_subcmd value flags must match parseArgv CLI_VALUE_FLAGS'
+  )
+  assert.deepEqual(
+    extractCaseFlags(installSrc, 'find_subcmd'),
+    cliAll,
+    'install.sh find_subcmd value flags must match parseArgv CLI_VALUE_FLAGS'
+  )
+  assert.deepEqual(
+    extractCaseFlags(installSrc, 'is_invite_value_flag'),
+    inviteExpected,
+    'install.sh is_invite_value_flag must match INVITE_VALUE_FLAGS from parseArgv'
+  )
 })

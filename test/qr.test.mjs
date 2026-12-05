@@ -8,17 +8,24 @@ import { fileURLToPath } from 'node:url'
 import { QrCode, QrSegment } from '../src/qrcodegen.mjs'
 import {
   QR_CAPTION,
+  QR_CAPTION_ASCII,
   QR_MAX_BYTE_CAPACITY,
   QR_NO_COLOR_AUTO_NOTE,
   QR_NO_COLOR_FORCED_NOTE,
   QR_QUIET_ZONE,
   QR_SGR_BLACK_ON_WHITE,
+  QR_SGR_BLACK_ON_WHITE_BASIC,
   QR_SGR_RESET,
   buildForwardedQrArgs,
+  detectQrSgr,
+  detectTerminalColumns,
   detectTerminalStyle,
   encodeQr,
+  formatForwardedColumnsFlag,
   formatInviteQr,
+  isNoColor,
   parseQrColumns,
+  parseQrTooNarrow,
   renderQrAscii,
   renderQrPgm,
   renderQrPng,
@@ -438,7 +445,7 @@ test('formatInviteQr handles NO_COLOR, TERM=dumb, non-UTF-8 locale, narrow width
   assert.ok(autoUni.output.includes(QR_SGR_BLACK_ON_WHITE))
   assert.ok(autoUni.output.includes(QR_CAPTION))
 
-  // 3. TERM=dumb -> ascii style, STILL black-on-white SGR (per D5)
+  // 3. TERM=dumb -> ascii style, basic 30;47 fallback SGR, and pure ASCII caption/output (no — / →)
   const dumb = formatInviteQr(minimalLink, {
     mode: 'auto',
     isStdoutTty: true,
@@ -449,14 +456,42 @@ test('formatInviteQr handles NO_COLOR, TERM=dumb, non-UTF-8 locale, narrow width
   assert.equal(dumb.rendered, true)
   assert.equal(dumb.style, 'ascii')
   assert.ok(dumb.output.includes('##'))
-  assert.ok(dumb.output.includes(QR_SGR_BLACK_ON_WHITE))
+  assert.ok(dumb.output.includes(QR_SGR_BLACK_ON_WHITE_BASIC))
+  assert.ok(dumb.output.includes(QR_CAPTION_ASCII))
+  assert.equal(/^[\x00-\x7f]*$/.test(dumb.output), true, 'ASCII-mode QR + caption must be pure 7-bit ASCII')
 
-  // 4. Non-UTF-8 locale (C / POSIX / ISO-8859-1) -> ascii style
+  // 3b. SGR bright-white default (30;107) and limited-color fallback (30;47)
+  assert.equal(QR_SGR_BLACK_ON_WHITE, '\x1b[30;107m')
+  assert.equal(QR_SGR_BLACK_ON_WHITE_BASIC, '\x1b[30;47m')
+  assert.equal(detectQrSgr({ TERM: 'xterm-256color' }), QR_SGR_BLACK_ON_WHITE)
+  assert.equal(detectQrSgr({}), QR_SGR_BLACK_ON_WHITE)
+  assert.equal(detectQrSgr({ TERM: 'linux' }), QR_SGR_BLACK_ON_WHITE_BASIC)
+  assert.equal(detectQrSgr({ TERM: 'dumb' }), QR_SGR_BLACK_ON_WHITE_BASIC)
+  assert.equal(detectQrSgr({ TERM: 'vt100' }), QR_SGR_BLACK_ON_WHITE_BASIC)
+  assert.equal(detectQrSgr({ TERM: 'ansi' }), QR_SGR_BLACK_ON_WHITE_BASIC)
+
+  // 4. Non-UTF-8 locale (C / POSIX / ISO-8859-1) -> ascii style with bright-white SGR and ASCII-only caption
   assert.equal(detectTerminalStyle({ TERM: 'xterm', LANG: 'C' }), 'ascii')
   assert.equal(detectTerminalStyle({ TERM: 'xterm', LC_ALL: 'POSIX', LANG: 'en_US.UTF-8' }), 'ascii')
   assert.equal(detectTerminalStyle({ TERM: 'xterm', LC_CTYPE: 'C.utf8', LANG: 'C' }), 'unicode')
+  const nonUtf8 = formatInviteQr(minimalLink, {
+    mode: 'auto',
+    isStdoutTty: true,
+    isStderrTty: true,
+    columns: 140,
+    env: { TERM: 'xterm-256color', LANG: 'C' }
+  })
+  assert.equal(nonUtf8.rendered, true)
+  assert.equal(nonUtf8.style, 'ascii')
+  assert.ok(nonUtf8.output.includes(QR_SGR_BLACK_ON_WHITE))
+  assert.ok(nonUtf8.output.includes(QR_CAPTION_ASCII))
+  assert.equal(/^[\x00-\x7f]*$/.test(nonUtf8.output), true, 'non-UTF-8 ASCII fallback must be pure 7-bit ASCII')
 
-  // 5. NO_COLOR in auto mode on TTY -> NO QR, exact suppression note
+  // 5. NO_COLOR semantics per no-color.org (present AND non-empty only!)
+  assert.equal(isNoColor({}), false)
+  assert.equal(isNoColor({ NO_COLOR: '' }), false)
+  assert.equal(isNoColor({ NO_COLOR: '1' }), true)
+  assert.equal(isNoColor({ NO_COLOR: '0' }), true)
   const noColorAuto = formatInviteQr(minimalLink, {
     mode: 'auto',
     isStdoutTty: true,
@@ -469,7 +504,7 @@ test('formatInviteQr handles NO_COLOR, TERM=dumb, non-UTF-8 locale, narrow width
   assert.equal(noColorAuto.reason, 'no_color')
   assert.equal(noColorAuto.output, `${QR_NO_COLOR_AUTO_NOTE}\n`)
 
-  // 6. NO_COLOR with forced --qr=ascii -> uncoloured ASCII + polarity note + caption (zero ANSI escapes!)
+  // 6. NO_COLOR with forced --qr=ascii -> uncoloured ASCII + polarity note + ASCII caption (zero ANSI escapes, pure ASCII!)
   const noColorForced = formatInviteQr(minimalLink, {
     mode: 'ascii',
     isStdoutTty: false,
@@ -483,9 +518,10 @@ test('formatInviteQr handles NO_COLOR, TERM=dumb, non-UTF-8 locale, narrow width
   assert.equal(noColorForced.output.includes('\x1b'), false, 'forced NO_COLOR output must contain zero ANSI escapes')
   assert.ok(noColorForced.output.includes('##'))
   assert.ok(noColorForced.output.includes(QR_NO_COLOR_FORCED_NOTE))
-  assert.ok(noColorForced.output.includes(QR_CAPTION))
+  assert.ok(noColorForced.output.includes(QR_CAPTION_ASCII))
+  assert.equal(/^[\x00-\x7f]*$/.test(noColorForced.output), true, 'forced ASCII mode output must be pure 7-bit ASCII')
 
-  // 7. Narrow terminal width -> NO QR (never wraps or crops), prints note with required width
+  // 7. Narrow terminal width -> NO QR (never wraps or crops), prints note with exact real width
   const narrow = formatInviteQr(minimalLink, {
     mode: 'unicode',
     columns: 64 // needs 65 cols
@@ -494,6 +530,14 @@ test('formatInviteQr handles NO_COLOR, TERM=dumb, non-UTF-8 locale, narrow width
   assert.equal(narrow.reason, 'too_narrow')
   assert.match(narrow.output, /64 cols.*65 cols/)
   assert.equal(narrow.output.includes('\u2588'), false)
+
+  const veryNarrow = formatInviteQr(minimalLink, {
+    mode: 'unicode',
+    columns: 15
+  })
+  assert.equal(veryNarrow.rendered, false)
+  assert.equal(veryNarrow.reason, 'too_narrow')
+  assert.match(veryNarrow.output, /15 cols.*65 cols/)
 
   // Exact fit (65 cols) succeeds!
   const exactFit = formatInviteQr(minimalLink, { mode: 'unicode', columns: 65 })
@@ -508,13 +552,37 @@ test('formatInviteQr handles NO_COLOR, TERM=dumb, non-UTF-8 locale, narrow width
   assert.equal(encFail.reason, 'error')
   assert.match(encFail.output, /could not render QR/i)
 
-  // 9. parseQrColumns bounds (20..1000)
+  // 9. parseQrColumns (20..1000), parseQrTooNarrow (1..19), formatForwardedColumnsFlag, and stderr-only detectTerminalColumns
   assert.equal(parseQrColumns('20'), 20)
   assert.equal(parseQrColumns('1000'), 1000)
   assert.equal(parseQrColumns('19'), null)
   assert.equal(parseQrColumns('1001'), null)
   assert.equal(parseQrColumns('80px'), null)
   assert.equal(parseQrColumns('-10'), null)
+  assert.equal(parseQrTooNarrow('1'), 1)
+  assert.equal(parseQrTooNarrow('15'), 15)
+  assert.equal(parseQrTooNarrow('19'), 19)
+  assert.equal(parseQrTooNarrow('0'), null)
+  assert.equal(parseQrTooNarrow('20'), null)
+  assert.equal(parseQrTooNarrow('abc'), null)
+  assert.equal(formatForwardedColumnsFlag(15), '--qr-too-narrow=15')
+  assert.equal(formatForwardedColumnsFlag(20), '--qr-columns=20')
+  assert.equal(formatForwardedColumnsFlag(1200), '--qr-columns=1000')
+  assert.equal(formatForwardedColumnsFlag(0), null)
+
+  // detectTerminalColumns checks stderr ONLY (never falls back to stdout.columns)
+  assert.equal(
+    detectTerminalColumns({ stderrStream: { isTTY: false }, stdoutStream: { isTTY: true, columns: 60 }, env: {} }),
+    null
+  )
+  assert.equal(
+    detectTerminalColumns({ stderrStream: { isTTY: false }, stdoutStream: { isTTY: true, columns: 60 }, env: { COLUMNS: '140' } }),
+    140
+  )
+  assert.equal(
+    detectTerminalColumns({ stderrStream: { isTTY: true, columns: 92 }, env: { COLUMNS: '60' } }),
+    92
+  )
 })
 
 test('committed test/qr-fixtures PNGs + links match fresh encoder, parse cleanly, and verify PGM/PNG file writers', () => {
@@ -660,5 +728,134 @@ test('buildForwardedQrArgs respects explicit user flags, host TTY/NO_COLOR/TERM/
       env: {}
     }),
     ['invite', '--no-qr', '--', 'extra']
+  )
+
+  // Value-taking option operands are NEVER mistaken for flags or rewritten
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--label', '--qr=auto'], {
+      isStdoutTty: false,
+      isStderrTty: false,
+      stderrStream: { isTTY: false },
+      env: {}
+    }),
+    ['invite', '--label', '--qr=auto', '--no-qr']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--name-hint', '--no-qr'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 100 },
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    ['invite', '--name-hint', '--no-qr', '--qr=unicode', '--qr-columns=100']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--label', '--json'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 100 },
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    ['invite', '--label', '--json', '--qr=unicode', '--qr-columns=100']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--label', '--'], {
+      isStdoutTty: false,
+      isStderrTty: false,
+      stderrStream: { isTTY: false },
+      env: {}
+    }),
+    ['invite', '--label', '--', '--no-qr']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=auto', '--label', '--qr=auto'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 90 },
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    ['invite', '--label', '--qr=auto', '--qr=unicode', '--qr-columns=90']
+  )
+
+  // Repeated --qr flags follow parseArgv last-flag-wins semantics
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=ascii', '--qr=auto'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 100 },
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    ['invite', '--qr=unicode', '--qr-columns=100']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=ascii', '--qr=auto'], {
+      isStdoutTty: false,
+      isStderrTty: false,
+      stderrStream: { isTTY: false },
+      env: { NO_COLOR: '1' }
+    }),
+    ['invite', '--no-qr']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=ascii', '--qr=auto'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 100 },
+      env: { LANG: 'en_US.UTF-8', NO_COLOR: '1' }
+    }),
+    ['invite', '--qr-no-color']
+  )
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=auto', '--qr=ascii'], {
+      isStdoutTty: false,
+      isStderrTty: false,
+      stderrStream: { isTTY: false },
+      env: { COLUMNS: '140', NO_COLOR: '1' }
+    }),
+    ['invite', '--qr=auto', '--qr=ascii', '--qr-columns=140', '--qr-no-color']
+  )
+  // Invalid --qr value is preserved unmodified so child raises UsageError (exit 2)
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=bogus', '--qr=auto'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 100 },
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    ['invite', '--qr=bogus', '--qr=auto']
+  )
+
+  // Narrow width (< 20 cols) forwards real width via --qr-too-narrow=N (never clamps up to 20)
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 15 },
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    ['invite', '--qr=unicode', '--qr-too-narrow=15']
+  )
+
+  // Empty NO_COLOR='' is ignored per no-color.org (only present AND non-empty disables colour)
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite'], {
+      isStdoutTty: true,
+      isStderrTty: true,
+      stderrStream: { isTTY: true, columns: 100 },
+      env: { TERM: 'xterm-256color', LANG: 'en_US.UTF-8', NO_COLOR: '' }
+    }),
+    ['invite', '--qr=unicode', '--qr-columns=100']
+  )
+
+  // Width comes from stderr only (never stdout.columns)
+  assert.deepEqual(
+    buildForwardedQrArgs(['invite', '--qr=ascii'], {
+      isStdoutTty: true,
+      isStderrTty: false,
+      stderrStream: { isTTY: false },
+      stdoutStream: { isTTY: true, columns: 60 },
+      env: {}
+    }),
+    ['invite', '--qr=ascii']
   )
 })

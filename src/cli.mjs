@@ -49,7 +49,8 @@ import {
   detectTerminalColumns,
   formatInviteQr,
   isNoColor,
-  parseQrColumns
+  parseQrColumns,
+  parseQrTooNarrow
 } from './qr-render.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -183,6 +184,16 @@ function formatExpiredInvites (invExpired) {
   })
 }
 
+export const CLI_VALUE_FLAGS = new Set([
+  '--instance', '-i', '--state', '--config-dir',
+  '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version',
+  '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image',
+  '--gateway-uid', '--gateway-gid'
+])
+
+// Value-taking flags applicable to `invite` forwarding (excludes `--version`, which is boolean outside `upgrade`).
+export const INVITE_VALUE_FLAGS = new Set([...CLI_VALUE_FLAGS].filter(f => f !== '--version'))
+
 export function parseArgv (argv) {
   const opts = {
     instance: null,
@@ -195,12 +206,7 @@ export function parseArgv (argv) {
     cmdArgs: []
   }
 
-  const VALUE_FLAGS = new Set([
-    '--instance', '-i', '--state', '--config-dir',
-    '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version',
-    '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image',
-    '--gateway-uid', '--gateway-gid'
-  ])
+  const VALUE_FLAGS = CLI_VALUE_FLAGS
   const cmdFlags = {}
   const positionals = []
   let seenQr = false
@@ -247,6 +253,7 @@ export function parseArgv (argv) {
       cmdFlags['no-qr'] = true
       continue
     }
+    // Internal host-forwarding flags (D6): --qr-columns=20..1000, --qr-too-narrow=1..19, --qr-no-color.
     if (a.startsWith('--qr-columns=')) {
       const rawCols = a.slice('--qr-columns='.length)
       const cols = parseQrColumns(rawCols)
@@ -254,6 +261,15 @@ export function parseArgv (argv) {
         throw new UsageError(`invalid --qr-columns value ${JSON.stringify(rawCols)} (expected integer 20-1000)`)
       }
       cmdFlags['qr-columns'] = cols
+      continue
+    }
+    if (a.startsWith('--qr-too-narrow=')) {
+      const rawCols = a.slice('--qr-too-narrow='.length)
+      const cols = parseQrTooNarrow(rawCols)
+      if (cols === null) {
+        throw new UsageError(`invalid --qr-too-narrow value ${JSON.stringify(rawCols)} (expected integer 1-19)`)
+      }
+      cmdFlags['qr-too-narrow'] = cols
       continue
     }
     if (a === '--qr-no-color') {
@@ -318,6 +334,22 @@ export function parseArgv (argv) {
 
   if (seenQr && seenNoQr) {
     throw new UsageError('cannot combine --qr and --no-qr')
+  }
+  if (cmdFlags['qr-columns'] !== undefined && cmdFlags['qr-too-narrow'] !== undefined) {
+    throw new UsageError('cannot combine --qr-columns and --qr-too-narrow')
+  }
+
+  const usedQrFlag = seenQr
+    ? '--qr'
+    : (seenNoQr
+        ? '--no-qr'
+        : (cmdFlags['qr-columns'] !== undefined
+            ? '--qr-columns'
+            : (cmdFlags['qr-too-narrow'] !== undefined
+                ? '--qr-too-narrow'
+                : (cmdFlags['qr-no-color'] ? '--qr-no-color' : null))))
+  if (usedQrFlag && opts.cmd !== 'invite') {
+    throw new UsageError(`${usedQrFlag} is only supported with the invite command`)
   }
 
   opts.cmdFlags = cmdFlags
@@ -908,8 +940,8 @@ export async function main (argv = process.argv.slice(2), io = {}) {
             isStdoutTty: Boolean(stdoutStream.isTTY),
             isStderrTty: Boolean(stderrStream.isTTY),
             stderrStream,
-            stdoutStream,
-            env
+            env,
+            valueFlags: INVITE_VALUE_FLAGS
           })
         : argv
       const reexec = maybeReexecAsKeyHolder({
@@ -1057,7 +1089,9 @@ export async function main (argv = process.argv.slice(2), io = {}) {
           const qrMode = opts.cmdFlags['no-qr'] ? 'off' : (opts.cmdFlags.qr || 'auto')
           const qrCols = opts.cmdFlags['qr-columns'] !== undefined
             ? opts.cmdFlags['qr-columns']
-            : detectTerminalColumns({ stderrStream, stdoutStream, env })
+            : (opts.cmdFlags['qr-too-narrow'] !== undefined
+                ? opts.cmdFlags['qr-too-narrow']
+                : detectTerminalColumns({ stderrStream, env }))
           const qrNoColor = Boolean(opts.cmdFlags['qr-no-color']) || isNoColor(env)
           const hostAutoNoColor = Boolean(opts.cmdFlags['qr-no-color']) && qrMode === 'auto'
           const link = encodePairingLink(res.code)

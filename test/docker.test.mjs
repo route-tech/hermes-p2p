@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { runDockerInit } from '../src/init-docker.mjs'
 import { acquireServerQuiescenceLock, configSha, createOrReadKey, inspectSeed, pairDevice, parseBootstrapList, readEffectiveDevices, restoreStateBackup } from '../src/state.mjs'
-import { QR_CAPTION, QR_NO_COLOR_AUTO_NOTE, QR_SGR_BLACK_ON_WHITE } from '../src/qr-render.mjs'
+import { QR_CAPTION, QR_CAPTION_ASCII, QR_NO_COLOR_AUTO_NOTE, QR_SGR_BLACK_ON_WHITE } from '../src/qr-render.mjs'
 import { cleanTestEnv, mkTempDir, runWithPty } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -1140,6 +1140,7 @@ test('D6 Docker host shim QR argv forwarding (running + stopped paths), scanner 
 
     // Exercise BOTH running keyholder (docker exec -i) AND stopped one-shot (docker run --rm -i)!
     for (const khState of ['running', 'exited']) {
+      fs.rmSync(path.join(realStateDir, 'invites'), { recursive: true, force: true })
       const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
       st.managed[0].State = khState
       fs.writeFileSync(stateFile, JSON.stringify(st, null, 2))
@@ -1220,7 +1221,7 @@ test('D6 Docker host shim QR argv forwarding (running + stopped paths), scanner 
       assertNoTtyOrWidenedEnv(callE, `${khState}-explicit-noqr`)
       assert.equal(callE.some(a => a.startsWith('--qr=')), false)
 
-      // F. Both TTY + TERM=dumb -> forwards --qr=ascii
+      // F. Both TTY + TERM=dumb -> forwards --qr=ascii with pure ASCII caption
       fs.writeFileSync(logFile, '')
       const rDumb = runWithPty(shimPath, ['--instance', 'qrd', 'invite', '--label', `dumb-${khState}`], {
         env: cleanTestEnv({ ...baseEnv, TERM: 'dumb', LANG: 'en_US.UTF-8' }),
@@ -1230,9 +1231,97 @@ test('D6 Docker host shim QR argv forwarding (running + stopped paths), scanner 
       })
       assert.equal(rDumb.status, 0, rDumb.stderr)
       assert.ok(rDumb.stderr.includes('##'))
+      assert.ok(rDumb.stderr.includes(QR_CAPTION_ASCII))
+      assert.equal(/^[\x00-\x7f]*$/.test(rDumb.stderr), true, `${khState}: TERM=dumb ASCII output must be pure 7-bit ASCII`)
       const callF = readDockerCalls().find(c => c[0] === wantDockerSub)
       assertNoTtyOrWidenedEnv(callF, `${khState}-dumb`)
       assert.ok(callF.includes('--qr=ascii'))
+
+      // G. Flag-shaped option values (`--label --qr=auto`, `--name-hint --no-qr`, `--label --json`) stay intact!
+      fs.writeFileSync(logFile, '')
+      const rFlagLabel = spawnSync(shimPath, ['--instance', 'qrd', 'invite', '--label', '--qr=auto'], {
+        encoding: 'utf8',
+        env: cleanTestEnv(baseEnv)
+      })
+      assert.equal(rFlagLabel.status, 0, rFlagLabel.stderr)
+      assert.ok(rFlagLabel.stderr.includes('label=--qr=auto'), `${khState}: --label --qr=auto must stay intact`)
+      const callG1 = readDockerCalls().find(c => c[0] === wantDockerSub)
+      assertNoTtyOrWidenedEnv(callG1, `${khState}-flag-label`)
+      const lblIdx = callG1.indexOf('--label')
+      assert.equal(callG1[lblIdx + 1], '--qr=auto', `${khState}: forwarder must never rewrite --label operand`)
+
+      fs.writeFileSync(logFile, '')
+      const rFlagHint = runWithPty(shimPath, ['--instance', 'qrd', 'invite', '--name-hint', '--no-qr', '--label', `hint-${khState}`], {
+        env: cleanTestEnv({ ...baseEnv, TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+        stdoutTty: true,
+        stderrTty: true,
+        cols: 100
+      })
+      assert.equal(rFlagHint.status, 0, rFlagHint.stderr)
+      assert.ok(rFlagHint.stderr.includes(QR_CAPTION), `${khState}: --name-hint --no-qr must not suppress host TTY QR`)
+      const callG2 = readDockerCalls().find(c => c[0] === wantDockerSub)
+      assertNoTtyOrWidenedEnv(callG2, `${khState}-flag-hint`)
+      const hintIdx = callG2.indexOf('--name-hint')
+      assert.equal(callG2[hintIdx + 1], '--no-qr', `${khState}: --name-hint operand must stay intact`)
+
+      // H. Repeated --qr flags (`--qr=ascii --qr=auto`) follow last-flag-wins identically to direct CLI
+      fs.writeFileSync(logFile, '')
+      const rRepPipe = spawnSync(shimPath, ['--instance', 'qrd', 'invite', '--qr=ascii', '--qr=auto', '--label', `rep-pipe-${khState}`], {
+        encoding: 'utf8',
+        env: cleanTestEnv({ ...baseEnv, NO_COLOR: '1' })
+      })
+      assert.equal(rRepPipe.status, 0, rRepPipe.stderr)
+      assert.equal(rRepPipe.stderr.includes(QR_NO_COLOR_AUTO_NOTE), false, `${khState}: non-TTY --qr=ascii --qr=auto + NO_COLOR must stay silent`)
+      assert.equal(rRepPipe.stderr.includes('##'), false)
+      const callH1 = readDockerCalls().find(c => c[0] === wantDockerSub)
+      assertNoTtyOrWidenedEnv(callH1, `${khState}-repeat-pipe`)
+      assert.ok(callH1.includes('--no-qr'))
+      assert.equal(callH1.includes('--qr-no-color'), false)
+
+      fs.writeFileSync(logFile, '')
+      const rRepTty = runWithPty(shimPath, ['--instance', 'qrd', 'invite', '--qr=ascii', '--qr=auto', '--label', `rep-tty-${khState}`], {
+        env: cleanTestEnv({ ...baseEnv, TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+        stdoutTty: true,
+        stderrTty: true,
+        cols: 100
+      })
+      assert.equal(rRepTty.status, 0, rRepTty.stderr)
+      assert.ok(rRepTty.stderr.includes(QR_CAPTION))
+      const callH2 = readDockerCalls().find(c => c[0] === wantDockerSub)
+      assertNoTtyOrWidenedEnv(callH2, `${khState}-repeat-tty`)
+      assert.ok(callH2.includes('--qr=unicode'))
+      assert.equal(callH2.includes('--qr=ascii'), false)
+
+      // I. Narrow 15-col TTY forwards --qr-too-narrow=15 and reports exact width (15 cols, not 20 cols)
+      fs.writeFileSync(logFile, '')
+      const rNarrow15 = runWithPty(shimPath, ['--instance', 'qrd', 'invite', '--label', `narrow15-${khState}`], {
+        env: cleanTestEnv({ ...baseEnv, TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+        stdoutTty: true,
+        stderrTty: true,
+        cols: 15
+      })
+      assert.equal(rNarrow15.status, 0, rNarrow15.stderr)
+      assert.match(rNarrow15.stderr, /15 cols.*too narrow/i)
+      assert.equal(rNarrow15.stderr.includes('20 cols'), false)
+      const callI = readDockerCalls().find(c => c[0] === wantDockerSub)
+      assertNoTtyOrWidenedEnv(callI, `${khState}-narrow15`)
+      assert.ok(callI.includes('--qr-too-narrow=15'))
+
+      // J. Empty NO_COLOR='' on both TTY renders coloured QR (per no-color.org)
+      fs.writeFileSync(logFile, '')
+      const rEmptyNoCol = runWithPty(shimPath, ['--instance', 'qrd', 'invite', '--label', `emptynocol-${khState}`], {
+        env: cleanTestEnv({ ...baseEnv, TERM: 'xterm-256color', LANG: 'en_US.UTF-8', NO_COLOR: '' }),
+        stdoutTty: true,
+        stderrTty: true,
+        cols: 96
+      })
+      assert.equal(rEmptyNoCol.status, 0, rEmptyNoCol.stderr)
+      assert.ok(rEmptyNoCol.stderr.includes(QR_SGR_BLACK_ON_WHITE))
+      assert.equal(rEmptyNoCol.stderr.includes(QR_NO_COLOR_AUTO_NOTE), false)
+      const callJ = readDockerCalls().find(c => c[0] === wantDockerSub)
+      assertNoTtyOrWidenedEnv(callJ, `${khState}-empty-nocolor`)
+      assert.ok(callJ.includes('--qr=unicode'))
+      assert.equal(callJ.includes('--qr-no-color'), false)
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

@@ -188,12 +188,8 @@ function parseLinkTrimmed (trimmed) {
     throw new PairingLinkError('malformed_link', 'pairing link has unsupported path')
   }
 
-  // Host dispatch (ASCII case-insensitive): unknown well-formed host -> unsupported_link.
-  const host = asciiLower(authority)
-  if (host !== PAIRING_LINK_HOST) {
-    throw new PairingLinkError('unsupported_link', 'unsupported pairing link action; update Angelos')
-  }
-
+  // Query syntax & code parameter checks run BEFORE host dispatch so that
+  // malformed_link always takes precedence over unsupported_link (D1/D2).
   // Query must be present and non-empty.
   if (query === null || query.length === 0) {
     throw new PairingLinkError('malformed_link', 'pairing link is missing code parameter')
@@ -231,7 +227,7 @@ function parseLinkTrimmed (trimmed) {
       if (bytesEqualAscii(keyBytes, 'code')) {
         throw new PairingLinkError('malformed_link', 'pairing link code key must not be percent-encoded')
       }
-      // Unknown parameters are syntactically validated (no '+', valid %XX) and otherwise ignored.
+      // Unknown parameters are syntactically validated (no '+', valid %XX) as raw bytes and ignored.
       if (rawVal !== null) {
         percentDecodeQueryPart(rawVal, { requirePrintableAscii: false })
       }
@@ -240,6 +236,13 @@ function parseLinkTrimmed (trimmed) {
 
   if (foundCode === null) {
     throw new PairingLinkError('malformed_link', 'pairing link is missing code parameter')
+  }
+
+  // Host dispatch (ASCII case-insensitive): only an otherwise well-formed link with an
+  // unknown host yields unsupported_link (runs before inner Invite Protocol v1 validation).
+  const host = asciiLower(authority)
+  if (host !== PAIRING_LINK_HOST) {
+    throw new PairingLinkError('unsupported_link', 'unsupported pairing link action; update Angelos')
   }
 
   return validateInnerInvite(foundCode, true)

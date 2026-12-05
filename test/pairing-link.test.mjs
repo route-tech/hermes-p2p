@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,6 +19,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const LINK_VECTORS_PATH = path.join(HERE, 'p2p-pairing-link-vectors.json')
 const INVITE_VECTORS_PATH = path.join(HERE, 'p2p-invite-vectors.json')
+const PROTOCOL_DOC_PATH = path.join(REPO, 'docs', 'protocol-v1.md')
 const PAIRING_LINK_SRC = path.join(REPO, 'src', 'pairing-link.mjs')
 
 test('pairing-link.mjs has zero network or native-addon imports', () => {
@@ -36,6 +38,8 @@ test('pairing-link.mjs has zero network or native-addon imports', () => {
 test('pairing-link golden vectors: schema, unique names, parsePairingInput & parsePairingLink conformance', () => {
   const doc = JSON.parse(fs.readFileSync(LINK_VECTORS_PATH, 'utf8'))
   assert.equal(doc.version, 1)
+  assert.equal(typeof doc.link_only_note, 'string')
+  assert.ok(doc.link_only_note.length > 0)
   assert.ok(Array.isArray(doc.valid) && doc.valid.length > 0)
   assert.ok(Array.isArray(doc.invalid) && doc.invalid.length > 0)
 
@@ -58,14 +62,16 @@ test('pairing-link golden vectors: schema, unique names, parsePairingInput & par
     assert.equal(parsed.invite.v, 1, `valid vector ${vec.name}: invite version mismatch`)
 
     if (vec.from_link) {
+      assert.equal(vec.link_only_error, undefined, `valid link vector ${vec.name} must not define link_only_error`)
       const linkOnly = parsePairingLink(vec.input)
       assert.equal(linkOnly.canonical_code, vec.canonical_code, `valid link vector ${vec.name}: parsePairingLink mismatch`)
       assert.equal(linkOnly.from_link, true)
     } else {
+      assert.equal(vec.link_only_error, 'not_hermes', `raw code vector ${vec.name} must explicitly pin link_only_error=not_hermes`)
       assert.throws(
         () => parsePairingLink(vec.input),
-        err => err instanceof PairingLinkError && err.code === 'not_hermes',
-        `raw code vector ${vec.name} must be rejected by parsePairingLink with not_hermes`
+        err => err instanceof PairingLinkError && err.code === vec.link_only_error,
+        `raw code vector ${vec.name} must be rejected by parsePairingLink with ${vec.link_only_error}`
       )
     }
   }
@@ -88,22 +94,69 @@ test('pairing-link golden vectors: schema, unique names, parsePairingInput & par
     }
     assert.equal(caught.message.includes('hermes-p2p-v1:'), false, `error message leaked invite prefix for ${vec.name}`)
 
-    // Check parsePairingLink behavior on every invalid vector:
-    // raw-code inner invite errors (starts with hermes-p2p-v1: and <= 16 KiB) become not_hermes in link-only mode;
-    // all other invalid vectors keep the exact same error code.
+    // Verify machine-readable link_only_error field consistency and parsePairingLink behavior:
+    // raw-code inner invite errors (starts with hermes-p2p-v1: and <= 16 KiB) must declare link_only_error='not_hermes';
+    // all other invalid vectors keep the exact same error code in link-only mode.
     const trimmed = vec.input.replace(/^[ \t\r\n\v\f]+|[ \t\r\n\v\f]+$/g, '')
-    const expectedLinkErr = (
+    const isRawInnerInvite = (
       Buffer.byteLength(trimmed, 'utf8') <= PAIRING_INPUT_MAX_BYTES &&
       trimmed.startsWith('hermes-p2p-v1:')
     )
-      ? 'not_hermes'
-      : vec.error
+    if (isRawInnerInvite) {
+      assert.equal(vec.link_only_error, 'not_hermes', `invalid raw vector ${vec.name} must pin link_only_error=not_hermes`)
+    } else {
+      assert.equal(vec.link_only_error, undefined, `non-raw invalid vector ${vec.name} must not override link_only_error`)
+    }
+    const expectedLinkErr = vec.link_only_error ?? vec.error
     assert.throws(
       () => parsePairingLink(vec.input),
       err => err instanceof PairingLinkError && err.code === expectedLinkErr,
       `invalid vector ${vec.name}: parsePairingLink expected ${expectedLinkErr}`
     )
   }
+})
+
+test('docs/protocol-v1.md SHA-256 pins match test/p2p-pairing-link-vectors.json and test/p2p-invite-vectors.json', () => {
+  const doc = fs.readFileSync(PROTOCOL_DOC_PATH, 'utf8')
+
+  const linkSha = crypto.createHash('sha256').update(fs.readFileSync(LINK_VECTORS_PATH)).digest('hex')
+  const linkMatch = /\[`test\/p2p-pairing-link-vectors\.json`\]\(\.\.\/test\/p2p-pairing-link-vectors\.json\)\s*\(SHA-256 `([0-9a-f]{64})`\)/.exec(doc)
+  assert.ok(linkMatch, 'docs/protocol-v1.md must pin the SHA-256 of test/p2p-pairing-link-vectors.json')
+  assert.equal(linkMatch[1], linkSha, 'docs/protocol-v1.md pairing-link vectors SHA-256 drifted from file')
+
+  const invSha = crypto.createHash('sha256').update(fs.readFileSync(INVITE_VECTORS_PATH)).digest('hex')
+  const invMatch = /\[`test\/p2p-invite-vectors\.json`\]\(\.\.\/test\/p2p-invite-vectors\.json\)\s*\([^)]*SHA-256 `([0-9a-f]{64})`\)/.exec(doc)
+  assert.ok(invMatch, 'docs/protocol-v1.md must pin the SHA-256 of test/p2p-invite-vectors.json')
+  assert.equal(invMatch[1], invSha, 'docs/protocol-v1.md invite vectors SHA-256 drifted from file')
+  assert.equal(invSha, '86d579a9b80e53f45044371e75d48ca54b94db979078ed8abbae18cb1781c6a1', 'invite vectors file must remain unchanged')
+})
+
+test('error precedence: all syntax checks run before host dispatch, and host dispatch runs before inner invite validation', () => {
+  const malformedCases = [
+    'hermes-p2p://future?code=%GG',
+    'hermes-p2p://future?x=%ZZ',
+    'hermes-p2p://future?code=a+b',
+    'hermes-p2p://future?code=a&code=b',
+    'hermes-p2p://future?%63ode=a',
+    'hermes-p2p://future',
+    'hermes-p2p://future?',
+    'hermes-p2p://future?x=1',
+    'hermes-p2p://future?code=a#frag',
+    'hermes-p2p://pair?code=bad&foo=%GG'
+  ]
+  for (const input of malformedCases) {
+    assert.throws(
+      () => parsePairingLink(input),
+      err => err instanceof PairingLinkError && err.code === 'malformed_link',
+      `expected malformed_link for ${input}`
+    )
+  }
+
+  // Well-formed unknown-host link with a non-v1 code yields unsupported_link (not invite:bad_prefix)
+  assert.throws(
+    () => parsePairingLink('hermes-p2p://future?code=v2-envelope-payload'),
+    err => err instanceof PairingLinkError && err.code === 'unsupported_link'
+  )
 })
 
 test('encodePairingLink emits canonical lowercase raw-code link for all valid invite vectors (state.mjs & invite.mjs)', () => {

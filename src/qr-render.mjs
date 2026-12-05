@@ -14,7 +14,8 @@ export const QR_MAX_BYTE_CAPACITY = 2953
 export const QR_COLUMNS_MIN = 20
 export const QR_COLUMNS_MAX = 1000
 
-export const QR_SGR_BLACK_ON_WHITE = '\x1b[30;47m'
+export const QR_SGR_BLACK_ON_WHITE = '\x1b[30;107m'
+export const QR_SGR_BLACK_ON_WHITE_BASIC = '\x1b[30;47m'
 export const QR_SGR_RESET = '\x1b[0m'
 
 export const QR_CAPTION =
@@ -22,12 +23,35 @@ export const QR_CAPTION =
   'Scan it with Angelos → Add gateway → Scan QR (preferred) or your camera app; ' +
   'clear the screen after pairing.'
 
+export const QR_CAPTION_ASCII =
+  'This QR is your invite - a live credential until used or expired. ' +
+  'Scan it with Angelos -> Add gateway -> Scan QR (preferred) or your camera app; ' +
+  'clear the screen after pairing.'
+
 export const QR_NO_COLOR_AUTO_NOTE = 'QR suppressed by NO_COLOR; use --qr=ascii'
 export const QR_NO_COLOR_FORCED_NOTE =
   'Note: NO_COLOR is set; QR rendered uncoloured (dark modules = filled cells; meant for light backgrounds).'
 
+// Value-taking CLI options valid on or before `invite` (kept in sync with parseArgv's CLI_VALUE_FLAGS
+// minus `--version`, which is boolean outside `upgrade`).
+export const QR_FORWARD_VALUE_FLAGS = new Set([
+  '--instance', '-i', '--state', '--config-dir',
+  '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout',
+  '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image',
+  '--gateway-uid', '--gateway-gid'
+])
+
+// Per https://no-color.org/, NO_COLOR applies only when present and non-empty.
 export function isNoColor (env = process.env) {
   return Boolean(env && typeof env.NO_COLOR === 'string' && env.NO_COLOR.length > 0)
+}
+
+export function detectQrSgr (env = process.env) {
+  const term = env && typeof env.TERM === 'string' ? env.TERM.trim().toLowerCase() : ''
+  if (term && /^(?:dumb|linux|ansi|vt[0-9]+|cons25)$/.test(term)) {
+    return QR_SGR_BLACK_ON_WHITE_BASIC
+  }
+  return QR_SGR_BLACK_ON_WHITE
 }
 
 export function isUtf8Locale (env = process.env) {
@@ -54,6 +78,18 @@ export function parseQrColumns (raw) {
   return n
 }
 
+export function parseQrTooNarrow (raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 1 || raw >= QR_COLUMNS_MIN) return null
+    return raw
+  }
+  if (typeof raw !== 'string') return null
+  if (!/^[0-9]+$/.test(raw)) return null
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n) || n < 1 || n >= QR_COLUMNS_MIN) return null
+  return n
+}
+
 export function clampForwardedColumns (rawCols) {
   let n = null
   if (typeof rawCols === 'number' && Number.isSafeInteger(rawCols) && rawCols > 0) {
@@ -68,16 +104,29 @@ export function clampForwardedColumns (rawCols) {
   return n
 }
 
+// Format a host-detected terminal width as a bounded internal argv flag without
+// falsifying widths narrower than QR_COLUMNS_MIN (1..19 -> --qr-too-narrow=N,
+// 20..1000 -> --qr-columns=N, >1000 -> --qr-columns=1000).
+export function formatForwardedColumnsFlag (rawCols) {
+  let n = null
+  if (typeof rawCols === 'number' && Number.isSafeInteger(rawCols) && rawCols > 0) {
+    n = rawCols
+  } else if (typeof rawCols === 'string' && /^[0-9]+$/.test(rawCols.trim())) {
+    const parsed = Number(rawCols.trim())
+    if (Number.isSafeInteger(parsed) && parsed > 0) n = parsed
+  }
+  if (n === null) return null
+  if (n < QR_COLUMNS_MIN) return `--qr-too-narrow=${n}`
+  if (n > QR_COLUMNS_MAX) return `--qr-columns=${QR_COLUMNS_MAX}`
+  return `--qr-columns=${n}`
+}
+
 export function detectTerminalColumns ({
   stderrStream = process.stderr,
-  stdoutStream = process.stdout,
   env = process.env
 } = {}) {
   if (stderrStream && stderrStream.isTTY && Number.isInteger(stderrStream.columns) && stderrStream.columns > 0) {
     return stderrStream.columns
-  }
-  if (stdoutStream && stdoutStream.isTTY && Number.isInteger(stdoutStream.columns) && stdoutStream.columns > 0) {
-    return stdoutStream.columns
   }
   if (env && typeof env.COLUMNS === 'string' && /^[0-9]+$/.test(env.COLUMNS.trim())) {
     const n = Number(env.COLUMNS.trim())
@@ -110,7 +159,11 @@ function getPaddedModule (qr, x, y, quietZone) {
 // Render QR matrix with Unicode half-blocks (2 module rows per terminal line).
 // Dark modules are drawn with foreground (filled); light modules with background (space).
 // When color=true, each line uses explicit black-on-white ANSI SGR and resets before newline.
-export function renderQrUnicode (qr, { quietZone = QR_QUIET_ZONE, color = true } = {}) {
+export function renderQrUnicode (qr, {
+  quietZone = QR_QUIET_ZONE,
+  color = true,
+  sgr = QR_SGR_BLACK_ON_WHITE
+} = {}) {
   const total = qr.size + 2 * quietZone
   const lines = []
   for (let y = 0; y < total; y += 2) {
@@ -123,7 +176,7 @@ export function renderQrUnicode (qr, { quietZone = QR_QUIET_ZONE, color = true }
       else if (!top && bottom) row += '\u2584' // ▄
       else row += ' '
     }
-    lines.push(color ? `${QR_SGR_BLACK_ON_WHITE}${row}${QR_SGR_RESET}` : row)
+    lines.push(color ? `${sgr}${row}${QR_SGR_RESET}` : row)
   }
   return {
     text: lines.join('\n') + '\n',
@@ -135,7 +188,11 @@ export function renderQrUnicode (qr, { quietZone = QR_QUIET_ZONE, color = true }
 
 // Render QR matrix with ASCII double-width cells ('##' dark, '  ' light).
 // When color=true, each line uses explicit black-on-white ANSI SGR and resets before newline.
-export function renderQrAscii (qr, { quietZone = QR_QUIET_ZONE, color = true } = {}) {
+export function renderQrAscii (qr, {
+  quietZone = QR_QUIET_ZONE,
+  color = true,
+  sgr = QR_SGR_BLACK_ON_WHITE
+} = {}) {
   const total = qr.size + 2 * quietZone
   const lines = []
   for (let y = 0; y < total; y++) {
@@ -143,7 +200,7 @@ export function renderQrAscii (qr, { quietZone = QR_QUIET_ZONE, color = true } =
     for (let x = 0; x < total; x++) {
       row += getPaddedModule(qr, x, y, quietZone) ? '##' : '  '
     }
-    lines.push(color ? `${QR_SGR_BLACK_ON_WHITE}${row}${QR_SGR_RESET}` : row)
+    lines.push(color ? `${sgr}${row}${QR_SGR_RESET}` : row)
   }
   return {
     text: lines.join('\n') + '\n',
@@ -245,15 +302,16 @@ export function formatInviteQr (link, {
     }
 
     const color = !noColor
+    const sgr = detectQrSgr(env)
     const rendered = style === 'ascii'
-      ? renderQrAscii(qr, { quietZone: QR_QUIET_ZONE, color })
-      : renderQrUnicode(qr, { quietZone: QR_QUIET_ZONE, color })
+      ? renderQrAscii(qr, { quietZone: QR_QUIET_ZONE, color, sgr })
+      : renderQrUnicode(qr, { quietZone: QR_QUIET_ZONE, color, sgr })
 
     let output = '\n' + rendered.text
     if (noColor) {
       output += `${QR_NO_COLOR_FORCED_NOTE}\n`
     }
-    output += `${QR_CAPTION}\n`
+    output += `${style === 'ascii' ? QR_CAPTION_ASCII : QR_CAPTION}\n`
 
     return {
       rendered: true,
@@ -276,53 +334,74 @@ export function formatInviteQr (link, {
 }
 
 // Compute bounded presentation argv flags on the host before root -> key-holder re-exec (D6).
-// Never modifies environment allowlists; explicit user --qr / --no-qr flags always win.
+// Never modifies environment allowlists; skips values of value-taking options (never rewrites
+// option operands); follows parseArgv's last-flag-wins semantics for repeated --qr flags.
 export function buildForwardedQrArgs (rawArgs, {
   isStdoutTty = Boolean(process.stdout.isTTY),
   isStderrTty = Boolean(process.stderr.isTTY),
   stderrStream = process.stderr,
-  stdoutStream = process.stdout,
-  env = process.env
+  env = process.env,
+  valueFlags = QR_FORWARD_VALUE_FLAGS
 } = {}) {
   const args = Array.from(rawArgs)
   let hasJson = false
   let hasHelp = false
+  let hasVersion = false
   let hasNoQr = false
-  let hasExplicitForcedQr = false
-  let hasExplicitAutoQr = false
-  let hasQrColumns = false
+  let hasInvalidQr = false
+  let lastQrMode = 'none' // 'none' | 'forced' | 'auto'
+  let hasQrCols = false
   let hasQrNoColor = false
+  let skipNext = false
 
   for (const a of args) {
+    if (skipNext) {
+      skipNext = false
+      continue
+    }
     if (a === '--') break
     if (a === '--json') hasJson = true
     else if (a === '-h' || a === '--help') hasHelp = true
+    else if (a === '-V' || a === '--version') hasVersion = true
     else if (a === '--no-qr') hasNoQr = true
-    else if (a === '--qr' || a === '--qr=unicode' || a === '--qr=ascii') hasExplicitForcedQr = true
-    else if (a === '--qr=auto') hasExplicitAutoQr = true
-    else if (a.startsWith('--qr=')) hasExplicitForcedQr = true // invalid value: preserve for child UsageError
-    else if (a.startsWith('--qr-columns=')) hasQrColumns = true
+    else if (a === '--qr' || a === '--qr=unicode' || a === '--qr=ascii') lastQrMode = 'forced'
+    else if (a === '--qr=auto') lastQrMode = 'auto'
+    else if (a.startsWith('--qr=')) hasInvalidQr = true // preserve for child UsageError
+    else if (a.startsWith('--qr-columns=') || a.startsWith('--qr-too-narrow=')) hasQrCols = true
     else if (a === '--qr-no-color') hasQrNoColor = true
+    else if (valueFlags.has(a)) skipNext = true
   }
 
-  if (hasJson || hasHelp || hasNoQr) {
+  if (hasJson || hasHelp || hasVersion || hasNoQr || hasInvalidQr) {
     return args
   }
 
   const hostNoColor = isNoColor(env)
-  const rawCols = detectTerminalColumns({ stderrStream, stdoutStream, env })
-  const fwdCols = clampForwardedColumns(rawCols)
+  const rawCols = detectTerminalColumns({ stderrStream, env })
+  const fwdColsFlag = formatForwardedColumnsFlag(rawCols)
 
   function insertBeforeDashDash (list, extras) {
     if (extras.length === 0) return list
-    const idx = list.indexOf('--')
-    if (idx === -1) return [...list, ...extras]
-    return [...list.slice(0, idx), ...extras, ...list.slice(idx)]
+    let ddIdx = -1
+    let skip = false
+    for (let i = 0; i < list.length; i++) {
+      if (skip) {
+        skip = false
+        continue
+      }
+      if (list[i] === '--') {
+        ddIdx = i
+        break
+      }
+      if (valueFlags.has(list[i])) skip = true
+    }
+    if (ddIdx === -1) return [...list, ...extras]
+    return [...list.slice(0, ddIdx), ...extras, ...list.slice(ddIdx)]
   }
 
-  if (hasExplicitForcedQr) {
+  if (lastQrMode === 'forced') {
     const extras = []
-    if (fwdCols !== null && !hasQrColumns) extras.push(`--qr-columns=${fwdCols}`)
+    if (fwdColsFlag !== null && !hasQrCols) extras.push(fwdColsFlag)
     if (hostNoColor && !hasQrNoColor) extras.push('--qr-no-color')
     return insertBeforeDashDash(args, extras)
   }
@@ -340,33 +419,38 @@ export function buildForwardedQrArgs (rawArgs, {
     willRender = true
   }
 
+  // When the user passed repeated --qr flags ending in --qr=auto (e.g. --qr=ascii --qr=auto),
+  // strip all real --qr / --qr=* flags (never touching option values or tokens after --)
+  // so the single resolved host flag never conflicts with an earlier --qr=<style>.
   const out = []
-  let replacedAuto = false
   let pastDashDash = false
+  let rewriteSkip = false
   for (const a of args) {
+    if (rewriteSkip) {
+      rewriteSkip = false
+      out.push(a)
+      continue
+    }
     if (!pastDashDash && a === '--') {
       pastDashDash = true
       out.push(a)
       continue
     }
-    if (!pastDashDash && hasExplicitAutoQr && a === '--qr=auto') {
-      if (!replacedAuto) {
-        out.push(resolvedFlag)
-        replacedAuto = true
-      }
+    if (!pastDashDash && lastQrMode === 'auto' && (a === '--qr' || a === '--qr=unicode' || a === '--qr=ascii' || a === '--qr=auto')) {
       continue
+    }
+    if (!pastDashDash && valueFlags.has(a)) {
+      rewriteSkip = true
     }
     out.push(a)
   }
 
   const extras = []
-  if (!hasExplicitAutoQr) {
-    if (resolvedFlag !== '--qr-no-color' || !hasQrNoColor) {
-      extras.push(resolvedFlag)
-    }
+  if (resolvedFlag !== '--qr-no-color' || !hasQrNoColor) {
+    extras.push(resolvedFlag)
   }
-  if (willRender && fwdCols !== null && !hasQrColumns) {
-    extras.push(`--qr-columns=${fwdCols}`)
+  if (willRender && fwdColsFlag !== null && !hasQrCols) {
+    extras.push(fwdColsFlag)
   }
   return insertBeforeDashDash(out, extras)
 }
