@@ -1,26 +1,37 @@
 #!/usr/bin/env node
-// Compare src/server.mjs route->grant tables against upstream native_http.py (scheduled CI drift check).
+// Wrapper around scripts/check-route-drift.py (Python AST parser for upstream native_http.py).
 //
 // Usage:
 //   node scripts/check-route-drift.mjs --upstream-file /path/to/native_http.py
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const SERVER_MJS = path.join(REPO, 'src', 'server.mjs')
+const PY_SCRIPT = path.join(HERE, 'check-route-drift.py')
+
+function resolvePythonBin () {
+  if (fs.existsSync('/usr/bin/python3')) return '/usr/bin/python3'
+  return 'python3'
+}
 
 export function extractServerRoutes (serverSource) {
-  const collectionBlock = /const PROFILE_COLLECTION_ROUTES = \{([\s\S]*?)\n\}/.exec(serverSource)
-  const wsBlock = /const INTERACTIVE_WS_PATHS = new Set\(\[([\s\S]*?)\]\)/.exec(serverSource)
-  const skipBlock = /const SKIP_JSON_BODY_INSPECT_PATHS = new Set\(\[([\s\S]*?)\]\)/.exec(serverSource)
+  const collectionBlock = /const\s+PROFILE_COLLECTION_ROUTES\s*=\s*\{([\s\S]*?)\n\}/.exec(serverSource)
+  const wsBlock = /const\s+INTERACTIVE_WS_PATHS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(serverSource)
+  const skipBlock = /const\s+SKIP_JSON_BODY_INSPECT_PATHS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(serverSource)
 
-  const collectionRoutes = []
+  const collectionMethods = {}
   if (collectionBlock) {
-    for (const m of collectionBlock[1].matchAll(/['"]?([a-z0-9/-]+)['"]?\s*:\s*new Set\(/gi)) {
-      collectionRoutes.push(m[1])
+    const entryRe = /(?:['"]([^'"]+)['"]|([A-Za-z0-9_-]+))\s*:\s*new\s+Set\(\[([^\]]*)\]\)/g
+    for (const m of collectionBlock[1].matchAll(entryRe)) {
+      const key = m[1] || m[2]
+      const methods = [...m[3].matchAll(/['"]([A-Za-z]+)['"]/g)].map(mm => mm[1].toUpperCase()).sort()
+      collectionMethods[key] = [...new Set(methods)]
     }
   }
   const interactiveWs = []
@@ -32,40 +43,39 @@ export function extractServerRoutes (serverSource) {
     for (const m of skipBlock[1].matchAll(/['"]([^'"]+)['"]/g)) skipBodyInspect.push(m[1])
   }
   return {
-    collectionRoutes: collectionRoutes.sort(),
-    interactiveWs: interactiveWs.sort(),
-    skipBodyInspect: skipBodyInspect.sort()
+    collectionRoutes: Object.keys(collectionMethods).sort(),
+    collectionMethods,
+    interactiveWs: [...new Set(interactiveWs)].sort(),
+    skipBodyInspect: [...new Set(skipBodyInspect)].sort()
   }
 }
 
-export function checkRouteDrift (upstreamSource, serverSource = fs.readFileSync(SERVER_MJS, 'utf8')) {
-  const server = extractServerRoutes(serverSource)
-  const missingInServer = []
-  const missingInUpstream = []
-
-  // Extract `/api/profiles/<suffix>` collection route literals mentioned in upstream native_http.py
-  const upstreamCollections = new Set()
-  for (const m of upstreamSource.matchAll(/["']\/api\/profiles\/([a-z0-9_-]+(?:\/[a-z0-9_-]+)*)["']/g)) {
-    upstreamCollections.add(m[1])
-  }
-  for (const m of upstreamSource.matchAll(/["'](active|import|projects\/tree|sessions|sessions\/pull-requests|sessions\/sidebar)["']/g)) {
-    upstreamCollections.add(m[1])
-  }
-
-  const serverColSet = new Set(server.collectionRoutes)
-  for (const r of upstreamCollections) {
-    if (!serverColSet.has(r)) missingInServer.push(r)
-  }
-  for (const r of serverColSet) {
-    if (!upstreamCollections.has(r)) missingInUpstream.push(r)
-  }
-
-  return {
-    ok: missingInServer.length === 0 && missingInUpstream.length === 0,
-    server,
-    upstreamCollections: [...upstreamCollections].sort(),
-    missingInServer: missingInServer.sort(),
-    missingInUpstream: missingInUpstream.sort()
+export function checkRouteDrift (upstreamSource, serverSource = null) {
+  let tmpServer = null
+  const argv = [PY_SCRIPT, '--upstream-stdin']
+  try {
+    if (serverSource !== null) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-drift-'))
+      tmpServer = tmpDir
+      const srvPath = path.join(tmpDir, 'server.mjs')
+      fs.writeFileSync(srvPath, serverSource, 'utf8')
+      argv.push('--server-file', srvPath)
+    } else {
+      argv.push('--server-file', SERVER_MJS)
+    }
+    const r = spawnSync(resolvePythonBin(), argv, {
+      input: upstreamSource,
+      encoding: 'utf8',
+      timeout: 10000
+    })
+    if (r.error) throw r.error
+    const out = String(r.stdout || '').trim()
+    if (!out) {
+      throw new Error(`check-route-drift.py produced no output (status=${r.status}): ${r.stderr || ''}`)
+    }
+    return JSON.parse(out)
+  } finally {
+    if (tmpServer) fs.rmSync(tmpServer, { recursive: true, force: true })
   }
 }
 

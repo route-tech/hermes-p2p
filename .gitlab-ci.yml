@@ -1,5 +1,6 @@
 # GitLab CI/CD pipeline for hermes-p2p (D13, D15, D18, D19).
-# Uses ONLY $CI_PROJECT_URL and $CI_REGISTRY_IMAGE (zero hard-coded locations).
+# Uses ONLY $CI_PROJECT_URL, $CI_SERVER_URL, $CI_API_V4_URL, and $CI_REGISTRY_IMAGE (zero hard-coded locations).
+# Every CI image and service is pinned by multi-arch manifest list digest.
 
 stages:
   - lint
@@ -10,30 +11,46 @@ stages:
 
 variables:
   NODE_VERSION: "26.12.1"
+  SHELLCHECK_IMAGE: "koalaman/shellcheck-alpine:v0.10.0@sha256:5921d946dac740cbeec2fb1c898747b6105e585130cc7f0602eec9a10f7ddb63"
+  DEBIAN_TRIXIE_IMAGE: "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
   NODE_IMAGE: "node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
-  # Pinned upstream stock Hermes image digest for disposable CI e2e (D19; override via CI variable)
+  PYTHON_IMAGE: "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+  DOCKER_CLI_IMAGE: "docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c"
+  DOCKER_DIND_IMAGE: "docker:27-dind@sha256:aa3df78ecf320f5fafdce71c659f1629e96e9de0968305fe1de670e0ca9176ce"
+  BINFMT_IMAGE: "tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0"
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_HOST: "tcp://docker:2376"
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_PATH: "/certs/client"
+  # Pinned upstream stock Hermes image digest for disposable CI e2e (D19; MUST be set via CI variable for tag releases)
   UPSTREAM_HERMES_IMAGE_DIGEST: "nousresearch/hermes-agent@sha256:REPLACE_IN_CI_VARIABLES"
   UPSTREAM_HERMES_REF: "main"
   UPSTREAM_NATIVE_HTTP_URL: "https://raw.githubusercontent.com/NousResearch/hermes-agent/${UPSTREAM_HERMES_REF}/hermes_cli/dashboard_auth/native_http.py"
 
 lint:shellcheck:
   stage: lint
-  image: koalaman/shellcheck-alpine:v0.10.0
+  image: $SHELLCHECK_IMAGE
   script:
     - sh -n bin/hermes-p2p install.sh scripts/release-vars.sh scripts/build-tarball.sh
     - shellcheck bin/hermes-p2p install.sh scripts/release-vars.sh scripts/build-tarball.sh
 
 lint:systemd:
   stage: lint
-  image: debian:trixie-slim
+  image: $DEBIAN_TRIXIE_IMAGE
   script:
     - apt-get update && apt-get install -y --no-install-recommends systemd
+    - groupadd --system hermes-p2p-ipc-default
+    - useradd --system --no-create-home --shell /usr/sbin/nologin --gid hermes-p2p-ipc-default hermes-p2p-default
     - mkdir -p /opt/hermes-p2p/current/node/bin /opt/hermes-p2p/current/src /var/lib/hermes-p2p/default /run/hermes-p2p/default /etc/hermes-p2p
-    - touch /opt/hermes-p2p/current/node/bin/node /etc/hermes-p2p/default.env
-    - chmod +x /opt/hermes-p2p/current/node/bin/node
+    - printf '#!/bin/sh\nexit 0\n' > /opt/hermes-p2p/current/node/bin/node
+    - chmod 0755 /opt/hermes-p2p/current/node/bin/node
+    - cp src/server.mjs src/ticket-relay.mjs /opt/hermes-p2p/current/src/
     - cp deploy/systemd/hermes-p2p@.service deploy/systemd/hermes-p2p-ticketer@.service /etc/systemd/system/
-    - systemd-analyze verify /etc/systemd/system/hermes-p2p@default.service /etc/systemd/system/hermes-p2p-ticketer@default.service || true
+    - systemd-analyze verify /etc/systemd/system/hermes-p2p@default.service /etc/systemd/system/hermes-p2p-ticketer@default.service
     - grep -q 'AF_NETLINK' deploy/systemd/hermes-p2p@.service
+    - grep -q 'ReadOnlyPaths=-/run/hermes-p2p/%i' deploy/systemd/hermes-p2p@.service
+    - grep -q '^UMask=0077$' deploy/systemd/hermes-p2p-ticketer@.service
+    - '! grep -q "^EnvironmentFile=" deploy/systemd/hermes-p2p@.service'
     - '! grep -q "^PrivateTmp=" deploy/systemd/hermes-p2p-ticketer@.service'
     - '! grep -q "^MemoryDenyWriteExecute=" deploy/systemd/hermes-p2p@.service'
 
@@ -42,28 +59,51 @@ test:node26:
   image: $NODE_IMAGE
   script:
     - npm ci --ignore-scripts
-    - node src/server.mjs --smoke-test
-    - node --test test/
-    - node test/selftest.mjs
-    - node test/selftest.mjs
-    - node test/selftest.mjs
+    - chown -R node:node .
+    - runuser -u node -- sh -eu -c '
+        node src/server.mjs --smoke-test
+        node --test test/
+        node test/selftest.mjs
+        node test/selftest.mjs
+        node test/selftest.mjs
+      '
 
 test:relay-matrix:
   stage: test
-  image: node:${NODE_MAJOR}-bookworm-slim
+  image: $RELAY_NODE_IMAGE
   parallel:
     matrix:
-      - NODE_MAJOR: ["20", "22", "24", "26"]
+      - RELAY_NODE_IMAGE:
+          - "node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0"
+          - "node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
+          - "node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f"
+          - "node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
   script:
-    - node --check src/ticket-relay.mjs
-    - node --test test/relay.test.mjs
+    - npm ci --ignore-scripts
+    - chown -R node:node .
+    - runuser -u node -- sh -eu -c '
+        node --check src/ticket-relay.mjs
+        node --test test/relay.test.mjs
+      '
+
+check:route-drift:
+  stage: test
+  image: $PYTHON_IMAGE
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+    - curl --proto '=https' --tlsv1.2 -fsSL "$UPSTREAM_NATIVE_HTTP_URL" -o /tmp/native_http.py
+    - python3 scripts/check-route-drift.py --upstream-file /tmp/native_http.py
 
 build:image:
   stage: build
-  image: docker:27
+  image: $DOCKER_CLI_IMAGE
   services:
-    - docker:27-dind
+    - name: $DOCKER_DIND_IMAGE
+      alias: docker
   script:
+    - docker run --privileged --rm "$BINFMT_IMAGE" --install arm64
     - docker buildx create --use --name p2p-builder
     - docker buildx build
         --platform linux/amd64,linux/arm64
@@ -71,87 +111,315 @@ build:image:
         --load=false
         .
 
+build:tarball-smoke:
+  stage: build
+  image: $NODE_IMAGE
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
+    - VER="${CI_COMMIT_TAG#v}"
+    - sh scripts/build-tarball.sh --version "$VER" --arch amd64 --node-version "$NODE_VERSION" --out-dir dist-smoke
+    - (cd dist-smoke && sha256sum "hermes-p2p-v${VER}-linux-amd64.tar.gz" > SHA256SUMS)
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - dist-smoke/
+
+smoke:tarball-matrix:
+  stage: e2e
+  image: $OS_IMAGE
+  needs:
+    - job: build:tarball-smoke
+      artifacts: true
+  parallel:
+    matrix:
+      - OS_IMAGE:
+          - "debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+          - "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends libatomic1
+    - VER="${CI_COMMIT_TAG#v}"
+    - (cd dist-smoke && sha256sum -c SHA256SUMS)
+    - mkdir -p /tmp/smoke-unpack
+    - tar --no-same-owner -xzf "dist-smoke/hermes-p2p-v${VER}-linux-amd64.tar.gz" -C /tmp/smoke-unpack
+    - test -f /tmp/smoke-unpack/node/LICENSE
+    - test -f /tmp/smoke-unpack/licenses/NODEJS-LICENSE
+    - test -f /tmp/smoke-unpack/licenses/noise-curve-ed-ISC.txt
+    - test -x /tmp/smoke-unpack/libexec/install.sh
+    - test -x /usr/bin/flock
+    - runuser -u nobody -- /tmp/smoke-unpack/node/bin/node /tmp/smoke-unpack/src/server.mjs --smoke-test
+
 e2e:docker-stock-hermes:
   stage: e2e
-  image: docker:27
+  image: $DOCKER_CLI_IMAGE
   services:
-    - docker:27-dind
+    - name: $DOCKER_DIND_IMAGE
+      alias: docker
   rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
     - if: '$UPSTREAM_HERMES_IMAGE_DIGEST =~ /@sha256:[0-9a-f]{64}$/'
   script:
+    - |
+      # Hard gate: on tag releases (or whenever run), placeholder digests MUST fail rather than skip.
+      printf '%s' "$UPSTREAM_HERMES_IMAGE_DIGEST" | grep -Eq '@sha256:[0-9a-f]{64}$' || {
+        echo "ERROR: UPSTREAM_HERMES_IMAGE_DIGEST must be pinned to a real @sha256:<64-hex> digest (got: ${UPSTREAM_HERMES_IMAGE_DIGEST})" >&2
+        exit 1
+      }
+    - apk add --no-cache jq
     - docker build -t hermes-p2p:ci .
     - mkdir -p artifacts
     # 1. Verify pinned stock Hermes image has /usr/local/bin/node and gateway tickets protocol 1
     - docker run --rm --network none --entrypoint /usr/local/bin/node "$UPSTREAM_HERMES_IMAGE_DIGEST" --version
     - docker run --rm --network none --entrypoint /opt/hermes/bin/hermes "$UPSTREAM_HERMES_IMAGE_DIGEST" gateway tickets --probe --json | grep -q '"protocol":1'
-    # 2. Launch throwaway stock Hermes container (no credentials, isolated network) + testnet bootstrap
-    - docker network create p2p-e2e-net
+    # 2. Launch throwaway stock Hermes container (no credentials, strictly --internal network, D19) + testnet bootstrap
+    - docker network create --internal p2p-e2e-net
     - docker volume create e2e-hermes-home
     - docker run -d --name e2e-hermes --network p2p-e2e-net -v e2e-hermes-home:/var/lib/hermes -e HERMES_HOME=/var/lib/hermes "$UPSTREAM_HERMES_IMAGE_DIGEST" gateway run
     - docker run -d --name e2e-testnet --network p2p-e2e-net --entrypoint /usr/local/bin/node hermes-p2p:ci -e "import('hyperdht/testnet.js').then(async m=>{const t=await m.default(3,{host:'0.0.0.0'});console.log(t.bootstrap.map(b=>b.host+':'+b.port).join(','));setInterval(()=>{},60000)})"
     - sleep 3
     - TESTNET_IP="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' e2e-testnet)"
     - TESTNET_PORT="$(docker logs e2e-testnet | head -n 1 | cut -d, -f1 | cut -d: -f2)"
-    # 3. Install Docker stack via install.sh, check isolation, verify tickets/REST/WS, recreate Hermes + reconcile
-    - sh install.sh --mode docker --instance e2e --container e2e-hermes --image hermes-p2p:ci --bootstrap "${TESTNET_IP}:${TESTNET_PORT}" --yes
-    - hermes-p2p --instance e2e doctor --json --no-net > artifacts/doctor-e2e.json
-    - grep -q '"p2p.state.isolation"' artifacts/doctor-e2e.json
-    # 4. Record Docker behavior facts (ID vs name, host-net join, init re-run)
+    - TESTNET_BOOT="${TESTNET_IP}:${TESTNET_PORT}"
+    # 3. Install Docker stack via install.sh, wait for tickets:ok + dht:ok + announced:true, check doctor JSON
+    - sh install.sh --mode docker --instance e2e --container e2e-hermes --image hermes-p2p:ci --bootstrap "$TESTNET_BOOT" --yes
+    - |
+      i=0
+      while [ "$i" -lt 30 ]; do
+        ST="$(hermes-p2p --instance e2e status --json)"
+        if printf '%s' "$ST" | jq -e '.sidecar.dht == "ok" and .sidecar.announced == true and .sidecar.tickets == "ok"' >/dev/null 2>&1; then
+          break
+        fi
+        sleep 1
+        i=$((i + 1))
+      done
+      hermes-p2p --instance e2e status --json | tee artifacts/status-e2e.json | jq -e '.sidecar.dht == "ok" and .sidecar.announced == true and .sidecar.tickets == "ok"'
+    - hermes-p2p --instance e2e doctor --json --no-net | tee artifacts/doctor-e2e.json | jq -e '.ok == true and any(.checks[]; .id == "p2p.state.isolation" and .status == "PASS")'
+    # 4. Real pairing + REST GET /api/status (200) + WS /api/ws (101) round trip over e2e-testnet
+    - INV_CODE="$(hermes-p2p --instance e2e invite --label e2e-device --ttl 5m)"
+    - docker volume create e2e-client-state
+    - |
+      docker run --rm --network p2p-e2e-net \
+        -v e2e-client-state:/client-state \
+        -e INV_CODE="$INV_CODE" \
+        -e TESTNET_BOOT="$TESTNET_BOOT" \
+        --entrypoint /usr/local/bin/node \
+        hermes-p2p:ci -e '
+          import fs from "node:fs";
+          import crypto from "node:crypto";
+          import DHT from "hyperdht";
+          import { decodeInvite } from "/opt/hermes-p2p/src/invite.mjs";
+          const inv = decodeInvite(process.env.INV_CODE.trim());
+          const seed = crypto.randomBytes(32);
+          fs.writeFileSync("/client-state/client.seed", seed.toString("hex") + "\n", { mode: 0o600 });
+          const kp = DHT.keyPair(seed);
+          const [host, port] = process.env.TESTNET_BOOT.split(":");
+          const dht = new DHT({ bootstrap: [{ host, port: Number(port) }] });
+          await dht.ready();
+          // Redeem invite
+          const rSock = dht.connect(inv.listenerPublicKey, { keyPair: kp });
+          const redRes = await new Promise((resolve, reject) => {
+            let buf = "";
+            rSock.on("error", reject);
+            rSock.on("data", c => {
+              buf += c.toString("utf8");
+              if (buf.includes("\n")) { rSock.destroy(); resolve(JSON.parse(buf.trim())); }
+            });
+            rSock.write(JSON.stringify({ v: 1, s: inv.serverPublicKeyHex, auth: inv.authB64u }) + "\n");
+          });
+          if (!redRes.ok) throw new Error("invite redemption failed: " + JSON.stringify(redRes));
+          // REST GET /api/status -> 200
+          const restRaw = await new Promise((resolve, reject) => {
+            const s = dht.connect(inv.serverPublicKey, { keyPair: kp });
+            const cs = [];
+            s.on("error", reject);
+            s.on("data", c => cs.push(c));
+            s.on("end", () => resolve(Buffer.concat(cs).toString("utf8")));
+            s.write("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+          });
+          if (!/^HTTP\/1\.1 200\b/.test(restRaw)) throw new Error("REST /api/status failed: " + restRaw.slice(0, 200));
+          // WebSocket /api/ws -> 101 Switching Protocols
+          const wsKey = crypto.randomBytes(16).toString("base64");
+          const wsHead = await new Promise((resolve, reject) => {
+            const s = dht.connect(inv.serverPublicKey, { keyPair: kp });
+            let raw = "";
+            s.on("error", reject);
+            s.on("data", c => {
+              raw += c.toString("utf8");
+              if (raw.includes("\r\n\r\n")) { s.destroy(); resolve(raw.split("\r\n\r\n")[0]); }
+            });
+            s.write(
+              "GET /api/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+              "Sec-WebSocket-Key: " + wsKey + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+          });
+          if (!/^HTTP\/1\.1 101\b/.test(wsHead)) throw new Error("WS /api/ws upgrade failed: " + wsHead.slice(0, 200));
+          await dht.destroy();
+          console.log("e2e_roundtrip=ok");
+        '
+    # 5. Recreate Hermes container -> assert doctor fails -> reconcile -> verify REST works again
     - OLD_ID="$(docker inspect --format '{{.Id}}' e2e-hermes)"
     - docker rm -f e2e-hermes
     - docker run -d --name e2e-hermes --network p2p-e2e-net -v e2e-hermes-home:/var/lib/hermes -e HERMES_HOME=/var/lib/hermes "$UPSTREAM_HERMES_IMAGE_DIGEST" gateway run
     - NEW_ID="$(docker inspect --format '{{.Id}}' e2e-hermes)"
+    - '! hermes-p2p --instance e2e doctor --no-net'
     - hermes-p2p --instance e2e reconcile
-    - printf 'old_id=%s\nnew_id=%s\nreconciled=true\n' "$OLD_ID" "$NEW_ID" > artifacts/docker-facts.txt
+    - hermes-p2p --instance e2e doctor --json --no-net | jq -e '.ok == true'
+    - |
+      SERVER_PUB="$(hermes-p2p --instance e2e key)"
+      docker run --rm --network p2p-e2e-net \
+        -v e2e-client-state:/client-state \
+        -e SERVER_PUB="$SERVER_PUB" \
+        -e TESTNET_BOOT="$TESTNET_BOOT" \
+        --entrypoint /usr/local/bin/node \
+        hermes-p2p:ci -e '
+          import fs from "node:fs";
+          import DHT from "hyperdht";
+          const seed = Buffer.from(fs.readFileSync("/client-state/client.seed", "utf8").trim(), "hex");
+          const kp = DHT.keyPair(seed);
+          const [host, port] = process.env.TESTNET_BOOT.split(":");
+          const dht = new DHT({ bootstrap: [{ host, port: Number(port) }] });
+          await dht.ready();
+          const restRaw = await new Promise((resolve, reject) => {
+            const s = dht.connect(Buffer.from(process.env.SERVER_PUB, "hex"), { keyPair: kp });
+            const cs = [];
+            s.on("error", reject);
+            s.on("data", c => cs.push(c));
+            s.on("end", () => resolve(Buffer.concat(cs).toString("utf8")));
+            s.write("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+          });
+          await dht.destroy();
+          if (!/^HTTP\/1\.1 200\b/.test(restRaw)) throw new Error("post-reconcile REST failed: " + restRaw.slice(0, 200));
+        '
+    # 6. Host-network variant verification
+    - docker volume create e2e-hermes-host-home
+    - docker run -d --name e2e-hermes-host --network host -v e2e-hermes-host-home:/var/lib/hermes -e HERMES_HOME=/var/lib/hermes "$UPSTREAM_HERMES_IMAGE_DIGEST" gateway run
+    - sh install.sh --mode docker --instance e2e-host --container e2e-hermes-host --image hermes-p2p:ci --bootstrap "$TESTNET_BOOT" --yes
+    - hermes-p2p --instance e2e-host doctor --json --no-net | tee artifacts/doctor-e2e-host.json | jq -e '.ok == true'
+    - printf 'old_id=%s\nnew_id=%s\nreconciled=true\nhost_net_ok=true\n' "$OLD_ID" "$NEW_ID" > artifacts/docker-facts.txt
   artifacts:
     paths:
       - artifacts/
 
-smoke:tarball-matrix:
-  stage: e2e
-  image: $OS_IMAGE
-  parallel:
-    matrix:
-      - OS_IMAGE: ["debian:12-slim", "ubuntu:24.04"]
+release:prepare:
+  stage: release
+  image: $DOCKER_CLI_IMAGE
+  services:
+    - name: $DOCKER_DIND_IMAGE
+      alias: docker
+  needs:
+    - job: lint:shellcheck
+    - job: lint:systemd
+    - job: test:node26
+    - job: test:relay-matrix
+    - job: build:image
+    - job: e2e:docker-stock-hermes
+    - job: smoke:tarball-matrix
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
   script:
-    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar xz-utils libatomic1
+    - apk add --no-cache jq
     - VER="${CI_COMMIT_TAG#v}"
-    - sh scripts/build-tarball.sh --version "$VER" --arch amd64 --node-version "$NODE_VERSION" --out-dir dist
-    - (cd dist && sha256sum "hermes-p2p-v${VER}-linux-amd64.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
-    - mkdir -p /tmp/smoke-unpack && tar -xzf "dist/hermes-p2p-v${VER}-linux-amd64.tar.gz" -C /tmp/smoke-unpack
-    - /tmp/smoke-unpack/node/bin/node /tmp/smoke-unpack/src/server.mjs --smoke-test
-    - test -x /usr/bin/flock
+    - RELEASE_BASE="${CI_PROJECT_URL}/-/releases"
+    - COSIGN_ISSUER="${CI_SERVER_URL}"
+    - COSIGN_ID_RE="^${CI_PROJECT_URL}//\\.gitlab-ci\\.yml@refs/tags/v.*$"
+    # D18 guard BEFORE any registry push (dry-run substitution + full placeholder scan)
+    - sh scripts/release-vars.sh
+        --release-base-url "$RELEASE_BASE"
+        --image "${CI_REGISTRY_IMAGE}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        --version "$VER"
+        --cosign-oidc-issuer "$COSIGN_ISSUER"
+        --cosign-identity-regexp "$COSIGN_ID_RE"
+        --out-dir /tmp/d18-precheck
+    - sh scripts/release-vars.sh --check-no-placeholders /tmp/d18-precheck
+    - rm -rf /tmp/d18-precheck
+    # Register QEMU binfmt for multi-arch arm64 buildx --smoke-test
+    - docker run --privileged --rm "$BINFMT_IMAGE" --install arm64
+    # Push multi-arch image ONLY by immutable digest first (NO public tags moved yet!)
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker buildx create --use --name release-builder
+    - docker buildx build
+        --platform linux/amd64,linux/arm64
+        --build-arg "APP_VERSION=${VER}"
+        --output "type=image,name=${CI_REGISTRY_IMAGE},push-by-digest=true,name-canonical=true,push=true"
+        --metadata-file image-meta.json
+        .
+    - IMAGE_DIGEST="$(jq -r '."containerimage.digest" // empty' image-meta.json)"
+    - printf '%s' "$IMAGE_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || {
+        echo "ERROR: invalid containerimage.digest: ${IMAGE_DIGEST}" >&2
+        exit 1
+      }
+    - PINNED_IMAGE="${CI_REGISTRY_IMAGE}@${IMAGE_DIGEST}"
+    # Render final release artifacts with the immutable digest + D18 placeholder guard
+    - sh scripts/release-vars.sh
+        --release-base-url "$RELEASE_BASE"
+        --image "$PINNED_IMAGE"
+        --version "$VER"
+        --cosign-oidc-issuer "$COSIGN_ISSUER"
+        --cosign-identity-regexp "$COSIGN_ID_RE"
+        --out-dir dist/rendered
+    - sh scripts/release-vars.sh --check-no-placeholders dist/rendered
+    - printf 'VER=%s\nIMAGE_DIGEST=%s\nPINNED_IMAGE=%s\nRELEASE_BASE=%s\n' "$VER" "$IMAGE_DIGEST" "$PINNED_IMAGE" "$RELEASE_BASE" > dist/release-meta.env
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - dist/rendered/
+      - dist/release-meta.env
 
-check:route-drift:
-  stage: test
-  image: $NODE_IMAGE
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-  script:
-    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
-    - curl -fsSL "$UPSTREAM_NATIVE_HTTP_URL" -o /tmp/native_http.py
-    - node scripts/check-route-drift.mjs --upstream-file /tmp/native_http.py
-
-release:tag:
+release:tarballs:
   stage: release
-  image: docker:27
+  image: $NODE_IMAGE
+  needs:
+    - job: release:prepare
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils
+    - . dist/release-meta.env
+    # Build per-arch glibc VPS tarballs bundling the rendered libexec/install.sh + GPG-verified Node
+    - sh scripts/build-tarball.sh --version "$VER" --arch amd64 --node-version "$NODE_VERSION" --install-sh dist/rendered/install.sh --out-dir dist
+    - sh scripts/build-tarball.sh --version "$VER" --arch arm64 --node-version "$NODE_VERSION" --install-sh dist/rendered/install.sh --out-dir dist
+    - cp dist/rendered/install.sh dist/install.sh
+    - cp dist/rendered/deploy/docker/compose.p2p.yml dist/compose.p2p.yml
+    - cp dist/rendered/README.md dist/README.md
+    - cp THIRD_PARTY_NOTICES dist/THIRD_PARTY_NOTICES
+    # D18 placeholder guard over the ENTIRE dist/ tree (rendered docs, install.sh, compose, notices)
+    - sh scripts/release-vars.sh --check-no-placeholders dist
+    - (cd dist && sha256sum "hermes-p2p-v${VER}-linux-amd64.tar.gz" "hermes-p2p-v${VER}-linux-arm64.tar.gz" install.sh compose.p2p.yml THIRD_PARTY_NOTICES > SHA256SUMS)
+  artifacts:
+    paths:
+      - dist/
+
+release:publish:
+  stage: release
+  image: $DOCKER_CLI_IMAGE
   services:
-    - docker:27-dind
+    - name: $DOCKER_DIND_IMAGE
+      alias: docker
+  needs:
+    - job: release:prepare
+      artifacts: true
+    - job: release:tarballs
+      artifacts: true
   id_tokens:
     SIGSTORE_ID_TOKEN:
       aud: sigstore
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/'
   script:
-    - apk add --no-cache curl tar xz gnupg cosign jq
-    - VER="${CI_COMMIT_TAG#v}"
-    - RELEASE_URL="${CI_PROJECT_URL}/-/releases/${CI_COMMIT_TAG}/downloads"
-    - IMAGE_TAG="${CI_REGISTRY_IMAGE}:${VER}"
-    # Build and push multi-arch container image, capturing immutable manifest digest
+    - apk add --no-cache curl cosign jq
+    - . dist/release-meta.env
+    # Final D18 guard + checksum verification BEFORE moving any public tag or publishing assets
+    - sh scripts/release-vars.sh --check-no-placeholders dist
+    - (cd dist && sha256sum -c SHA256SUMS)
+    # Keyless Cosign signing via GitLab OIDC (D15)
     - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - docker buildx create --use --name release-builder
+    - cosign sign --yes "$PINNED_IMAGE"
+    - cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+    # Move public tags onto the verified, signed immutable digest ONLY AFTER all guards pass
     - |
       EXTRA_TAGS=""
       case "$VER" in
@@ -163,28 +431,35 @@ release:tag:
           ;;
       esac
       # shellcheck disable=SC2086
-      docker buildx build \
-        --platform linux/amd64,linux/arm64 \
-        --build-arg "APP_VERSION=${VER}" \
-        -t "$IMAGE_TAG" $EXTRA_TAGS \
-        --iidfile image.iid \
-        --metadata-file image-meta.json \
-        --push .
-    - IMAGE_DIGEST="$(jq -r '."containerimage.digest"' image-meta.json)"
-    - PINNED_IMAGE="${CI_REGISTRY_IMAGE}@${IMAGE_DIGEST}"
-    # Render release artifacts from single substitution source + hard placeholder guard (D18)
-    - sh scripts/release-vars.sh --release-base-url "$RELEASE_URL" --image "$PINNED_IMAGE" --out-dir dist/rendered
-    - sh scripts/release-vars.sh --check-no-placeholders dist/rendered
-    # Build per-arch VPS tarballs + SHA256SUMS
-    - sh scripts/build-tarball.sh --version "$VER" --arch amd64 --node-version "$NODE_VERSION" --out-dir dist
-    - sh scripts/build-tarball.sh --version "$VER" --arch arm64 --node-version "$NODE_VERSION" --out-dir dist
-    - cp dist/rendered/install.sh dist/install.sh
-    - cp dist/rendered/deploy/docker/compose.p2p.yml dist/compose.p2p.yml
-    - cp THIRD_PARTY_NOTICES dist/THIRD_PARTY_NOTICES
-    - (cd dist && sha256sum hermes-p2p-v*.tar.gz install.sh compose.p2p.yml THIRD_PARTY_NOTICES > SHA256SUMS)
-    # Keyless Cosign signing via GitLab OIDC (optional for consumers to verify; D15)
-    - cosign sign --yes "$PINNED_IMAGE"
-    - cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      docker buildx imagetools create -t "${CI_REGISTRY_IMAGE}:${VER}" $EXTRA_TAGS "$PINNED_IMAGE"
+    # Upload every release asset to GitLab Generic Package Registry and bind permanent /downloads/<asset> links
+    - |
+      PKG_BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/hermes-p2p/${VER}"
+      ASSETS="hermes-p2p-v${VER}-linux-amd64.tar.gz hermes-p2p-v${VER}-linux-arm64.tar.gz install.sh compose.p2p.yml THIRD_PARTY_NOTICES SHA256SUMS SHA256SUMS.sigstore.json"
+      LINKS_JSON="[]"
+      for asset in $ASSETS; do
+        curl --proto '=https' --tlsv1.2 -fsSL \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file "dist/${asset}" \
+          "${PKG_BASE}/${asset}" >/dev/null
+        LINKS_JSON="$(printf '%s' "$LINKS_JSON" | jq \
+          --arg name "$asset" \
+          --arg url "${PKG_BASE}/${asset}" \
+          --arg fp "/${asset}" \
+          '. + [{name: $name, url: $url, filepath: $fp, link_type: "package"}]')"
+      done
+      PAYLOAD="$(jq -n \
+        --arg name "hermes-p2p ${CI_COMMIT_TAG}" \
+        --arg tag "$CI_COMMIT_TAG" \
+        --arg desc "Standalone release ${CI_COMMIT_TAG} (container digest: \`${PINNED_IMAGE}\`)." \
+        --argjson links "$LINKS_JSON" \
+        '{name: $name, tag_name: $tag, description: $desc, assets: {links: $links}}')"
+      curl --proto '=https' --tlsv1.2 -fsSL \
+        --request POST \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --header "Content-Type: application/json" \
+        --data "$PAYLOAD" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases" >/dev/null
   artifacts:
     paths:
       - dist/

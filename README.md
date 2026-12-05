@@ -13,28 +13,32 @@ Standalone HyperDHT P2P access sidecar and CLI for stock [Hermes](https://github
 ### Option A — Download, verify, then run (recommended)
 
 ```sh
-curl -fsSLO @@RELEASE_BASE_URL@@/install.sh
-curl -fsSLO @@RELEASE_BASE_URL@@/SHA256SUMS
+curl --proto '=https' --tlsv1.2 -fsSLO @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/install.sh
+curl --proto '=https' --tlsv1.2 -fsSLO @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
 # Optional keyless Cosign signature verification (GitLab OIDC):
-# curl -fsSLO @@RELEASE_BASE_URL@@/SHA256SUMS.sigstore.json
-# cosign verify-blob --bundle SHA256SUMS.sigstore.json SHA256SUMS
+# curl --proto '=https' --tlsv1.2 -fsSLO @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/SHA256SUMS.sigstore.json
+# cosign verify-blob \
+#   --bundle SHA256SUMS.sigstore.json \
+#   --certificate-oidc-issuer '@@COSIGN_OIDC_ISSUER@@' \
+#   --certificate-identity-regexp '@@COSIGN_IDENTITY_REGEXP@@' \
+#   SHA256SUMS
 sh install.sh
 ```
 
 ### Option B — One-line installer
 
-> **Bootstrap-trust note:** Piping `curl | sh` executes the downloaded script before you inspect it; a piped script cannot verify itself once running. Use Option A above if you want cryptographic verification of `install.sh` before execution. All subsequent release artifacts (`tar.gz` tarballs) are still SHA-256 verified and smoke-tested before activation.
+> **Bootstrap-trust note:** Piping `curl | sh` executes the downloaded script before you inspect it; a piped script cannot verify itself once running. Use Option A above if you want cryptographic verification of `install.sh` before execution. All subsequent release artifacts (`tar.gz` tarballs) are still SHA-256 verified, unpacked with `--no-same-owner`, normalized to `root:root`, and smoke-tested before activation.
 
 ```sh
 # Docker host (auto-detects running Hermes container):
-curl -fsSL @@RELEASE_BASE_URL@@/install.sh | sh -s -- --mode docker
+curl --proto '=https' --tlsv1.2 -fsSL @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/install.sh | sh -s -- --mode docker
 
 # Linux VPS with systemd (requires root / sudo):
-curl -fsSL @@RELEASE_BASE_URL@@/install.sh | sudo sh -s -- --mode systemd
+curl --proto '=https' --tlsv1.2 -fsSL @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/install.sh | sudo sh -s -- --mode systemd
 ```
 
-For manual Docker Compose deployment without the installer, see [`deploy/docker/compose.p2p.yml`](deploy/docker/compose.p2p.yml) and [`docs/docker.md`](docs/docker.md) (container image: `@@IMAGE@@`).
+For manual Docker Compose deployment without the installer, see [`deploy/docker/compose.p2p.yml`](deploy/docker/compose.p2p.yml) and [`docs/docker.md`](docs/docker.md) (container image: `@@IMAGE@@`; verify with `cosign verify --certificate-oidc-issuer '@@COSIGN_OIDC_ISSUER@@' --certificate-identity-regexp '@@COSIGN_IDENTITY_REGEXP@@' @@IMAGE@@`).
 
 ---
 
@@ -76,26 +80,31 @@ hermes-p2p unpair "My Phone"
 
 ## Backup & Restore
 
-`server.seed` is your server's persistent DHT identity and is **owner-equivalent secret material**. Backups are created with mode `0600` while the key holder is quiesced and include `server.seed`, `allow.txt`, `redeemed/`, and `revoked.txt` (never pending invites or `status.json`).
+`server.seed` is your server's persistent DHT identity and is **owner-equivalent secret material**. Both Docker and VPS `backup`/`restore` abort if quiescing fails, stream the tar over `stdout`/`stdin` so the dropped key holder never accesses host paths, and create backup archives with mode `0600` owned by the invoking user. Archives include `server.seed`, `allow.txt`, `redeemed/`, and `revoked.txt` (never pending invites or `status.json`).
 
 ```sh
 hermes-p2p backup ./hermes-p2p-backup.tar
 # Store encrypted off-host! Never run the same identity on two hosts simultaneously.
 
-# Restore onto a fresh host (use --force to replace an existing seed; saves a recovery copy):
+# Restore onto a fresh host (use --force to replace an existing identity; saves a recovery copy):
 hermes-p2p restore ./hermes-p2p-backup.tar
 ```
 
 ---
 
-## Upgrade, Reconcile & Uninstall
+## Upgrade, Rollback, Reconcile & Uninstall
+
+On VPS installs, prefix lifecycle commands with `sudo` (the launcher dispatches host-side lifecycle operations to the installed `libexec/install.sh`). On Docker installs, the host shim handles them directly.
 
 ```sh
-# Docker: if your Hermes container was recreated, re-pin its new container ID:
+# Reconcile after recreating your Hermes container (Docker) or refreshing unit drop-ins (VPS):
 hermes-p2p reconcile
 
-# Upgrade (keeps previous VPS release for rollback; recreates Docker ticketer if relay changed):
-hermes-p2p upgrade
+# Upgrade (keeps previous VPS release for rollback; pulls & recreates Docker ticketer if relay changed):
+hermes-p2p upgrade [--version <ver>]
+
+# Roll back VPS installation to the previous release atomically:
+sudo hermes-p2p rollback
 
 # Uninstall services/containers (preserves P2P state and paired devices by default):
 hermes-p2p uninstall

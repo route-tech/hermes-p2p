@@ -13,30 +13,36 @@ RUN npm ci --omit=dev --ignore-scripts \
 FROM ${NODE_IMAGE} AS runtime
 ARG APP_VERSION=1.0.0-rc.1
 
-# Verify /usr/bin/flock (util-linux) exists and strip npm/corepack from the runtime image (D4, D13).
+# Verify /usr/bin/flock (util-linux) and Node LICENSE exist, preserve Node's LICENSE,
+# and strip npm/corepack from the runtime image (D4, D13).
 RUN test -x /usr/bin/flock \
+ && test -f /usr/local/LICENSE \
+ && mkdir -p /opt/hermes-p2p/licenses /usr/local/share/hermes-p2p /p2p-state /run/hermes-p2p \
+ && cp /usr/local/LICENSE /opt/hermes-p2p/licenses/NODEJS-LICENSE \
+ && chmod 0644 /opt/hermes-p2p/licenses/NODEJS-LICENSE \
  && rm -rf \
       /usr/local/lib/node_modules/npm \
       /usr/local/lib/node_modules/corepack \
       /usr/local/bin/npm \
       /usr/local/bin/npx \
       /usr/local/bin/corepack \
- && mkdir -p /opt/hermes-p2p /usr/local/share/hermes-p2p /p2p-state /run/hermes-p2p \
  && printf '%s\n' "${APP_VERSION}" > /usr/local/share/hermes-p2p/version \
- && chmod 0755 /opt/hermes-p2p /usr/local/share/hermes-p2p \
+ && chmod 0755 /opt/hermes-p2p /opt/hermes-p2p/licenses /usr/local/share/hermes-p2p \
  && chmod 0644 /usr/local/share/hermes-p2p/version
 
 WORKDIR /opt/hermes-p2p
 COPY --from=deps --chown=root:root /opt/hermes-p2p/node_modules ./node_modules
 COPY --chown=root:root package.json LICENSE THIRD_PARTY_NOTICES ./
+COPY --chown=root:root licenses/ ./licenses/
 COPY --chown=root:root src/ ./src/
 COPY --chown=root:root bin/ ./bin/
 COPY --chown=root:root test/p2p-invite-vectors.json ./test/p2p-invite-vectors.json
 
 RUN chmod 0755 /opt/hermes-p2p/bin/hermes-p2p \
- && chmod 0644 /opt/hermes-p2p/src/*.mjs /opt/hermes-p2p/test/p2p-invite-vectors.json \
+ && chmod 0644 /opt/hermes-p2p/src/*.mjs /opt/hermes-p2p/test/p2p-invite-vectors.json /opt/hermes-p2p/licenses/* \
  && ln -sf /opt/hermes-p2p/bin/hermes-p2p /usr/local/bin/hermes-p2p \
  && test -x /usr/bin/flock \
+ && test -f /opt/hermes-p2p/licenses/NODEJS-LICENSE \
  && /usr/local/bin/node --check /opt/hermes-p2p/src/ticket-relay.mjs \
  && /usr/local/bin/node --check /opt/hermes-p2p/src/init-docker.mjs \
  && /usr/local/bin/node --check /opt/hermes-p2p/src/cli.mjs \
