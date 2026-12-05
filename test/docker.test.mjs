@@ -312,7 +312,7 @@ test('init-docker.mjs: validates volumes, refuses unexpected contents/symlinks/r
     assert.equal(fs.lstatSync(path.join(relayDir, 'ticket-relay.mjs')).mode & 0o777, 0o644)
     assert.match(fs.readFileSync(path.join(relayDir, '.relay-version'), 'utf8'), /^version=1\.0\.0-rc\.1\nsha256=[0-9a-f]{64}\n$/)
 
-    // .recovery.* inside state volume MUST be allowed (Owner #2)
+    // .recovery.* inside state volume MUST be allowed
     fs.mkdirSync(path.join(stateDir, '.recovery.2026-12-05'), { mode: 0o700 })
     const res2 = runDockerInit({
       stateDir,

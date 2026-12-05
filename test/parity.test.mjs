@@ -159,7 +159,7 @@ test('parity (golden): full state workflow, real CLI list/status JSON outputs, i
     const invFileBytes = fs.readFileSync(path.join(stateDir, 'invites', `${invRes.id}.json`))
     assert.deepEqual(invFileBytes, Buffer.from(wf.invite_file_b64, 'base64'))
 
-    // Real CLI `list --json` and `status --json` parity against golden Python CLI transcripts (Claude #21, Codex #17)!
+    // Real CLI `list --json` and `status --json` parity against golden Python CLI transcripts
     const cliState = path.join(tmp, 'cli-state')
     fs.mkdirSync(cliState, { mode: 0o700 })
     fs.chmodSync(cliState, 0o700)
@@ -225,7 +225,7 @@ test('parity (golden): full state workflow, real CLI list/status JSON outputs, i
     assert.deepEqual(fs.readFileSync(path.join(redUnpState, 'allow.txt')), Buffer.from(wf.allow_after_unrev_b64, 'base64'))
     assert.deepEqual(fs.readFileSync(path.join(redUnpState, 'revoked.txt')), Buffer.from(wf.revoked_after_unrev_b64, 'base64'))
 
-    // Reconciled security enhancement (Codex #2 / Owner #2):
+    // Reconciled security enhancement:
     // Unpairing a manual allow.txt key produces byte-identical allow.txt AND also records a
     // tombstone in revoked.txt so restoring an older same-identity backup can never resurrect it!
     const uAllow = unpairDevice(stateDir, wf.keys.kb, { waitSecs: 0 })
@@ -316,7 +316,7 @@ test('parity (live differential, bidirectional invite/state interop, invite-revo
     assert.equal(runJsOn(jsState, ['unpair', 'ipad-redeemed', '--wait', '0']).status, 0)
     assert.deepEqual(fs.readFileSync(path.join(jsState, 'revoked.txt')), fs.readFileSync(path.join(pyState, 'revoked.txt')))
 
-    // 4. Exit-code parity (exit 1) on "not found" errors (Claude #21)
+    // 4. Exit-code parity (exit 1) on "not found" errors
     assert.equal(runPyOn(pyState, ['unpair', 'does-not-exist', '--wait', '0']).status, 1)
     assert.equal(runJsOn(jsState, ['unpair', 'does-not-exist', '--wait', '0']).status, 1)
     assert.equal(runPyOn(pyState, ['invite-revoke', '0'.repeat(32), '--wait', '0']).status, 1)
@@ -342,7 +342,7 @@ test('parity (live differential, bidirectional invite/state interop, invite-revo
     assert.equal(runPyOn(jsState, ['invite-revoke', jsDec.id, '--wait', '0']).status, 0)
     assert.equal(fs.existsSync(path.join(jsState, 'invites', `${jsDec.id}.json`)), false)
 
-    //    5b: Python creates invite -> JS decodes AND JS revokes it cleanly! (Codex #17, Agy #21)
+    //    5b: Python creates invite -> JS decodes AND JS revokes it cleanly!
     const invPyOut = runPyOn(pyState, ['invite', '--label', 'from-py', '--ttl', '10m', '--bootstrap', '127.0.0.1:49800'])
     assert.equal(invPyOut.status, 0, invPyOut.stderr)
     const pyCode = invPyOut.stdout.trim()

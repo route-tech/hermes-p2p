@@ -146,7 +146,7 @@ test('doctor: flags isolation violations (state inside home, ambient HERMES_HOME
     })
     assert.equal(byId(ambRep, 'p2p.state.isolation').status, 'FAIL')
 
-    // Mountinfo robustness (Claude #22):
+    // Mountinfo isolation robustness:
     // (a) Ancestor mount exposing /var/lib when HERMES_HOME is /var/lib/hermes/data
     // (b) Child mount exposing /var/lib/hermes/data/sub
     // (c) Bind mount whose mountRoot overlaps HERMES_HOME mounted at /mnt/sneaky
@@ -301,7 +301,7 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
     assert.equal(rCliOk.status, 0, rCliOk.stdout + rCliOk.stderr)
     assert.equal(JSON.parse(rCliOk.stdout).ok, true)
 
-    // 4. Distinguished nlink=2 in redeemed/: .tmp.*-partnered -> INFO, external hardlink -> WARN (Agy #21)
+    // 4. Distinguished nlink=2 in redeemed/: .tmp.*-partnered -> INFO, external hardlink -> WARN
     const n2State = path.join(tmp, 'nlink2-state')
     createOrReadKey(n2State)
     const redDir = path.join(n2State, 'redeemed')
@@ -327,7 +327,7 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
   }
 })
 
-test('Regression (Owner #3): VPS root doctor drops via runuser and merges host + key-holder JSON; Docker host check merges into one JSON & exit code', () => {
+test('VPS root doctor drops via runuser and merges host + key-holder JSON; Docker host check merges into one JSON & exit code', () => {
   const tmp = mkTempDir('p2p-doc-split-')
   try {
     const stateDir = path.join(tmp, 'state')

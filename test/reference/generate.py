@@ -272,7 +272,7 @@ def build_transcripts(p2p, p2p_py_path: Path) -> dict:
             "revoked_sha": eff_before["revoked"]["sha256"],
         }
 
-        # Real CLI `list --json` and `status --json` golden outputs from lib/p2p.py (Claude #21, Codex #17)
+        # Real CLI `list --json` and `status --json` golden outputs from reference CLI
         # Capture on a clean state without time-dependent pending invite remaining_s, plus explicit invite-revoke cases!
         cli_state = tmp / "cli_state"
         cli_state.mkdir(mode=0o700)

@@ -8,26 +8,29 @@
 
 ### I1 — Host & State Confinement
 Host-side CLI operations (`src/state.mjs`, `src/cli.mjs`) never trust paths controlled by the Hermes agent:
-- The P2P state directory lives **outside** every Hermes home directory (`0700`, owned by the key-holder UID).
+- The P2P state directory lives **outside** every Hermes home directory (`0700`, owned by the key-holder UID), enforced centrally before any state access across all CLI commands.
 - Trusted ancestry is validated lexically from `/` down to the state directory before any access: every ancestor must be a real directory (no symlinks), owned by root or the key holder, and not group/world-writable.
 - All state files are opened with `O_NOFOLLOW | O_NONBLOCK` and checked via `fstat` for regular file type, owner, mode, and link count (`nlink === 1` for `server.seed`, `allow.txt`, `revoked.txt`, `.allow.lock`, and `invites/*.json`; `nlink <= 2` is tolerated and recovered confined to `redeemed/` for crashes between `link(2)` and `unlink(2)`).
 - Writes publish atomically via same-directory temporary files (`O_EXCL`, `0600`) + `fsync` + `rename` + directory `fsync`.
 - `server.seed` is created once with `O_EXCL` (`0600`) and is **never** automatically regenerated or overwritten.
 - Admin locking uses `flock(2)` on an open file description of `.allow.lock` opened safely by Node (`O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK`, verified `fstat`, then `/usr/bin/flock -x -w 10 3` on inherited fd 3); `/usr/bin/flock` is never asked to open a path.
 - Privilege drop from root happens strictly by `exec` via `runuser -u <keyholder-user> --` (clearing supplementary groups) using the key-holder identity read from the root-owned instance config (`/etc/hermes-p2p/<inst>.env`), **never** from `--state` directory ownership and never in-process via `setuid`/`setgid`.
+- Test-only override environment hooks (`HERMES_P2P_TEST_FORCE_ROOT`, `HERMES_P2P_RUNUSER_BIN`, `HERMES_P2P_FLOCK_BIN`, `HERMES_P2P_NODE`) are ignored whenever real `euid === 0` or running from an installed release directory, and are never forwarded across privilege drops.
+- Backup and restore stream archive bytes over `stdout`/`stdin` across the privilege boundary (the dropped key holder never accesses host archive paths; output archives are created `0600` owned by the invoking user), abort if quiescing fails, validate all destination paths against symlinks, and never copy via symlink-following helpers.
 
 ### I2 — Key-Holder Isolation
 The key-holder process (`src/server.mjs`) owns `server.seed` and decides peer admission (`(allow.txt ∪ redeemed/*) − revoked.txt`). It **never** sees, mounts, executes, imports, or parses anything controlled by the Hermes agent:
-- No Hermes home mount (`InaccessiblePaths=<HERMES_HOME>` + `ProtectHome=yes` on systemd; zero Hermes volume mount verified via `/proc/self/mountinfo` in Docker).
-- No `env_file` from Hermes, clean `HOME=/tmp`, empty `NODE_PATH`, fixed `PATH=/usr/local/bin:/usr/bin:/bin`, `read_only: true` root filesystem, `cap_drop: [ALL]`, `no-new-privileges:true`.
-- Ticket minting is isolated into a separate **ticket relay** (`src/ticket-relay.mjs`) running in the Hermes gateway trust domain (a separate Docker container `hermes-p2p-ticketer` or separate systemd unit `hermes-p2p-ticketer@<inst>.service`).
-- Across the `AF_UNIX` IPC boundary (`tickets.sock`), `server.mjs` treats every line from the relay as untrusted: pre-connect `lstat` rejects symlinks/non-sockets, lines are length-bounded (`P2P_MAX_TICKETER_LINE_BYTES`, default 64 KiB), `api_origin` must be loopback (`127.0.0.1` or `::1`) with a valid port, tickets are validated against RFC 9110 `tchar` regex (max 512 chars), and upstream/relay errors are mapped to a strict allow-list of diagnostic codes before logging or writing `status.json`.
+- No Hermes home mount (`InaccessiblePaths=-"<HERMES_HOME>"` + `ProtectHome=yes` on systemd; zero Hermes volume mount verified via `/proc/self/mountinfo` ancestor/child/mountRoot checks in Docker).
+- No `EnvironmentFile=` on the key-holder systemd unit, no `env_file` from Hermes, clean `HOME=/tmp`, empty `NODE_PATH`, fixed `PATH=/usr/local/bin:/usr/bin:/bin`, `read_only: true` root filesystem, `cap_drop: [ALL]`, `no-new-privileges:true`.
+- Ticket minting is isolated into a separate **ticket relay** (`src/ticket-relay.mjs`) running in the Hermes gateway trust domain (a separate Docker container `hermes-p2p-ticketer` or separate systemd unit `hermes-p2p-ticketer@<inst>.service`), which creates `tickets.sock` under temporary `umask(0o177)` before `chmodSync` (`0600` or `0660`).
+- Across the `AF_UNIX` IPC boundary (`tickets.sock`), `server.mjs` treats every line from the relay as untrusted: lines are length-bounded (`P2P_MAX_TICKETER_LINE_BYTES`, default 64 KiB), `api_origin` must be loopback (`127.0.0.1` or `::1`) with a valid port, tickets are validated against RFC 9110 `tchar` regex (max 512 chars), and upstream/relay errors are mapped to a strict allow-list of diagnostic codes before logging or writing `status.json`.
 - On VPS hosts, running the Hermes gateway as `root` is **refused by default** because root can traverse the key-holder state directory (voiding I2). Passing `--allow-root-gateway` explicitly acknowledges that I2 does not hold.
 
-### I3 — Absolute Binary Resolution
+### I3 — Absolute Binary Resolution & Supply-Chain Integrity
 Neither the key holder nor the ticket relay resolves executables through an agent-writable `PATH`:
 - Both Docker services and systemd units invoke `/usr/local/bin/node` (or the bundled `/opt/hermes-p2p/current/node/bin/node`) and the Hermes CLI by absolute path with a sanitized `PATH`.
-- On VPS hosts, `install.sh` never executes a gateway-user-writable `hermes` binary as root; capability and connectivity probes always execute under `runuser -u <gwuser> -- env -i ...`.
+- On VPS hosts, `install.sh` validates detected candidate binaries and never executes a gateway-user-writable `hermes` binary as root; capability and real `AF_UNIX` connectivity probes always execute under `runuser -u <gwuser> -- env -i ...`.
+- Release tarballs bundle official Node.js binaries verified against vendored `nodejs/release-keys` GPG signatures (`SHASUMS256.txt.sig`) and `SHASUMS256.txt`, are built with `--owner=0 --group=0 --numeric-owner`, and are unpacked by `install.sh` with `--no-same-owner`, normalized to `root:root` (`go-w`), and smoke-tested under `nobody` before atomic activation.
 
 ---
 
@@ -45,7 +48,7 @@ Neither the key holder nor the ticket relay resolves executables through an agen
    - `client.mjs` (manual local bridge) enforces a loopback `Host` header plus a constant-time per-run 32-byte bearer token (or `0600` `--token-file`) on every request and upgrade, stripping the local token before forwarding.
 4. **Leaked invite codes & paired devices**:
    - An unused invite code is a **live bearer capability** until it expires (default 10m, max 24h) or is revoked via `hermes-p2p invite-revoke <id>`.
-   - A redeemed invite grants **persistent full owner access** until explicitly revoked via `hermes-p2p unpair <label|pubkey>` or `hermes-p2p invite-revoke <id>` (revocation closes live streams within ~2 s and is acknowledged in `status.json`).
+   - A redeemed invite grants **persistent full owner access** until explicitly revoked via `hermes-p2p unpair <label|pubkey>` or `hermes-p2p invite-revoke <id>` (revocation closes live streams within ~2 s and is acknowledged in `status.json`). Manual unpairs also record a durable tombstone in `revoked.txt` so older same-identity backups cannot resurrect them.
 
 ---
 

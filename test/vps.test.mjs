@@ -205,7 +205,7 @@ process.exit(r.status ?? 1)
 import fs from 'node:fs'
 const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify(['curl', ...args]) + '\\n')
-// Enforce --proto '=https' --tlsv1.2 (Owner #6)
+// Enforce --proto '=https' --tlsv1.2
 if (!args.includes('--proto') || !args.includes('--tlsv1.2')) {
   console.error('curl missing --proto/--tlsv1.2'); process.exit(99)
 }
@@ -289,7 +289,7 @@ test('VPS fake-root install on STOCK Hermes (quoted ExecStart + running /proc de
       }
     })
 
-    // Seed a REAL stock Hermes quoted --user systemd unit (Claude #3, Codex #6, Agy #7)
+    // Seed a REAL stock Hermes quoted --user systemd unit
     const userUnitDir = path.join(vps.fakeRoot, 'home', 'alice', '.config', 'systemd', 'user')
     fs.mkdirSync(userUnitDir, { recursive: true })
     fs.writeFileSync(
@@ -305,7 +305,7 @@ test('VPS fake-root install on STOCK Hermes (quoted ExecStart + running /proc de
     fs.writeFileSync(path.join(fakeProc, '5555', 'status'), 'Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\n')
     fs.writeFileSync(path.join(fakeProc, '5555', 'environ'), `HERMES_HOME=${hermesHome}\0`)
 
-    // ALSO seed a malicious local user attempting newline/'|' candidate injection (Claude #10)!
+    // ALSO seed a malicious local user attempting newline/'|' candidate injection!
     fs.mkdirSync(path.join(fakeProc, '6666'), { recursive: true })
     fs.writeFileSync(path.join(fakeProc, '6666', 'cmdline'), `/bin/sleep\0hermes gateway run\nmanual|alice|${hermesHome}|/tmp/evil|\0`)
     fs.writeFileSync(path.join(fakeProc, '6666', 'status'), 'Name:\tsleep\nUid:\t1001\t1001\t1001\t1001\n')
@@ -341,7 +341,7 @@ test('VPS fake-root install on STOCK Hermes (quoted ExecStart + running /proc de
     const stateDir1 = path.join(vps.fakeRoot, 'var', 'lib', 'hermes-p2p', 'inst1')
     const seedBefore = fs.readFileSync(path.join(stateDir1, 'server.seed'), 'utf8')
 
-    // 2. Installed launcher `bin/hermes-p2p` dispatches REAL upgrade, rollback, reconcile, and uninstall! (Owner #4)
+    // 2. Installed launcher `bin/hermes-p2p` dispatches REAL upgrade, rollback, reconcile, and uninstall!
     const installedBin = path.join(vps.fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
     const rUpg = spawnSync(installedBin, [
       '--instance', 'inst1', 'upgrade', '--version', '1.0.0-rc.2',

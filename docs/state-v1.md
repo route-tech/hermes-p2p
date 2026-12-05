@@ -1,6 +1,6 @@
 # State Layout (v1 — Frozen), Locking & CLI Reference
 
-The state directory layout and `status.json` schema v1 are frozen across `1.x` and maintain byte-level compatibility with legacy `lib/p2p.py` deployments.
+The state directory layout and `status.json` schema v1 are frozen across `1.x` and maintain byte-level compatibility with the original Python state format.
 
 ---
 
@@ -11,18 +11,19 @@ Default locations:
 - **Docker:** named volume `hermes-p2p-<instance>-state` mounted at `/p2p-state` (`0700 <gw_uid>:<gw_gid>`)
 - **Override (tests / power users / migration):** `--state DIR` or `HERMES_P2P_STATE=DIR`
 
-The state directory must **always** reside outside every Hermes home directory.
+The state directory must **always** reside outside every Hermes home directory (enforced centrally across all CLI commands before any state access).
 
 | Path | Mode | Max `nlink` | Description |
 |---|---|---|---|
 | `server.seed` | `0600` | `1` | 64 lowercase hex chars (32-byte Ed25519 seed) + `\n`. Created once via `O_EXCL`; never automatically regenerated or overwritten. |
 | `allow.txt` | `0600` | `1` | Manual paired device keys (`<64-hex>  # <label>`), LF line endings, `# rev <n>` counter bumped on every edit so SHA-256 always changes. |
-| `revoked.txt` | `0600` | `1` | Optional host-only revocation list (`<64-hex>  # <label>`). Absent = empty set; any corrupt/malformed line fails closed. |
+| `revoked.txt` | `0600` | `1` | Optional host-only revocation list (`<64-hex>  # <label>`). Absent = empty set; any corrupt/malformed line fails closed. Manual `unpair` also records a tombstone here so restoring an older same-identity backup cannot resurrect unpaired keys. |
 | `redeemed/` | `0700` | — | Directory of immutable single-use redemption records (`<32-hex-id>.json`, `0600`). |
-| `redeemed/<id>.json` | `0600` | **`2`** | Committed via `link(2)` from `.tmp.*` then `unlink(2)` of temp. `nlink == 2` (crash between `link` and `unlink`) is accepted and recovered confined to `redeemed/`; `nlink > 2` is refused. |
+| `redeemed/<id>.json` | `0600` | **`2`** | Committed via `link(2)` from `.tmp.*` then `unlink(2)` of temp. `nlink == 2` (crash between `link` and `unlink`) is accepted and recovered confined to `redeemed/`; `nlink > 2` is refused for normal reads, while `unpair` still allows revoking the key. |
 | `invites/` | `0700` | — | Pending invite records (`<32-hex-id>.json`, `0600`). Stores `listener_seed`, `listener_public_key`, `auth_sha256`, `label`, `created_at`, `expires_at` — **never** plaintext `t` or `auth`. |
 | `status.json` | `0600` | `1` | Atomic health snapshot written by `server.mjs` (schema v1 below). |
 | `.allow.lock` | `0600` | `1` | Advisory `flock(2)` lock file for host-side CLI mutations. |
+| `.recovery.<stamp>.<rand>/` | `0700` | — | Recovery snapshot saved inside `<stateDir>` before `--force` restore overwrites existing state (works under root-owned `0711` VPS parents and Docker read-only rootfs). |
 
 ---
 
@@ -76,7 +77,7 @@ Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the
 - `HERMES_P2P_TICKET_SOCK` — Unix socket path for `ticket-relay.mjs` (default `/run/hermes-p2p/tickets.sock`)
 - `HERMES_P2P_SOCKET_MODE` — relay socket permissions (`0600` default, or `0660` for VPS)
 - `HERMES_P2P_BOOTSTRAP` — comma-separated DHT bootstrap list (`host:port` or `ipv4@host:port`)
-- `HERMES_P2P_UID` / `HERMES_P2P_GID` — numeric key-holder UID/GID in Docker mode (default `10000`)
+- `HERMES_P2P_UID` / `HERMES_P2P_GID` — numeric key-holder UID/GID in Docker mode
 - `P2P_HERMES_BIN` / `HERMES_BIN` — Hermes CLI path invoked by `ticket-relay.mjs`
 - `P2P_*` runtime tuning knobs (`P2P_HOST`, `P2P_ALLOW_POLL_MS`, `P2P_PING_INTERVAL_MS`, `P2P_WATCHDOG_SECS`, `P2P_MAX_STREAMS_PER_PEER`, `P2P_PRE_AUTH_*`, `P2P_MAX_TICKETER_LINE_BYTES`, `P2P_CONTINUE_FALLBACK_MS`, `P2P_LINGER_CLOSE_MS`, `P2P_MAX_TOTAL_BUFFERED_BYTES`, `P2P_INVITE_*`)
 
@@ -100,18 +101,20 @@ All `--json` outputs include `"schema_version": 1`.
 | Code | Meaning |
 |---|---|
 | `0` | Success (`doctor`: zero `FAIL` checks; `probe`: ≥ 1 bootstrap node answered) |
-| `1` | Runtime, state, filesystem safety, lock contention, `doctor` `FAIL`, or `probe` 0 reachable |
+| `1` | Runtime, state, filesystem safety, lock contention, device/invite not found, `doctor` `FAIL`, or `probe` 0 reachable |
 | `2` | CLI usage error, invalid flag/argument, or ambiguous target selection |
 
 ---
 
-## 6. Backup Archive Format
+## 6. Backup Archive Format & Restore Semantics
 
-`hermes-p2p backup <file.tar>` quiesces the key holder, acquires `.allow.lock`, and writes a mode `0600` tar containing:
+`hermes-p2p backup <file.tar>` quiesces the key holder (aborting if stopping fails), acquires `.allow.lock`, stages inside `<stateDir>` using `O_NOFOLLOW` regular-file copies, and streams a normalized (`--owner=0 --group=0 --numeric-owner`) tar archive to the host/privileged caller, which writes `<file.tar>` with mode `0600` owned by the invoking user (refusing output paths inside `<stateDir>` or symlinks). Archives contain:
 - `server.seed`
 - `allow.txt`
 - `revoked.txt` (when present)
 - `redeemed/<id>.json` (when present)
 - `manifest.json` (`classification: "OWNER-EQUIVALENT-SECRET"`, `public_key`, `created_at`)
 
-`invites/` and `status.json` are excluded. `restore` inspects every tar entry before extraction (rejecting absolute paths, `..`, symlinks, hardlinks, FIFOs, devices, and unexpected entries), refuses to overwrite an existing `server.seed` without `--force`, saves any replaced state to a `0700` timestamped `.recovery.*` directory, preserves revocation/redemption records (unioning existing revocations when restoring the same identity), and warns never to run one identity on two hosts simultaneously.
+`invites/` and `status.json` are excluded. `restore` streams archive bytes over `stdin` to the dropped key holder, verifies the sidecar is not running, inspects every tar entry before extraction (rejecting absolute paths, `..`, symlinks, hardlinks, FIFOs, devices, and unexpected entries), validates all destination files/directories against symlinks, fails closed if current `revoked.txt` is corrupt (never treating corrupt revocations as empty), refuses to overwrite an existing `server.seed` without `--force`, saves replaced state to `<stateDir>/.recovery.<stamp>.<rand>/` (`0700`), and:
+- **Different identity (`--force`):** replaces the entire authorization state (`server.seed`, `allow.txt`, `redeemed/`, `revoked.txt`) via crash-safe directory swap — old `redeemed/` records are never merged into the new identity.
+- **Same identity:** unions existing `revoked.txt` with backup revocations (so revocations and manual unpair tombstones are never lost) and stages new `redeemed/` files via `.tmp.red.*` atomic renames.

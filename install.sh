@@ -187,7 +187,7 @@ replace_literal_in_file() {
   ' "$file" | write_file_atomic "$file" "$mode"
 }
 
-# Production guard (Owner #5): disable test-hook env vars whenever running as real root
+# Production guard: disable test-hook env vars whenever running as real root
 # or from an installed release directory without --root.
 test_hooks_allowed() {
   if [ "$REAL_UID" -eq 0 ]; then
@@ -406,7 +406,7 @@ docker_inspect_target() {
   TARGET_IMAGE_REF="$(docker inspect --format '{{.Config.Image}}' "$target")"
   TARGET_IMAGE_ID="$(docker inspect --format '{{.Image}}' "$target")"
 
-  # Pin user's Hermes image to its RepoDigest; if local-only, pin image ID and warn (Owner #3, D7).
+  # Pin user's Hermes image to its RepoDigest; if local-only, pin image ID and warn (D7).
   HERMES_IMAGE_DIGEST="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$TARGET_IMAGE_ID" 2>/dev/null || true)"
   if [ -z "$HERMES_IMAGE_DIGEST" ]; then
     case "$TARGET_IMAGE_REF" in
@@ -491,7 +491,7 @@ docker_inspect_target() {
   fi
   [ -n "$HERMES_HOME_MOUNT" ] || die "resolved empty Hermes home mount source for '$TARGET_NAME'"
 
-  # Detect REAL gateway UID:GID (Owner #3, D9: never trust .Config.User, never silently guess 10000).
+  # Detect REAL gateway UID:GID (D9: never trust .Config.User, never silently guess 10000).
   # Verify with a constrained one-shot check in the pinned Hermes image (network none, RO mount).
   probe_rc=0
   DETECTED_PROBE="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
@@ -1378,7 +1378,7 @@ case "$SUBCMD" in
         --instance|-i) skip_n="other" ;;
       esac
     done
-    # Validate purge confirmation BEFORE tearing down any containers! (Claude #25)
+    # Validate purge confirmation BEFORE tearing down any containers!
     if [ "$purge" -eq 1 ]; then
       if [ "$confirm" != "$INSTANCE" ]; then
         if [ -t 0 ] && [ -r /dev/tty ]; then
@@ -1730,7 +1730,7 @@ parse_unit_exec_bin() {
   resolve_hermes_bin_from_argv "$argv_lines" "$gw_home_hint"
 }
 
-# Validate candidate binary ownership/permissions so local users cannot inject rogue candidates (Claude #10).
+# Validate candidate binary ownership/permissions so local users cannot inject rogue candidates.
 is_valid_candidate_bin() {
   bin_p="$1"
   cand_uid="$2"
@@ -1958,7 +1958,7 @@ systemd_check_gateway_capability() {
   fi
 }
 
-# Real bounded AF_UNIX connect() as gateway user (Owner #3, D11; never just `[ -S ]`).
+# Real bounded AF_UNIX connect() as gateway user (D11; never just `[ -S ]`).
 systemd_check_gateway_connectivity() {
   conn_node="$1"
   if [ -z "$conn_node" ] || [ ! -x "$conn_node" ]; then
@@ -2022,7 +2022,7 @@ function tryConnect(sockPath) {
   fi
 }
 
-# Validate release tarball entries BEFORE unpacking (Codex #12, Owner #6).
+# Validate release tarball entries BEFORE unpacking.
 validate_release_tarball() {
   tb="$1"
   bad_entries="$(tar -tzvf "$tb" 2>/dev/null | awk '
@@ -2090,7 +2090,7 @@ systemd_stage_and_activate_release() {
   staging_dir="${OPT_BASE}/releases/${VERSION}.staging.$$"
   mkdir -p "$staging_dir"
   chmod 0755 "$staging_dir"
-  # Extract with --no-same-owner so numeric archive UIDs can never grant non-root ownership (Owner #6, Agy #11).
+  # Extract with --no-same-owner so numeric archive UIDs can never grant non-root ownership.
   if ! tar --no-same-owner -xzf "$tb_file" -C "$staging_dir"; then
     rm -rf "$staging_dir"
     die "failed to extract ${tb_file}"
@@ -2117,7 +2117,7 @@ systemd_stage_and_activate_release() {
     chmod 0755 "${staging_dir}/libexec/install.sh"
   fi
 
-  # Normalize ownership to root:root and strip group/world write bits BEFORE executing anything staged (Owner #6, Codex #12)!
+  # Normalize ownership to root:root and strip group/world write bits BEFORE executing anything staged!
   maybe_chown_recursive "root:root" "$staging_dir"
   chmod -R go-w "$staging_dir"
   chmod 0755 "$staging_dir"
@@ -2223,7 +2223,7 @@ EOF
 
   systemd_install_unit_templates
 
-  # Escape paths for safe systemd drop-ins (Claude #24, Agy #19)
+  # Escape paths for safe systemd drop-ins
   esc_hermes_home="$(systemd_escape_val "$HERMES_HOME_VAL")"
   esc_gw_home="$(systemd_escape_val "$GW_HOME")"
   esc_hermes_bin="$(systemd_escape_val "$HERMES_BIN_VAL")"
@@ -2313,7 +2313,7 @@ EOF
   fi
   "$SYSTEMCTL_BIN" daemon-reload
 
-  # Generate server.seed once as the key-holder user (pass --instance + --config-dir; Agy #20!)
+  # Generate server.seed once as the key-holder user (pass --instance + --config-dir)
   if [ -n "$NODE_BIN_ARG" ]; then
     key_node="$NODE_BIN_ARG"
   else
@@ -2334,7 +2334,7 @@ EOF
 }
 
 systemd_uninstall() {
-  # Validate --purge-state confirmation BEFORE disabling/stopping units or modifying files (Claude #25)!
+  # Validate --purge-state confirmation BEFORE disabling/stopping units or modifying files!
   if [ "$PURGE_STATE" -eq 1 ]; then
     if [ "$CONFIRM_INSTANCE" != "$INSTANCE" ]; then
       if [ -t 0 ] && [ -r /dev/tty ]; then
@@ -2354,7 +2354,7 @@ systemd_uninstall() {
 
   if [ "$PURGE_STATE" -eq 1 ]; then
     rm -rf "$STATE_DIR"
-    # Clean up per-instance OS user & IPC group on purge (Claude #25)
+    # Clean up per-instance OS user & IPC group on purge
     if getent passwd "$KH_USER" >/dev/null 2>&1 && command -v userdel >/dev/null 2>&1; then
       userdel "$KH_USER" >/dev/null 2>&1 || true
     fi

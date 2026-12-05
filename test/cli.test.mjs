@@ -561,7 +561,7 @@ test('CLI helpers: bootstrap parsing, TTL parsing, allowlist parsing, and exit c
   assert.equal(runCli(['pair']).status, 2)
 })
 
-test('Regression (Owner #2): restore replaces identity cleanly, fails on corrupt revoked.txt, preserves manual unpairs, blocks redeemed symlink escape, and works under unwritable 0511 parent (VPS/Docker layout)', () => {
+test('restore replaces identity cleanly, fails on corrupt revoked.txt, preserves manual unpairs, blocks redeemed symlink escape, and works under unwritable 0511 parent (VPS/Docker layout)', () => {
   const tmp = mkTempDir('p2p-restore-reg-')
   const lockedParent = path.join(tmp, 'vps-var-lib')
   try {
@@ -691,7 +691,7 @@ test('Regression (Owner #2): restore replaces identity cleanly, fails on corrupt
   }
 })
 
-test('Regression (Owner #2): streaming backup --stdout / restore --stdin and root quiescing aborts on failed systemctl stop', () => {
+test('streaming backup --stdout / restore --stdin and root quiescing aborts on failed systemctl stop', () => {
   const tmp = mkTempDir('p2p-stream-quiesce-')
   try {
     const srcState = path.join(tmp, 'src')
@@ -799,7 +799,7 @@ process.exit(r.status ?? 1)
   }
 })
 
-test('Regression (Owner #5 & #9): Hermes-home exclusion enforced on ALL commands and test hooks disabled in production', () => {
+test('Hermes-home exclusion enforced on ALL commands and test hooks disabled in production', () => {
   const tmp = mkTempDir('p2p-hooks-homes-')
   try {
     // 1. State inside configured HERMES_HOME or ~/.hermes or detected Hermes home is rejected on invite, unpair, invite-revoke, backup, key, pair

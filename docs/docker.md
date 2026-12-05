@@ -21,9 +21,9 @@ Hermes Native ══ Noise/HyperDHT ══▶ hermes-p2p (key holder, RO rootfs,
    - Refuses symlinks or unexpected existing contents.
    - Applies non-recursive owner/mode fixes (`0700` on fresh empty root-owned state volume, `0700` on IPC, `0755` on relay).
    - Atomically publishes `ticket-relay.mjs` and `.relay-version` into the `relay` volume.
-2. **`hermes-p2p-ticketer`** (the **user's Hermes image pinned by `@sha256:...` digest**, gateway numeric UID:GID, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs /tmp`):
+2. **`hermes-p2p-ticketer`** (the **user's Hermes image pinned by `RepoDigest` `@sha256:...`**, or local image ID with a warning if the image exists only locally; gateway numeric UID:GID, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs /tmp`):
    - `network_mode: none` by default (`hermes gateway tickets` uses `AF_UNIX` only).
-   - Mounts your Hermes home volume or bind path explicitly at the exact same container path (**never** `volumes_from`), `relay` as `:ro`, and `ipc` as `rw`. Never mounts `state`.
+   - Mounts your Hermes home volume or bind path explicitly at the exact same container path (exact or longest-prefix mount match — **never** `volumes_from` and never falls back to an unrelated writable mount), `relay` as `:ro`, and `ipc` as `rw`. Never mounts `state`.
    - Runs `/usr/local/bin/node /opt/hermes-p2p-relay/ticket-relay.mjs --socket /run/hermes-p2p/tickets.sock --socket-mode 0600 --hermes-bin /opt/hermes/bin/hermes`.
 3. **`hermes-p2p`** (key holder, `@@IMAGE@@`, gateway numeric UID:GID, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs /tmp`):
    - Mounts `state:/p2p-state` (`rw`) and `ipc:/run/hermes-p2p` (`ro`). Never mounts Hermes data, never has `env_file`, never sees `docker.sock`.
@@ -38,12 +38,13 @@ sh install.sh --mode docker --container <hermes-container-name>
 ```
 
 What the installer does:
-1. Inspects only selected fields of the target container (ID, image digest, network mode, mounts, `HERMES_HOME` — never prints environment variables).
-2. Detects the **real** gateway UID:GID via a constrained one-shot check in your pinned Hermes image (never trusts `.Config.User`, because stock Hermes starts as root and drops privileges in its entrypoint).
-3. Writes the Compose project and metadata to:
+1. Inspects only selected fields of the target container (ID, `RepoDigests`/image ID, network mode, mounts, `HERMES_HOME`, `HERMES_UID`/`HERMES_GID`/`PUID`/`PGID` — never prints unrelated environment variables).
+2. Determines the **real** gateway UID:GID by combining explicit `HERMES_UID`/`PUID` env keys with a constrained one-shot check in your pinned Hermes image (never silently guesses `10000`; fails closed unless `--gateway-uid` / `--gateway-gid` are supplied explicitly).
+3. Pins `hermes-p2p-ticketer` to the Hermes image's immutable `RepoDigest` (`@sha256:...`), or to its local image ID with an explicit warning when no `RepoDigest` exists.
+4. Writes the Compose project and metadata atomically to:
    - Root: `/opt/hermes-p2p/docker/<inst>/` + host shim `/usr/local/bin/hermes-p2p`
    - Non-root `docker`-group user: `~/.config/hermes-p2p/docker/<inst>/` + host shim `~/.local/bin/hermes-p2p`
-4. Initializes volumes, generates `server.seed` once in an isolated one-shot container (`--network none`), and starts the stack.
+5. Initializes volumes, generates `server.seed` once via `docker run --rm --network none` (never `docker compose run --network none`), and starts the stack.
 
 ### Escape Hatch: Ticketer Network Access
 
@@ -61,8 +62,12 @@ Copy [`deploy/docker/compose.p2p.yml`](../deploy/docker/compose.p2p.yml) into a 
 
 ```sh
 docker compose -p hermes-p2p-default -f compose.p2p.yml run --rm --no-deps hermes-p2p-init
-docker compose -p hermes-p2p-default -f compose.p2p.yml run --rm --no-deps --network none \
-  --entrypoint /usr/local/bin/node hermes-p2p /opt/hermes-p2p/src/cli.mjs --state /p2p-state key
+docker run --rm --network none \
+  --user "${HERMES_P2P_UID}:${HERMES_P2P_GID}" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  -v "hermes-p2p-default-state:/p2p-state:rw" \
+  --entrypoint /usr/local/bin/node \
+  @@IMAGE@@ /opt/hermes-p2p/src/cli.mjs --state /p2p-state key
 docker compose -p hermes-p2p-default -f compose.p2p.yml up -d
 ```
 
@@ -72,7 +77,7 @@ If `HERMES_HOME_MOUNT` is a named Docker volume rather than a host bind mount, u
 
 ## Recreating Your Hermes Container (`reconcile`)
 
-When Hermes is not host-networked, `hermes-p2p` joins `container:<64-hex-ID>`. Recreating the Hermes container (for example, during a Hermes upgrade) creates a new container ID and kills the old network namespace. The loopback watchdog cannot rejoin a new container ID automatically.
+When Hermes is not host-networked, `hermes-p2p` joins `container:<64-hex-ID>`. Recreating or upgrading the Hermes container creates a new container ID (and potentially a new image digest or network mode). The loopback watchdog cannot rejoin a new container ID automatically.
 
 Run:
 
@@ -80,16 +85,18 @@ Run:
 hermes-p2p reconcile
 ```
 
-This re-inspects your Hermes container by name, updates the Compose pin to the new 64-hex container ID, and recreates only the `hermes-p2p` package containers. `hermes-p2p doctor` also detects and flags a stale container ID pin.
+This re-inspects your Hermes container by name, updates the pinned 64-hex container ID, pinned Hermes image digest/ID, and network mode in Compose, and recreates only the `hermes-p2p` package containers. `hermes-p2p doctor` also detects and flags a stale container ID pin, aggregating host and key-holder checks into a single exit code and valid JSON report (`--json`).
 
 ---
 
 ## Host Shim Dispatch & Lifecycle
 
 The installed `hermes-p2p` host shim splits commands by trust boundary:
-- **Host-side commands** (`reconcile`, `upgrade`, `uninstall`, `backup`, `restore`, `start`, `stop`, host checks of `doctor`) run on the host and strictly filter Docker resources by label (`com.hermes-p2p.managed=true`, `com.hermes-p2p.instance=<inst>`). The key-holder container never has Docker socket access.
-- **Key-holder commands** (`key`, `invite`, `invite-revoke`, `pair`, `unpair`, `list`, `status`, `probe`, key-holder checks of `doctor`) execute via `docker exec` into the running key holder, or automatically fall back to a one-shot `docker run --rm --network none` against the state volume when stopped.
-- **`upgrade`** re-runs `hermes-p2p-init` and compares `/relay/.relay-version`; whenever the relay changes, it explicitly force-recreates `hermes-p2p-ticketer` as well as `hermes-p2p`.
+- **Host-side commands** (`reconcile`, `upgrade [--version VER | --image REF]`, `uninstall [--purge-state --confirm-instance NAME]`, `backup`, `restore`, `start`, `stop`, host checks of `doctor`) run on the host and strictly filter Docker resources by label (`com.hermes-p2p.managed=true`, `com.hermes-p2p.instance=<inst>`). The key-holder container never has Docker socket access.
+- **Key-holder commands** (`key`, `invite`, `invite-revoke`, `pair`, `unpair`, `list`, `status`, `probe`, key-holder checks of `doctor`) execute via `docker exec` into the running key holder, or automatically fall back to a one-shot `docker run --rm` against the state volume when stopped (forwarding `HERMES_P2P_BOOTSTRAP`, with `--network none` for offline commands and network enabled for `probe`).
+- **`backup` / `restore`**: abort immediately if stopping the key holder fails, stream tar bytes over `stdout`/`stdin` (the container never mounts host archive paths), create backup files with mode `0600` owned by the invoking user, and restart the key holder only if it was running beforehand.
+- **`upgrade`** supports `--version <ver>` and `--image <ref>`, pulls the target image, updates Compose safely without `sed` delimiter injection, re-runs `hermes-p2p-init`, and compares `/relay/.relay-version` so `hermes-p2p-ticketer` is explicitly force-recreated whenever the relay changes.
+- **`uninstall`** requires `--confirm-instance <name>` BEFORE taking containers down when `--purge-state` is requested, and checks `docker volume rm` exit codes before reporting state purged.
 
 ---
 
