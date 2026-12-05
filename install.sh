@@ -552,7 +552,7 @@ docker_inspect_target() {
   TARGET_CONFIG_USER="$(docker inspect --format '{{.Config.User}}' "$target" 2>/dev/null || true)"
 
   sock_probe_rc=0
-  SOCK_PROBE="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
+  SOCK_PROBE="$(docker run --rm --network none --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges:true \
     --entrypoint /bin/sh \
     -v "${HERMES_HOME_MOUNT}:${HERMES_MOUNT_DST}:ro" \
     "$HERMES_IMAGE_DIGEST" \
@@ -560,8 +560,9 @@ docker_inspect_target() {
       home="$1"
       mount_dst="$2"
       sock_p="$home/gateway.sock"
+      if [ -e "$home" ] && [ ! -d "$home" ]; then exit 1; fi
       if [ -f "$home/gateway.sock.path" ] && [ ! -L "$home/gateway.sock.path" ]; then
-        ptr="$(cat "$home/gateway.sock.path" 2>/dev/null || true)"
+        ptr="$(cat "$home/gateway.sock.path")" || exit 1
         case "$ptr" in
           "") ;;
           "$mount_dst"|"$mount_dst"/*) sock_p="$ptr" ;;
@@ -569,10 +570,11 @@ docker_inspect_target() {
         esac
       fi
       if [ -n "$sock_p" ] && [ -S "$sock_p" ] && [ ! -L "$sock_p" ]; then
-        ug="$(stat -c "%u:%g" "$sock_p" 2>/dev/null || true)"
+        ug="$(stat -c "%u:%g" "$sock_p")" || exit 1
         case "$ug" in
           0:*) ;;
           [0-9]*:[0-9]*) printf "SOCK_UID_GID=%s\n" "$ug" ;;
+          *) exit 1 ;;
         esac
       fi
     ' -- "$HERMES_HOME_CTR" "$HERMES_MOUNT_DST" 2>/dev/null)" || sock_probe_rc=$?
@@ -583,6 +585,9 @@ docker_inspect_target() {
   fi
 
   if [ -n "$GATEWAY_UID_ARG" ]; then
+    if [ "$sock_probe_rc" -ne 0 ]; then
+      warn "one-shot socket/home probe in Hermes image '${HERMES_IMAGE_DIGEST}' failed (exit ${sock_probe_rc}); continuing with explicit --gateway-uid"
+    fi
     GATEWAY_UID="$GATEWAY_UID_ARG"
     GATEWAY_GID="${GATEWAY_GID_ARG:-$GATEWAY_UID_ARG}"
   else
@@ -601,9 +606,38 @@ docker_inspect_target() {
     fi
 
     # Constrained one-shot executing the stock Hermes image privilege-drop logic (NO mounts, NO network, NO secrets).
+    # Grants only the exact capabilities required by usermod/groupmod + s6-setuidgid on Debian stock images:
+    # SETUID, SETGID, DAC_OVERRIDE, CHOWN, FOWNER. Fails closed on any usermod/groupmod/drop error.
+    # shellcheck disable=SC2016
+    DROP_PROBE_SCRIPT='
+      cur_u="$(id -u)" || exit 1
+      cur_g="$(id -g)" || exit 1
+      if [ -n "$cur_u" ] && [ "$cur_u" != "0" ]; then
+        printf "DROP_UID_GID=%s:%s\n" "$cur_u" "$cur_g"
+        exit 0
+      fi
+      export PATH="/command:/package/admin/s6/command:${PATH}"
+      if ! command -v s6-setuidgid >/dev/null 2>&1; then exit 0; fi
+      if ! { [ -f /opt/hermes/docker/main-wrapper.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/main-wrapper.sh; } && \
+         ! { [ -f /opt/hermes/docker/entrypoint.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/entrypoint.sh; }; then
+        exit 0
+      fi
+      h_uid="${HERMES_UID:-${PUID:-}}"
+      h_gid="${HERMES_GID:-${PGID:-}}"
+      hermes_u="$(id -u hermes)" || exit 1
+      hermes_g="$(id -g hermes)" || exit 1
+      if [ -n "$h_uid" ] && [ "$h_uid" != "$hermes_u" ]; then
+        usermod -u "$h_uid" hermes >/dev/null 2>&1 || exit 1
+      fi
+      if [ -n "$h_gid" ] && [ "$h_gid" != "$hermes_g" ]; then
+        groupmod -o -g "$h_gid" hermes >/dev/null 2>&1 || exit 1
+      fi
+      s6-setuidgid hermes /bin/sh -c '\''u="$(id -u)" || exit 1; g="$(id -g)" || exit 1; [ "$u" != "0" ] || exit 1; printf "DROP_UID_GID=%s:%s\n" "$u" "$g"'\'' || exit 1
+    '
     drop_probe_rc=0
     if [ -n "$TARGET_CONFIG_USER" ]; then
-      DROP_PROBE="$(docker run --rm --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE \
+      DROP_PROBE="$(docker run --rm --network none \
+        --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER \
         --security-opt no-new-privileges:true \
         --user "$TARGET_CONFIG_USER" \
         -e "HERMES_UID=${ENV_HERMES_UID:-}" \
@@ -612,31 +646,10 @@ docker_inspect_target() {
         -e "PGID=${ENV_PGID:-}" \
         --entrypoint /bin/sh \
         "$HERMES_IMAGE_DIGEST" \
-        -c '
-          cur_u="$(id -u 2>/dev/null || true)"
-          cur_g="$(id -g 2>/dev/null || true)"
-          if [ -n "$cur_u" ] && [ "$cur_u" != "0" ]; then
-            printf "DROP_UID_GID=%s:%s\n" "$cur_u" "$cur_g"
-            exit 0
-          fi
-          export PATH="/command:/package/admin/s6/command:${PATH}"
-          if ! command -v s6-setuidgid >/dev/null 2>&1; then exit 0; fi
-          if ! { [ -f /opt/hermes/docker/main-wrapper.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/main-wrapper.sh; } && \
-             ! { [ -f /opt/hermes/docker/entrypoint.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/entrypoint.sh; }; then
-            exit 0
-          fi
-          h_uid="${HERMES_UID:-${PUID:-}}"
-          h_gid="${HERMES_GID:-${PGID:-}}"
-          if [ -n "$h_uid" ] && [ "$h_uid" != "$(id -u hermes 2>/dev/null || true)" ]; then
-            usermod -u "$h_uid" hermes >/dev/null 2>&1 || exit 1
-          fi
-          if [ -n "$h_gid" ] && [ "$h_gid" != "$(id -g hermes 2>/dev/null || true)" ]; then
-            groupmod -o -g "$h_gid" hermes >/dev/null 2>&1 || true
-          fi
-          s6-setuidgid hermes /bin/sh -c '\''u="$(id -u)"; g="$(id -g)"; [ "$u" != "0" ] && printf "DROP_UID_GID=%s:%s\n" "$u" "$g"'\''
-        ' 2>/dev/null)" || drop_probe_rc=$?
+        -c "$DROP_PROBE_SCRIPT" 2>/dev/null)" || drop_probe_rc=$?
     else
-      DROP_PROBE="$(docker run --rm --network none --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE \
+      DROP_PROBE="$(docker run --rm --network none \
+        --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER \
         --security-opt no-new-privileges:true \
         -e "HERMES_UID=${ENV_HERMES_UID:-}" \
         -e "HERMES_GID=${ENV_HERMES_GID:-}" \
@@ -644,42 +657,21 @@ docker_inspect_target() {
         -e "PGID=${ENV_PGID:-}" \
         --entrypoint /bin/sh \
         "$HERMES_IMAGE_DIGEST" \
-        -c '
-          cur_u="$(id -u 2>/dev/null || true)"
-          cur_g="$(id -g 2>/dev/null || true)"
-          if [ -n "$cur_u" ] && [ "$cur_u" != "0" ]; then
-            printf "DROP_UID_GID=%s:%s\n" "$cur_u" "$cur_g"
-            exit 0
-          fi
-          export PATH="/command:/package/admin/s6/command:${PATH}"
-          if ! command -v s6-setuidgid >/dev/null 2>&1; then exit 0; fi
-          if ! { [ -f /opt/hermes/docker/main-wrapper.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/main-wrapper.sh; } && \
-             ! { [ -f /opt/hermes/docker/entrypoint.sh ] && grep -q "s6-setuidgid hermes" /opt/hermes/docker/entrypoint.sh; }; then
-            exit 0
-          fi
-          h_uid="${HERMES_UID:-${PUID:-}}"
-          h_gid="${HERMES_GID:-${PGID:-}}"
-          if [ -n "$h_uid" ] && [ "$h_uid" != "$(id -u hermes 2>/dev/null || true)" ]; then
-            usermod -u "$h_uid" hermes >/dev/null 2>&1 || exit 1
-          fi
-          if [ -n "$h_gid" ] && [ "$h_gid" != "$(id -g hermes 2>/dev/null || true)" ]; then
-            groupmod -o -g "$h_gid" hermes >/dev/null 2>&1 || true
-          fi
-          s6-setuidgid hermes /bin/sh -c '\''u="$(id -u)"; g="$(id -g)"; [ "$u" != "0" ] && printf "DROP_UID_GID=%s:%s\n" "$u" "$g"'\''
-        ' 2>/dev/null)" || drop_probe_rc=$?
+        -c "$DROP_PROBE_SCRIPT" 2>/dev/null)" || drop_probe_rc=$?
     fi
 
-    DROP_UG=""
-    if [ "$drop_probe_rc" -eq 0 ]; then
-      DROP_UG="$(printf '%s\n' "$DROP_PROBE" | sed -n 's/^DROP_UID_GID=//p' | head -n 1)"
+    if [ "$drop_probe_rc" -ne 0 ]; then
+      die "one-shot privilege-drop probe in Hermes image '${HERMES_IMAGE_DIGEST}' failed (exit ${drop_probe_rc}); pass --gateway-uid UID[:GID] to override"
     fi
+    DROP_UG="$(printf '%s\n' "$DROP_PROBE" | sed -n 's/^DROP_UID_GID=//p' | head -n 1)"
 
     if [ -n "$SOCK_UG" ] && [ -n "$DROP_UG" ]; then
       sock_u="${SOCK_UG%%:*}"
       sock_g="${SOCK_UG#*:}"
       drop_u="${DROP_UG%%:*}"
-      if [ "$sock_u" != "$drop_u" ]; then
-        die "verified gateway UID mismatch: live gateway.sock is owned by UID ${sock_u}, but image privilege-drop probe reported UID ${drop_u}; pass --gateway-uid UID[:GID] explicitly"
+      drop_g="${DROP_UG#*:}"
+      if [ "$sock_u" != "$drop_u" ] || [ "$sock_g" != "$drop_g" ]; then
+        die "verified gateway UID:GID mismatch: live gateway.sock is owned by ${sock_u}:${sock_g}, but image privilege-drop probe reported ${drop_u}:${drop_g}; pass --gateway-uid UID[:GID] explicitly"
       fi
       GATEWAY_UID="$sock_u"
       GATEWAY_GID="$sock_g"
@@ -1022,13 +1014,17 @@ load_meta() {
   done < "$META_FILE"
 }
 
-find_role_container() {
+find_role_containers_all() {
   role="$1"
-  _frc_out="$(docker ps -a \
+  docker ps -a \
     --filter "label=com.hermes-p2p.managed=true" \
     --filter "label=com.hermes-p2p.instance=${INSTANCE}" \
     --filter "label=com.hermes-p2p.role=${role}" \
-    --format '{{.ID}}|{{.State}}')" || return $?
+    --format '{{.ID}}|{{.State}}'
+}
+
+find_role_container() {
+  _frc_out="$(find_role_containers_all "$1")" || return $?
   printf '%s\n' "$_frc_out" | head -n 1
 }
 
@@ -1108,53 +1104,68 @@ run_in_keyholder_cmd() {
 }
 
 quiesce_keyholder() {
-  # Fail closed on docker ps errors — never assume container is stopped on query failure.
+  # Fail closed on docker ps errors or ANY running/unknown package key-holder container.
   kh_ps_rc=0
-  kh_q="$(find_role_container keyholder)" || kh_ps_rc=$?
+  kh_all="$(find_role_containers_all keyholder)" || kh_ps_rc=$?
   if [ "$kh_ps_rc" -ne 0 ]; then
     printf 'hermes-p2p: failed to query key-holder container state (docker ps exit %s); aborting\n' "$kh_ps_rc" >&2
     exit 1
   fi
-  kh_q_id="${kh_q%%|*}"
-  kh_q_state="${kh_q#*|}"
   WAS_RUNNING=0
-  if [ -z "$kh_q_id" ]; then
+  need_stop=0
+  if [ -z "$kh_all" ]; then
     return 0
   fi
-  case "$kh_q_state" in
-    exited|created|dead)
-      return 0
-      ;;
-    running|restarting|paused)
-      WAS_RUNNING=1
-      if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" stop hermes-p2p >&2; then
-        printf 'hermes-p2p: failed to stop key-holder container before backup/restore; aborting\n' >&2
+  _q_tmp="$(printf '%s\n' "$kh_all")"
+  while IFS= read -r _q_line; do
+    [ -n "$_q_line" ] || continue
+    _q_state="${_q_line#*|}"
+    case "$_q_state" in
+      exited|created|dead) ;;
+      running|restarting|paused)
+        need_stop=1
+        ;;
+      *)
+        printf 'hermes-p2p: cannot verify key-holder container is stopped (unexpected state=%s); aborting\n' "$_q_state" >&2
         exit 1
-      fi
-      kh_post_rc=0
-      kh_post="$(find_role_container keyholder)" || kh_post_rc=$?
-      if [ "$kh_post_rc" -ne 0 ]; then
-        printf 'hermes-p2p: failed to verify key-holder container stopped (docker ps exit %s); aborting\n' "$kh_post_rc" >&2
-        exit 1
-      fi
-      kh_post_state="${kh_post#*|}"
-      case "$kh_post_state" in
+        ;;
+    esac
+  done <<EOF
+${_q_tmp}
+EOF
+  if [ "$need_stop" -eq 1 ]; then
+    WAS_RUNNING=1
+    if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" stop hermes-p2p >&2; then
+      printf 'hermes-p2p: failed to stop key-holder container before backup/restore; aborting\n' >&2
+      exit 1
+    fi
+    kh_post_rc=0
+    kh_post_all="$(find_role_containers_all keyholder)" || kh_post_rc=$?
+    if [ "$kh_post_rc" -ne 0 ]; then
+      printf 'hermes-p2p: failed to verify key-holder container stopped (docker ps exit %s); aborting\n' "$kh_post_rc" >&2
+      exit 1
+    fi
+    while IFS= read -r _p_line; do
+      [ -n "$_p_line" ] || continue
+      _p_state="${_p_line#*|}"
+      case "$_p_state" in
         exited|dead|"") ;;
         *)
-          printf 'hermes-p2p: key-holder container is not positively stopped (state=%s); aborting\n' "$kh_post_state" >&2
+          printf 'hermes-p2p: key-holder container is not positively stopped (state=%s); aborting\n' "$_p_state" >&2
           exit 1
           ;;
       esac
-      ;;
-    *)
-      printf 'hermes-p2p: cannot verify key-holder container is stopped (unexpected state=%s); aborting\n' "$kh_q_state" >&2
-      exit 1
-      ;;
-  esac
+    done <<EOF
+${kh_post_all}
+EOF
+  fi
 }
 
+# Returns 1 (absent) ONLY when the probe exits 0 AND emits exact stdout token ABSENT;
+# returns 0 (present or uncertain -> FAIL CLOSED, suppress restart!) on ALL other outcomes.
 state_volume_has_restore_journal() {
-  docker run --rm \
+  _j_rc=0
+  _j_out="$(docker run --rm \
     --network none \
     --read-only \
     --cap-drop ALL \
@@ -1163,8 +1174,12 @@ state_volume_has_restore_journal() {
     -v "${STATE_VOLUME}:/p2p-state:ro" \
     --entrypoint /usr/local/bin/node \
     "$P2P_IMAGE" \
-    -e 'import fs from "node:fs"; try { fs.lstatSync("/p2p-state/.restore.journal"); process.exit(0) } catch (e) { process.exit(e.code === "ENOENT" ? 1 : 0) }' \
-    >/dev/null 2>&1
+    -e 'import fs from "node:fs"; try { fs.lstatSync("/p2p-state/.restore.journal"); console.log("PRESENT") } catch (e) { console.log(e.code === "ENOENT" ? "ABSENT" : "ERROR") }' \
+    2>/dev/null)" || _j_rc=$?
+  if [ "$_j_rc" -eq 0 ] && [ "$_j_out" = "ABSENT" ]; then
+    return 1
+  fi
+  return 0
 }
 
 resume_keyholder_if_needed() {
@@ -1257,9 +1272,16 @@ case "$SUBCMD" in
     fi
 
     kh_st="$(find_role_container keyholder || true)"
+    kh_id_doc="${kh_st%%|*}"
     kh_state="${kh_st#*|}"
     [ -n "$kh_st" ] || kh_state="missing"
-    if [ "$kh_state" = "restarting" ]; then
+    kh_exit_code=""
+    if [ -n "$kh_id_doc" ] && { [ "$kh_state" = "restarting" ] || [ "$kh_state" = "exited" ]; }; then
+      kh_exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$kh_id_doc" 2>/dev/null || true)"
+    fi
+    if [ "$kh_exit_code" = "78" ]; then
+      add_host_finding FAIL "Docker keyholder container in project ${PROJECT_NAME} refused startup (exit 78: interrupted restore journal .restore.journal present)" "hermes-p2p --instance ${INSTANCE} restore --rollback (or re-run restore <archive.tar> --force)"
+    elif [ "$kh_state" = "restarting" ]; then
       add_host_finding FAIL "Docker keyholder container in project ${PROJECT_NAME} is in a restart loop" "docker compose -p ${PROJECT_NAME} logs --tail=100"
     elif [ "$kh_state" != "running" ]; then
       add_host_finding WARN "Docker keyholder container in project ${PROJECT_NAME} is ${kh_state}" "hermes-p2p --instance ${INSTANCE} start"
@@ -1299,6 +1321,10 @@ case "$SUBCMD" in
     ;;
   start)
     load_meta
+    if state_volume_has_restore_journal; then
+      printf 'hermes-p2p start: refusing to start key-holder container because .restore.journal is present (or state volume could not be inspected); complete with "hermes-p2p --instance %s restore <archive.tar> --force" or roll back with "hermes-p2p --instance %s restore --rollback"\n' "$INSTANCE" "$INSTANCE" >&2
+      exit 1
+    fi
     exec docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d
     ;;
   stop)
@@ -1455,9 +1481,23 @@ case "$SUBCMD" in
         printf 'hermes-p2p backup: refusing symlink or directory output path %s\n' "$archive" >&2
         exit 1
       fi
-      arch_dir="$(CDPATH='' cd -- "$(dirname "$archive")" && pwd)"
-      arch_base="$(basename "$archive")"
+      arch_parent="$(dirname -- "$archive")"
+      if [ -L "$arch_parent" ] || [ ! -d "$arch_parent" ]; then
+        printf 'hermes-p2p backup: refusing symlink or missing output directory %s\n' "$arch_parent" >&2
+        exit 1
+      fi
+      arch_dir_l="$(CDPATH='' cd -L -- "$arch_parent" && pwd -L)"
+      arch_dir="$(CDPATH='' cd -P -- "$arch_parent" && pwd -P)"
+      if [ "$arch_dir_l" != "$arch_dir" ]; then
+        printf 'hermes-p2p backup: refusing symlink component in output directory ancestry (%s)\n' "$arch_parent" >&2
+        exit 1
+      fi
+      arch_base="$(basename -- "$archive")"
       arch_abs="${arch_dir}/${arch_base}"
+      if [ -L "$arch_abs" ] || [ -d "$arch_abs" ]; then
+        printf 'hermes-p2p backup: refusing symlink or directory output path %s\n' "$arch_abs" >&2
+        exit 1
+      fi
     fi
 
     # D12: quiesce key holder (abort on stop/query failure) and register EXIT trap
@@ -1882,60 +1922,92 @@ systemd_preflight() {
     SETSID_SUPPORTS_W=1
   fi
 
-  if [ -x "/usr/bin/timeout" ]; then
-    TIMEOUT_BIN="/usr/bin/timeout"
-  else
-    TIMEOUT_BIN="$(command -v timeout 2>/dev/null || true)"
-  fi
-
   SYSTEMCTL_BIN="$(resolve_systemctl_bin)"
   check_elf_deps
 }
 
 # Single helper for running ANY unprivileged/gateway-controlled program from root without
-# root's controlling terminal or tty file descriptors (TIOCSTI defense):
+# root's controlling terminal or tty file descriptors (TIOCSTI defense) AND with an unescapable
+# process-group timeout:
 # - New session via setsid (drops controlling terminal so open("/dev/tty") -> ENXIO)
-# - stdin from /dev/null
-# - stdout/stderr strictly via pipes or /dev/null (never tty fds)
-# - Bounded by timeout so a hostile/hung executable cannot stall installation
+# - Records the exact session/pgrp leader PID before dropping privileges via runuser
+# - stdin from /dev/null; stdout/stderr strictly via 0700 temp files (never tty fds or $(...) pipes
+#   that a forked grandchild could hold open past timeout!)
+# - Watchdog kills the ENTIRE process group (-pgid) with SIGTERM then SIGKILL on timeout, and
+#   unconditionally cleans up -pgid after wait so no descendant can survive
 # - Clean environment via env -i
 # Usage: run_as_user_no_ctty <timeout_secs> <user> <discard|merge> <env_kv...> <cmd> [args...]
-# Sets RUN_NO_CTTY_OUT and returns the exact child exit status.
+# Sets RUN_NO_CTTY_OUT and returns the exact child exit status (124 on timeout).
 run_as_user_no_ctty() {
   _tsecs="$1"; shift
   _target_user="$1"; shift
   _stderr_mode="$1"; shift
   RUN_NO_CTTY_OUT=""
-  _rc=0
+  _old_um="$(umask)"
+  umask 077
+  _run_tmp="$(mktemp -d "${TMPDIR:-/tmp}/hermes-p2p-run.XXXXXX")"
+  umask "$_old_um"
+  _out_file="${_run_tmp}/out"
+  _pgid_file="${_run_tmp}/pgid"
+  _to_flag="${_run_tmp}/timedout"
+  : > "$_out_file"
+
+  # shellcheck disable=SC2016
+  _pgid_wrap='printf "%s\n" "$$" > "$1"; shift; exec "$@"'
   if [ "$_stderr_mode" = "merge" ]; then
     if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
-      if [ -n "$TIMEOUT_BIN" ]; then
-        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
-      else
-        RUN_NO_CTTY_OUT="$("$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
-      fi
+      "$SETSID_BIN" -w sh -c "$_pgid_wrap" _ "$_pgid_file" \
+        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>&1 &
     else
-      if [ -n "$TIMEOUT_BIN" ]; then
-        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
-      else
-        RUN_NO_CTTY_OUT="$("$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>&1)" || _rc=$?
-      fi
+      "$SETSID_BIN" sh -c "$_pgid_wrap" _ "$_pgid_file" \
+        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>&1 &
     fi
   else
     if [ "$SETSID_SUPPORTS_W" -eq 1 ]; then
-      if [ -n "$TIMEOUT_BIN" ]; then
-        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
-      else
-        RUN_NO_CTTY_OUT="$("$SETSID_BIN" -w "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
-      fi
+      "$SETSID_BIN" -w sh -c "$_pgid_wrap" _ "$_pgid_file" \
+        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>/dev/null &
     else
-      if [ -n "$TIMEOUT_BIN" ]; then
-        RUN_NO_CTTY_OUT="$("$TIMEOUT_BIN" "$_tsecs" "$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
-      else
-        RUN_NO_CTTY_OUT="$("$SETSID_BIN" "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null 2>/dev/null)" || _rc=$?
-      fi
+      "$SETSID_BIN" sh -c "$_pgid_wrap" _ "$_pgid_file" \
+        "$RUNUSER_BIN" -u "$_target_user" -- env -i "$@" </dev/null >"$_out_file" 2>/dev/null &
     fi
   fi
+  _waiter_pid=$!
+
+  (
+    _sl_pid=""
+    trap '[ -n "$_sl_pid" ] && kill "$_sl_pid" 2>/dev/null || true; exit 0' TERM INT
+    sleep "$_tsecs" &
+    _sl_pid=$!
+    wait "$_sl_pid" || exit 0
+    printf '1\n' > "$_to_flag"
+    _pg="$(cat "$_pgid_file" 2>/dev/null || true)"
+    if [ -n "$_pg" ]; then
+      kill -TERM "-${_pg}" 2>/dev/null || true
+    fi
+    kill -TERM "$_waiter_pid" 2>/dev/null || true
+    sleep 1 &
+    _sl_pid=$!
+    wait "$_sl_pid" || true
+    if [ -n "$_pg" ]; then
+      kill -KILL "-${_pg}" 2>/dev/null || true
+    fi
+    kill -KILL "$_waiter_pid" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  _wd_pid=$!
+
+  _rc=0
+  wait "$_waiter_pid" || _rc=$?
+  kill "$_wd_pid" 2>/dev/null || true
+  wait "$_wd_pid" 2>/dev/null || true
+  _pg="$(cat "$_pgid_file" 2>/dev/null || true)"
+  if [ -n "$_pg" ]; then
+    kill -KILL "-${_pg}" 2>/dev/null || true
+  fi
+  if [ -f "$_to_flag" ]; then
+    _rc=124
+  fi
+  RUN_NO_CTTY_OUT="$(head -c 65536 "$_out_file" 2>/dev/null || true)"
+  rm -rf "$_run_tmp"
   return "$_rc"
 }
 
@@ -2402,7 +2474,11 @@ systemd_resolve_gateway() {
 
 systemd_check_gateway_capability() {
   # D11: NEVER run gateway-user-writable executables as root or with root's ctty!
-  run_as_user_no_ctty 30 "$GW_USER" discard \
+  _cap_to=30
+  if test_hooks_allowed && [ -n "${HERMES_P2P_TEST_PROBE_TIMEOUT:-}" ]; then
+    _cap_to="$HERMES_P2P_TEST_PROBE_TIMEOUT"
+  fi
+  run_as_user_no_ctty "$_cap_to" "$GW_USER" discard \
     "HOME=${GW_HOME}" \
     "HERMES_HOME=${HERMES_HOME_VAL}" \
     "PATH=/usr/local/bin:/usr/bin:/bin" \
@@ -2483,8 +2559,10 @@ function tryConnect(sockPath) {
 
 # Validate release tarball entries BEFORE unpacking (portable across GNU tar, BusyBox tar,
 # gawk, Debian 12 mawk, and BusyBox awk — zero {n} ERE intervals, fails closed on tar/awk error).
-# Allows regular files (-), directories (d), and relative symlinks (l) whose resolved lexical
-# path stays strictly inside the archive root (e.g. ./node_modules/.bin/hyperdht -> ../hyperdht/bin.js).
+# - Refuses hardlinks (GNU 'h' / 'link to' AND BusyBox '- ... b -> a'), devices, FIFOs, and path traversal.
+# - Refuses symlinks on critical executable/runtime paths.
+# - Iteratively resolves EVERY symlink chain across the full archive graph, rejecting any chain
+#   that escapes the release root, loops, points to an absolute path, or dangles!
 validate_release_tarball() {
   tb="$1"
   tar_err_file="$(mktemp "${TMPDIR:-/tmp}/hermes-p2p-tarerr.XXXXXX")"
@@ -2508,7 +2586,7 @@ validate_release_tarball() {
       }
       return s
     }
-    function check_entry_path(p,    n, i, segs, norm, out) {
+    function check_entry_path(p,    n, i, segs, out) {
       if (p == "" || substr(p, 1, 1) == "/") return ""
       n = split(p, segs, "/")
       out = ""
@@ -2519,22 +2597,90 @@ validate_release_tarball() {
       }
       return (out == "" ? "." : out)
     }
-    function check_symlink_confined(norm_name, tgt,    n_dir, d_segs, depth, n_t, t_segs, i) {
-      if (tgt == "" || substr(tgt, 1, 1) == "/") return 0
-      # Compute directory depth of norm_name (excluding the symlink basename itself)
-      n_dir = split(norm_name, d_segs, "/")
-      depth = (norm_name == "." ? 0 : n_dir - 1)
-      n_t = split(tgt, t_segs, "/")
-      for (i = 1; i <= n_t; i++) {
-        if (t_segs[i] == "" || t_segs[i] == ".") continue
-        if (t_segs[i] == "..") {
-          depth--
-          if (depth < 0) return 0
-        } else {
-          depth++
+    function is_critical_path(norm,    tail, slash) {
+      # Match either directly at archive root or beneath a single top-level directory.
+      tail = norm
+      if (tail == "src/server.mjs" || tail == "src/cli.mjs" || tail == "src/state.mjs" ||
+          tail == "src/doctor.mjs" || tail == "src/ticket-relay.mjs" || tail == "src/invite.mjs" ||
+          tail == "src/probe.mjs" || tail == "src/client.mjs" || tail == "bin/hermes-p2p" ||
+          tail == "libexec/install.sh" || tail == "node/bin/node" || tail == "package.json") {
+        return 1
+      }
+      slash = index(norm, "/")
+      if (slash > 0) {
+        tail = substr(norm, slash + 1)
+        if (tail == "src/server.mjs" || tail == "src/cli.mjs" || tail == "src/state.mjs" ||
+            tail == "src/doctor.mjs" || tail == "src/ticket-relay.mjs" || tail == "src/invite.mjs" ||
+            tail == "src/probe.mjs" || tail == "src/client.mjs" || tail == "bin/hermes-p2p" ||
+            tail == "libexec/install.sh" || tail == "node/bin/node" || tail == "package.json") {
+          return 1
         }
       }
-      return (depth >= 1 ? 1 : 0)
+      return 0
+    }
+    function join_stack(stk, top,    i, out) {
+      out = ""
+      for (i = 1; i <= top; i++) {
+        out = (out == "" ? stk[i] : out "/" stk[i])
+      }
+      return out
+    }
+    function resolve_symlink_full(sym_path,    n_dir, d_segs, stk, top, q, q_head, q_tail, n_t, t_segs, i, seg, cur, hops, next_tgt, n_nt, nt_segs, new_q, new_len, k, resolved) {
+      n_dir = split(sym_path, d_segs, "/")
+      top = 0
+      for (i = 1; i < n_dir; i++) {
+        if (d_segs[i] != "" && d_segs[i] != ".") {
+          stk[++top] = d_segs[i]
+        }
+      }
+      next_tgt = symlink_target[sym_path]
+      if (next_tgt == "" || substr(next_tgt, 1, 1) == "/") return "UNSAFE_SYMLINK_TARGET"
+      n_t = split(next_tgt, t_segs, "/")
+      q_head = 1
+      q_tail = 0
+      for (i = 1; i <= n_t; i++) {
+        if (t_segs[i] != "" && t_segs[i] != ".") q[++q_tail] = t_segs[i]
+      }
+      if (q_tail == 0) return "UNSAFE_SYMLINK_TARGET"
+
+      hops = 0
+      while (q_head <= q_tail) {
+        seg = q[q_head++]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") {
+          if (top == 0) return "UNSAFE_SYMLINK_ESCAPE"
+          top--
+          continue
+        }
+        stk[++top] = seg
+        cur = join_stack(stk, top)
+        if (cur in symlink_target) {
+          hops++
+          if (hops > 40) return "SYMLINK_LOOP"
+          top--
+          next_tgt = symlink_target[cur]
+          if (next_tgt == "" || substr(next_tgt, 1, 1) == "/") return "UNSAFE_SYMLINK_TARGET"
+          n_nt = split(next_tgt, nt_segs, "/")
+          new_len = 0
+          for (i = 1; i <= n_nt; i++) {
+            if (nt_segs[i] != "" && nt_segs[i] != ".") new_q[++new_len] = nt_segs[i]
+          }
+          for (k = q_head; k <= q_tail; k++) {
+            new_q[++new_len] = q[k]
+          }
+          delete q
+          for (k = 1; k <= new_len; k++) q[k] = new_q[k]
+          delete new_q
+          q_head = 1
+          q_tail = new_len
+        }
+      }
+
+      if (top == 0) return "UNSAFE_SYMLINK_ESCAPE"
+      resolved = join_stack(stk, top)
+      if ((resolved in symlink_target)) return "UNSAFE_SYMLINK_TARGET"
+      if (!(resolved in entry_type) && !(resolved in dir_exists)) return "DANGLING_SYMLINK"
+      return "OK"
     }
     {
       count++
@@ -2562,6 +2708,12 @@ validate_release_tarball() {
         name = substr(line, 1, idx - 1)
         tgt = substr(line, idx + 4)
       } else {
+        # BusyBox tar prints hardlinks as `-rw-r--r-- ... dst -> src`; GNU tar prints `link to`.
+        if (index(line, " -> ") > 0 || index(line, " link to ") > 0) {
+          print "UNSAFE_HARDLINK:" line
+          bad = 1
+          exit 1
+        }
         name = line
         tgt = ""
       }
@@ -2572,14 +2724,29 @@ validate_release_tarball() {
         exit 1
       }
       if (t == "l") {
-        if (norm == "." || !check_symlink_confined(norm, tgt)) {
+        if (norm == "." || tgt == "" || substr(tgt, 1, 1) == "/") {
           print "UNSAFE_SYMLINK_TARGET:" name "->" tgt
           bad = 1
           exit 1
         }
-        symlinks[norm] = 1
+        if (is_critical_path(norm)) {
+          print "CRITICAL_SYMLINK:" norm
+          bad = 1
+          exit 1
+        }
+        symlink_target[norm] = tgt
+        symlink_list[++sym_count] = norm
       }
+      entry_type[norm] = t
       all_paths[count] = norm
+      if (norm != ".") {
+        n_a = split(norm, ap, "/")
+        anc = ""
+        for (j = 1; j < n_a; j++) {
+          anc = (anc == "" ? ap[j] : anc "/" ap[j])
+          dir_exists[anc] = 1
+        }
+      }
     }
     END {
       if (bad) exit 1
@@ -2587,7 +2754,7 @@ validate_release_tarball() {
         print "EMPTY_ARCHIVE"
         exit 1
       }
-      # Refuse any archive entry whose ancestor component is itself a symlink in the archive
+      # 1. Refuse any archive entry whose ancestor component is itself a symlink in the archive
       for (idx_p = 1; idx_p <= count; idx_p++) {
         p = all_paths[idx_p]
         if (p == ".") continue
@@ -2595,10 +2762,19 @@ validate_release_tarball() {
         anc = ""
         for (j = 1; j < n_s; j++) {
           anc = (anc == "" ? parts[j] : anc "/" parts[j])
-          if (anc in symlinks) {
+          if (anc in symlink_target) {
             print "SYMLINK_PARENT_TRAVERSAL:" p " via " anc
             exit 1
           }
+        }
+      }
+      # 2. Iteratively resolve EVERY symlink chain across the archive graph; reject escapes, loops, absolutes, and dangling links!
+      for (idx_l = 1; idx_l <= sym_count; idx_l++) {
+        sp = symlink_list[idx_l]
+        verdict = resolve_symlink_full(sp)
+        if (verdict != "OK") {
+          print verdict ":" sp "->" symlink_target[sp]
+          exit 1
         }
       }
     }
@@ -2606,6 +2782,68 @@ validate_release_tarball() {
   if [ "$awk_rc" -ne 0 ] || [ -n "$bad_entries" ]; then
     die "refusing unsafe release archive entry: ${bad_entries:-awk validator failed (exit ${awk_rc})}"
   fi
+}
+
+# Defense-in-depth post-extraction check of the staged release tree BEFORE any chmod/chown/execution:
+# rejects non-regular/non-dir/non-symlink entries, hardlinks (nlink > 1), symlinks on critical files,
+# absolute symlink targets, dangling/cyclic symlinks, and any symlink resolving outside staging_dir.
+validate_staged_tree() {
+  _st_dir="$1"
+  _st_real="$(CDPATH='' cd -P -- "$_st_dir" && pwd -P)" || return 1
+
+  # 1. Refuse any FIFOs, sockets, or device nodes
+  _bad_type="$(find "$_st_dir" ! -type f ! -type d ! -type l 2>/dev/null | head -n 1 || true)"
+  if [ -n "$_bad_type" ]; then
+    printf 'UNSAFE_STAGED_TYPE:%s\n' "$_bad_type" >&2
+    return 1
+  fi
+
+  # 2. Refuse hardlinked regular files (nlink > 1)
+  _hl_err="$(find "$_st_dir" -type f -exec sh -eu -c '
+    for f in "$@"; do
+      nl="$(stat -c "%h" "$f" 2>/dev/null || echo 99)"
+      if [ "$nl" != "1" ]; then
+        printf "UNSAFE_HARDLINK:%s (nlink=%s)\n" "$f" "$nl"
+        exit 1
+      fi
+    done
+  ' _ {} + 2>&1)" || {
+    printf '%s\n' "$_hl_err" >&2
+    return 1
+  }
+
+  # 3. Critical runtime/executable paths MUST be regular files, never symlinks
+  for _crit in src/server.mjs src/cli.mjs src/state.mjs src/doctor.mjs src/ticket-relay.mjs src/invite.mjs src/probe.mjs src/client.mjs bin/hermes-p2p libexec/install.sh node/bin/node package.json; do
+    _cp="${_st_dir}/${_crit}"
+    if [ -L "$_cp" ]; then
+      printf 'CRITICAL_SYMLINK:%s\n' "$_crit" >&2
+      return 1
+    fi
+  done
+
+  # 4. Resolve every symlink in the staged tree iteratively (readlink -f) and verify strictly confined & non-dangling!
+  _sym_err="$(find "$_st_dir" -type l -exec sh -eu -c '
+    root="$1"; shift
+    for l in "$@"; do
+      raw="$(readlink "$l")" || { printf "BAD_SYMLINK:%s\n" "$l"; exit 1; }
+      case "$raw" in
+        ""|/*) printf "UNSAFE_SYMLINK_TARGET:%s->%s\n" "$l" "$raw"; exit 1 ;;
+      esac
+      if [ ! -e "$l" ]; then
+        printf "DANGLING_SYMLINK:%s->%s\n" "$l" "$raw"
+        exit 1
+      fi
+      resolved="$(readlink -f "$l")" || { printf "SYMLINK_RESOLVE_FAILED:%s\n" "$l"; exit 1; }
+      case "$resolved" in
+        "${root}/"*) ;;
+        *) printf "UNSAFE_SYMLINK_ESCAPE:%s->%s\n" "$l" "$resolved"; exit 1 ;;
+      esac
+    done
+  ' _ "$_st_real" {} + 2>&1)" || {
+    printf '%s\n' "$_sym_err" >&2
+    return 1
+  }
+  return 0
 }
 
 systemd_stage_and_activate_release() {
@@ -2665,10 +2903,20 @@ systemd_stage_and_activate_release() {
   fi
   [ -f "${staging_dir}/src/server.mjs" ] || { rm -rf "$staging_dir"; die "release archive missing src/server.mjs"; }
 
+  # Defense-in-depth validation of the ACTUAL extracted tree BEFORE any chmod/chown/copy/execution!
+  if ! validate_staged_tree "$staging_dir"; then
+    rm -rf "$staging_dir"
+    die "refusing unsafe extracted release tree (symlink escape, dangling link, or hardlink)"
+  fi
+
   # Ensure installed host lifecycle script (libexec/install.sh) is present for VPS upgrade/uninstall/reconcile/rollback.
-  if [ ! -f "${staging_dir}/libexec/install.sh" ] && [ -f "$SCRIPT_PATH_RESOLVED" ]; then
+  if [ ! -e "${staging_dir}/libexec/install.sh" ] && [ -f "$SCRIPT_PATH_RESOLVED" ]; then
     mkdir -p "${staging_dir}/libexec"
     cp "$SCRIPT_PATH_RESOLVED" "${staging_dir}/libexec/install.sh"
+  fi
+  if [ -L "${staging_dir}/libexec/install.sh" ]; then
+    rm -rf "$staging_dir"
+    die "refusing symlink at libexec/install.sh"
   fi
   if [ -f "${staging_dir}/libexec/install.sh" ]; then
     chmod 0755 "${staging_dir}/libexec/install.sh"
@@ -2921,10 +3169,52 @@ systemd_uninstall() {
     fi
   fi
 
-  "$SYSTEMCTL_BIN" disable --now "hermes-p2p@${INSTANCE}.service" "hermes-p2p-ticketer@${INSTANCE}.service" >/dev/null 2>&1 || true
+  # Stop and disable package units explicitly; fail loudly and leave config/state intact on ANY error.
+  for _u in "hermes-p2p@${INSTANCE}.service" "hermes-p2p-ticketer@${INSTANCE}.service"; do
+    _u_rc=0
+    _u_state="$("$SYSTEMCTL_BIN" is-active "$_u" 2>/dev/null)" || _u_rc=$?
+    case "$_u_state" in
+      inactive|failed)
+        if [ "$_u_rc" -ne 3 ] && [ "$_u_rc" -ne 0 ]; then
+          die "cannot verify ${_u} is stopped (systemctl is-active exited ${_u_rc}); aborting uninstall with configuration and state intact"
+        fi
+        ;;
+      *)
+        if ! "$SYSTEMCTL_BIN" stop "$_u"; then
+          die "failed to stop ${_u}; aborting uninstall with configuration and state intact"
+        fi
+        _post_rc=0
+        _post_state="$("$SYSTEMCTL_BIN" is-active "$_u" 2>/dev/null)" || _post_rc=$?
+        case "$_post_state" in
+          inactive|failed)
+            if [ "$_post_rc" -ne 3 ] && [ "$_post_rc" -ne 0 ]; then
+              die "cannot verify ${_u} stopped cleanly (exit ${_post_rc}); aborting uninstall with configuration and state intact"
+            fi
+            ;;
+          *)
+            die "cannot verify ${_u} is stopped after stop (state=${_post_state:-unknown}, exit=${_post_rc}); aborting uninstall with configuration and state intact"
+            ;;
+        esac
+        ;;
+    esac
+
+    _en_rc=0
+    _en_state="$("$SYSTEMCTL_BIN" is-enabled "$_u" 2>/dev/null)" || _en_rc=$?
+    case "$_en_state" in
+      disabled|static|indirect|masked|not-found) ;;
+      *)
+        if ! "$SYSTEMCTL_BIN" disable "$_u"; then
+          die "failed to disable ${_u}; aborting uninstall with configuration and state intact"
+        fi
+        ;;
+    esac
+  done
+
   rm -rf "${UNIT_DIR}/hermes-p2p@${INSTANCE}.service.d" "${UNIT_DIR}/hermes-p2p-ticketer@${INSTANCE}.service.d"
   rm -f "${TMPFILES_DIR}/hermes-p2p-${INSTANCE}.conf" "$ENV_FILE"
-  "$SYSTEMCTL_BIN" daemon-reload >/dev/null 2>&1 || true
+  if ! "$SYSTEMCTL_BIN" daemon-reload; then
+    warn "systemctl daemon-reload returned non-zero after removing unit drop-ins"
+  fi
 
   if [ "$PURGE_STATE" -eq 1 ]; then
     rm -rf "$STATE_DIR"

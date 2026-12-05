@@ -82,6 +82,7 @@ function makeFakeVpsEnv (tmp, { users = {}, groups = {}, linger = 'yes', curlMap
   fs.writeFileSync(stateJson, JSON.stringify({
     users: { root: { uid: 0, home: '/root' }, ...users },
     groups: { root: { gid: 0, members: [] }, ...groups },
+    units: {},
     linger,
     curlMap
   }, null, 2))
@@ -97,7 +98,10 @@ function makeFakeVpsEnv (tmp, { users = {}, groups = {}, linger = 'yes', curlMap
 import fs from 'node:fs'
 const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify(['systemctl', ...args]) + '\\n')
-if (args[0] === 'show') {
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateJson)}, 'utf8'))
+st.units = st.units || {}
+const cmd = args[0]
+if (cmd === 'show') {
   const unit = args[1]
   const ufile = ${JSON.stringify(path.join(fakeRoot, 'etc', 'systemd', 'system'))} + '/' + unit
   if (fs.existsSync(ufile)) {
@@ -105,6 +109,52 @@ if (args[0] === 'show') {
     const m = /^User=(.+)$/m.exec(txt)
     if (args.includes('User')) console.log(m ? m[1].trim() : 'root')
   }
+  process.exit(0)
+}
+if (cmd === 'enable') {
+  const now = args.includes('--now')
+  for (const u of args.slice(1).filter(a => !a.startsWith('-'))) {
+    st.units[u] = { ...(st.units[u] || {}), enabled: true, active: now ? true : Boolean(st.units[u]?.active) }
+  }
+  fs.writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(st, null, 2))
+  process.exit(0)
+}
+if (cmd === 'start' || cmd === 'restart') {
+  for (const u of args.slice(1).filter(a => !a.startsWith('-'))) {
+    st.units[u] = { ...(st.units[u] || {}), active: true }
+  }
+  fs.writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(st, null, 2))
+  process.exit(0)
+}
+if (cmd === 'stop') {
+  if (st.failStop) { console.error('Failed to stop unit: permission denied'); process.exit(1) }
+  if (!st.stayActiveAfterStop) {
+    for (const u of args.slice(1).filter(a => !a.startsWith('-'))) {
+      st.units[u] = { ...(st.units[u] || {}), active: false }
+    }
+    fs.writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(st, null, 2))
+  }
+  process.exit(0)
+}
+if (cmd === 'disable') {
+  if (st.failDisable) { console.error('Failed to disable unit: bus error'); process.exit(1) }
+  const now = args.includes('--now')
+  for (const u of args.slice(1).filter(a => !a.startsWith('-'))) {
+    st.units[u] = { ...(st.units[u] || {}), enabled: false, active: now ? false : Boolean(st.units[u]?.active) }
+  }
+  fs.writeFileSync(${JSON.stringify(stateJson)}, JSON.stringify(st, null, 2))
+  process.exit(0)
+}
+if (cmd === 'is-active') {
+  if (st.unknownIsActive) { console.log('unknown'); process.exit(1) }
+  const u = args[1]
+  if (st.units[u]?.active) { console.log('active'); process.exit(0) }
+  console.log('inactive'); process.exit(3)
+}
+if (cmd === 'is-enabled') {
+  const u = args[1]
+  if (st.units[u]?.enabled) { console.log('enabled'); process.exit(0) }
+  console.log('disabled'); process.exit(1)
 }
 process.exit(0)
 `)
@@ -255,6 +305,7 @@ test('systemd template units enforce D10 hardening invariants (no EnvironmentFil
   assert.match(kh, /^ReadWritePaths=\/var\/lib\/hermes-p2p\/%i$/m)
   assert.match(kh, /^ReadOnlyPaths=-\/run\/hermes-p2p\/%i$/m)
   assert.match(kh, /^MemoryMax=256M$/m)
+  assert.match(kh, /^RestartPreventExitStatus=78$/m)
   assert.ok(!/^MemoryDenyWriteExecute=/m.test(kh))
 
   assert.match(tk, /--socket-mode 0660/)
@@ -757,7 +808,7 @@ exit 0
       '--tarball', escTar, '--sha256sums', escSums, '--root', vps.fakeRoot, '--yes'
     ], { encoding: 'utf8', env: instEnv })
     assert.equal(rEsc.status, 1)
-    assert.match(rEsc.stderr, /UNSAFE_SYMLINK_TARGET/)
+    assert.match(rEsc.stderr, /UNSAFE_SYMLINK_ESCAPE/)
 
     // 4. Corrupt tarball MUST fail closed (never ignore tar exit code!)
     const corruptTar = path.join(tmp, 'corrupt.tar.gz')
@@ -813,6 +864,237 @@ exec /usr/bin/awk "$@"
     })
     assert.equal(rAwkFail.status, 1, 'broken awk in validate_release_tarball must fail closed')
     assert.match(rAwkFail.stderr, /awk validator failed/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('VPS hardening: symlink chains/loops/dangling/hardlinks rejected under GNU & BusyBox tar, unescapable probe pgrp timeout, and fail-loud uninstall preserving state/config', () => {
+  const tmp = mkTempDir('p2p-vps-r3-')
+  try {
+    // Extract exact die(), validate_release_tarball(), and validate_staged_tree() from install.sh
+    const installSrc = fs.readFileSync(INSTALL_SH, 'utf8')
+    const extractFn = (name) => {
+      const m = new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm').exec(installSrc)
+      assert.ok(m, `missing function ${name} in install.sh`)
+      return m[0]
+    }
+    const valScript = path.join(tmp, 'val.sh')
+    fs.writeFileSync(valScript, [
+      extractFn('die'),
+      extractFn('validate_release_tarball'),
+      extractFn('validate_staged_tree')
+    ].join('\n\n') + '\n', { mode: 0o644 })
+
+    const makeTarWith = (stageDir, tarPath, tarCmd = 'tar', extraTarArgs = []) => {
+      const r = spawnSync(tarCmd, [...extraTarArgs, '-czf', tarPath, '-C', stageDir, '.'], { encoding: 'utf8' })
+      assert.equal(r.status, 0, `${tarCmd} create failed: ${r.stderr}`)
+    }
+
+    // Build crafted malicious & valid tarballs:
+    // 1. Multi-hop symlink chain escape: a/b/c/s -> ../.. and a/b/c/l -> s/../../x
+    const chain1 = path.join(tmp, 'chain1')
+    fs.mkdirSync(path.join(chain1, 'a', 'b', 'c'), { recursive: true })
+    fs.symlinkSync('../..', path.join(chain1, 'a', 'b', 'c', 's'))
+    fs.symlinkSync('s/../../x', path.join(chain1, 'a', 'b', 'c', 'l'))
+
+    // 2. Multi-hop symlink chain on critical executable: d/a -> ../x and libexec/install.sh -> ../d/a/../../outside
+    const chain2 = path.join(tmp, 'chain2')
+    fs.mkdirSync(path.join(chain2, 'd'), { recursive: true })
+    fs.mkdirSync(path.join(chain2, 'libexec'), { recursive: true })
+    fs.symlinkSync('../x', path.join(chain2, 'd', 'a'))
+    fs.symlinkSync('../d/a/../../outside', path.join(chain2, 'libexec', 'install.sh'))
+
+    // 3. Non-critical 2-hop chain escape: d/a -> ../x and lib/l -> ../d/a/../../outside
+    const chain3 = path.join(tmp, 'chain3')
+    fs.mkdirSync(path.join(chain3, 'd'), { recursive: true })
+    fs.mkdirSync(path.join(chain3, 'lib'), { recursive: true })
+    fs.symlinkSync('../x', path.join(chain3, 'd', 'a'))
+    fs.symlinkSync('../d/a/../../outside', path.join(chain3, 'lib', 'l'))
+
+    // 4. Symlink cycle: a/x -> y and a/y -> x
+    const cycle = path.join(tmp, 'cycle')
+    fs.mkdirSync(path.join(cycle, 'a'), { recursive: true })
+    fs.symlinkSync('y', path.join(cycle, 'a', 'x'))
+    fs.symlinkSync('x', path.join(cycle, 'a', 'y'))
+
+    // 5. Dangling relative symlink: node_modules/.bin/dangling -> ../missing/bin.js
+    const dangling = path.join(tmp, 'dangling')
+    fs.mkdirSync(path.join(dangling, 'node_modules', '.bin'), { recursive: true })
+    fs.symlinkSync('../missing/bin.js', path.join(dangling, 'node_modules', '.bin', 'dangling'))
+
+    // 6. Hardlink archive: a.txt + hardlink b.txt
+    const hardlink = path.join(tmp, 'hardlink')
+    fs.mkdirSync(hardlink, { recursive: true })
+    fs.writeFileSync(path.join(hardlink, 'a.txt'), 'hello\n')
+    fs.linkSync(path.join(hardlink, 'a.txt'), path.join(hardlink, 'b.txt'))
+
+    // 7. Legitimate confined 2-hop chain pointing to real file inside archive
+    const confinedOk = path.join(tmp, 'confined-ok')
+    fs.mkdirSync(path.join(confinedOk, 'a', 'b'), { recursive: true })
+    fs.writeFileSync(path.join(confinedOk, 'a', 'target.js'), 'console.log(1)\n')
+    fs.symlinkSync('../target.js', path.join(confinedOk, 'a', 'b', 'l1'))
+    fs.symlinkSync('l1', path.join(confinedOk, 'a', 'b', 'l2'))
+
+    const toolchains = [{ name: 'system', sh: '/bin/sh', env: cleanTestEnv() }]
+    const bbCandidates = [
+      process.env.HERMES_P2P_BUSYBOX_BIN,
+      '/bin/busybox',
+      '/usr/bin/busybox'
+    ].filter(Boolean)
+    const whichBb = spawnSync('sh', ['-c', 'command -v busybox 2>/dev/null || true'], { encoding: 'utf8' })
+    if (whichBb.status === 0 && whichBb.stdout.trim()) bbCandidates.unshift(whichBb.stdout.trim())
+    const bbBin = bbCandidates.find(p => fs.existsSync(p))
+    if (bbBin) {
+      const bbDir = path.join(tmp, 'bb-path')
+      fs.mkdirSync(bbDir, { mode: 0o755 })
+      for (const applet of ['sh', 'awk', 'tar', 'gzip', 'gunzip', 'find', 'stat', 'readlink', 'mktemp', 'cat', 'rm', 'head', 'printf', 'pwd']) {
+        fs.symlinkSync(bbBin, path.join(bbDir, applet))
+      }
+      toolchains.push({ name: 'busybox', sh: path.join(bbDir, 'sh'), env: cleanTestEnv({ PATH: bbDir }) })
+    }
+
+    for (const tc of toolchains) {
+      const tarBin = tc.name === 'busybox' ? path.join(tmp, 'bb-path', 'tar') : 'tar'
+      const cases = [
+        { name: 'rel-chain', dir: chain1, wantErr: /UNSAFE_SYMLINK_ESCAPE/ },
+        { name: 'crit-chain', dir: chain2, wantErr: /CRITICAL_SYMLINK|UNSAFE_SYMLINK_ESCAPE/ },
+        { name: 'noncrit-chain', dir: chain3, wantErr: /UNSAFE_SYMLINK_ESCAPE/ },
+        { name: 'cycle', dir: cycle, wantErr: /SYMLINK_LOOP/ },
+        { name: 'dangling', dir: dangling, wantErr: /DANGLING_SYMLINK/ },
+        { name: 'hardlink', dir: hardlink, wantErr: /UNSAFE_TYPE|UNSAFE_HARDLINK/ }
+      ]
+      for (const c of cases) {
+        const tb = path.join(tmp, `${tc.name}-${c.name}.tar.gz`)
+        makeTarWith(c.dir, tb, tarBin)
+        const r = spawnSync(tc.sh, ['-eu', '-c', '. "$1"; validate_release_tarball "$2"', '_', valScript, tb], {
+          encoding: 'utf8',
+          env: tc.env
+        })
+        assert.equal(r.status, 1, `${tc.name} must reject ${c.name} (got status ${r.status}, out=${r.stdout}, err=${r.stderr})`)
+        assert.match(r.stderr, c.wantErr, `${tc.name}/${c.name} unexpected error: ${r.stderr}`)
+      }
+      const goodTb = path.join(tmp, `${tc.name}-confined-ok.tar.gz`)
+      makeTarWith(confinedOk, goodTb, tarBin)
+      const rGood = spawnSync(tc.sh, ['-eu', '-c', '. "$1"; validate_release_tarball "$2"', '_', valScript, goodTb], {
+        encoding: 'utf8',
+        env: tc.env
+      })
+      assert.equal(rGood.status, 0, `${tc.name} must accept confined 2-hop chain: ${rGood.stderr}`)
+
+      // Also exercise Layer-2 validate_staged_tree() directly against extracted hardlink, dangling, and escaping trees!
+      for (const badDir of [hardlink, dangling, chain1, chain2, cycle]) {
+        const rSt = spawnSync(tc.sh, ['-eu', '-c', '. "$1"; validate_staged_tree "$2"', '_', valScript, badDir], {
+          encoding: 'utf8',
+          env: tc.env
+        })
+        assert.equal(rSt.status, 1, `${tc.name} validate_staged_tree must reject ${path.basename(badDir)}`)
+      }
+      const rStOk = spawnSync(tc.sh, ['-eu', '-c', '. "$1"; validate_staged_tree "$2"', '_', valScript, confinedOk], {
+        encoding: 'utf8',
+        env: tc.env
+      })
+      assert.equal(rStOk.status, 0, `${tc.name} validate_staged_tree must accept confined chain: ${rStOk.stderr}`)
+    }
+
+    // 2. Unescapable probe timeout in install.sh:
+    //    Hostile gateway binary forks a grandchild that traps SIGTERM and holds stdout open for 30s!
+    const gwHome = path.join(tmp, 'frank-home')
+    const hermesHome = path.join(gwHome, '.hermes')
+    fs.mkdirSync(hermesHome, { recursive: true, mode: 0o700 })
+    const vps = makeFakeVpsEnv(tmp, { users: { frank: { uid: 1006, home: gwHome } } })
+    const relOk = makeTestReleaseTarball(tmp, '1.0.0-rc.1', 'amd64')
+    const gcPidFile = path.join(tmp, 'hostile-grandchild.pid')
+    const hostileHermes = path.join(tmp, 'hostile-hermes')
+    fs.writeFileSync(hostileHermes, `#!/bin/sh
+sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(gcPidFile)}; sleep 30' &
+sleep 30
+`, { mode: 0o755 })
+    fs.chmodSync(hostileHermes, 0o755)
+
+    const envBase = cleanTestEnv({
+      PATH: testPath(vps.stubBin),
+      HERMES_P2P_TEST_EUID: '0',
+      HERMES_P2P_TEST_ARCH: 'x86_64',
+      HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
+      HERMES_P2P_SKIP_ELF_CHECK: '1',
+      HERMES_P2P_TEST_PROBE_TIMEOUT: '2'
+    })
+    const t0 = Date.now()
+    const rTimeout = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'to1',
+      '--gateway-user', 'frank', '--hermes-home', hermesHome, '--hermes-bin', hostileHermes,
+      '--tarball', relOk.tarPath, '--sha256sums', relOk.sumsPath, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: envBase, timeout: 15000 })
+    const elapsedMs = Date.now() - t0
+    assert.equal(rTimeout.status, 1, 'hung probe must fail installation cleanly')
+    assert.ok(elapsedMs < 8000, `probe timeout must be unescapable (took ${elapsedMs}ms)`)
+    const gcPid = Number(fs.readFileSync(gcPidFile, 'utf8').trim())
+    assert.ok(Number.isInteger(gcPid) && gcPid > 1)
+    let gcAlive = true
+    try { process.kill(gcPid, 0) } catch (e) { if (e.code === 'ESRCH') gcAlive = false }
+    assert.equal(gcAlive, false, `forked grandchild pid ${gcPid} trapping SIGTERM must be SIGKILLed with process group`)
+
+    // 3. VPS uninstall fails loudly and leaves config & state 100% intact if stop/disable/inactivity fails!
+    const rInst = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'systemd', '--instance', 'un1',
+      '--gateway-user', 'frank', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--tarball', relOk.tarPath, '--sha256sums', relOk.sumsPath, '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env: envBase })
+    assert.equal(rInst.status, 0, rInst.stdout + rInst.stderr)
+
+    const envFile = path.join(vps.fakeRoot, 'etc', 'hermes-p2p', 'un1.env')
+    const khDropin = path.join(vps.fakeRoot, 'etc', 'systemd', 'system', 'hermes-p2p@un1.service.d', 'override.conf')
+    const tmpf = path.join(vps.fakeRoot, 'etc', 'tmpfiles.d', 'hermes-p2p-un1.conf')
+    const stateDir = path.join(vps.fakeRoot, 'var', 'lib', 'hermes-p2p', 'un1')
+    const seedPath = path.join(stateDir, 'server.seed')
+    // Verify production VPS layout modes (0711 parent, 0700 state, 0600 seed, 0644 config)
+    assert.equal(fs.lstatSync(path.join(vps.fakeRoot, 'var', 'lib', 'hermes-p2p')).mode & 0o777, 0o711)
+    assert.equal(fs.lstatSync(stateDir).mode & 0o777, 0o700)
+    assert.equal(fs.lstatSync(seedPath).mode & 0o777, 0o600)
+    assert.equal(fs.lstatSync(envFile).mode & 0o777, 0o644)
+
+    const installedBin = path.join(vps.fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
+    const assertIntact = (label) => {
+      assert.equal(fs.existsSync(envFile), true, `${label}: instance config must stay intact`)
+      assert.equal(fs.existsSync(khDropin), true, `${label}: systemd drop-in must stay intact`)
+      assert.equal(fs.existsSync(tmpf), true, `${label}: tmpfiles conf must stay intact`)
+      assert.equal(fs.existsSync(seedPath), true, `${label}: server.seed must stay intact`)
+    }
+
+    const setVpsFlags = (flags) => {
+      const st = JSON.parse(fs.readFileSync(vps.stateJson, 'utf8'))
+      Object.assign(st, flags)
+      fs.writeFileSync(vps.stateJson, JSON.stringify(st, null, 2))
+    }
+
+    // 3a. systemctl stop fails -> uninstall --purge-state FAILS LOUDLY and leaves EVERYTHING intact!
+    setVpsFlags({ failStop: true, stayActiveAfterStop: false, failDisable: false })
+    const rFailStop = spawnSync(installedBin, ['--instance', 'un1', 'uninstall', '--purge-state', '--confirm-instance', 'un1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
+    assert.equal(rFailStop.status, 1)
+    assert.match(rFailStop.stderr, /failed to stop/)
+    assertIntact('failStop')
+
+    // 3b. systemctl stop returns 0, but unit stays active -> uninstall FAILS LOUDLY and leaves EVERYTHING intact!
+    setVpsFlags({ failStop: false, stayActiveAfterStop: true, failDisable: false })
+    const rStayAct = spawnSync(installedBin, ['--instance', 'un1', 'uninstall', '--purge-state', '--confirm-instance', 'un1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
+    assert.equal(rStayAct.status, 1)
+    assert.match(rStayAct.stderr, /cannot verify .* is stopped/)
+    assertIntact('stayActiveAfterStop')
+
+    // 3c. systemctl stop succeeds, but disable fails -> uninstall FAILS LOUDLY and leaves EVERYTHING intact!
+    setVpsFlags({ failStop: false, stayActiveAfterStop: false, failDisable: true })
+    const rFailDis = spawnSync(installedBin, ['--instance', 'un1', 'uninstall', '--purge-state', '--confirm-instance', 'un1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
+    assert.equal(rFailDis.status, 1)
+    assert.match(rFailDis.stderr, /failed to disable/)
+    assertIntact('failDisable')
+
+    // 3d. Clear faults -> uninstall --purge-state succeeds cleanly!
+    setVpsFlags({ failStop: false, stayActiveAfterStop: false, failDisable: false })
+    const rUnOk = spawnSync(installedBin, ['--instance', 'un1', 'uninstall', '--purge-state', '--confirm-instance', 'un1', '--root', vps.fakeRoot], { encoding: 'utf8', env: envBase })
+    assert.equal(rUnOk.status, 0, rUnOk.stderr)
+    assert.equal(fs.existsSync(envFile), false)
+    assert.equal(fs.existsSync(stateDir), false)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
