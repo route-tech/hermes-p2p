@@ -18,7 +18,7 @@ import DHT from 'hyperdht'
 import createTestnet from 'hyperdht/testnet.js'
 import b4a from 'b4a'
 import { commitRedemption, decodeInvite, readRedeemed, readRevoked, validateLabel, verifyInviteVectors } from '../src/invite.mjs'
-import { cleanTestEnv } from './helpers.mjs'
+import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 function selftestEnv (extra = {}) {
   const base = process.env.P2P_UVICORN_PYTHON
@@ -762,7 +762,7 @@ function rawTcpHttp (port, rawReq, { halfClose = false, timeoutMs = 15000 } = {}
 }
 
 // ---------- Main test runner ----------
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'p2p-e2e-'))
+const tmp = mkTempDir('p2p-e2e-')
 const children = []
 let tn = null
 let clientDht = null
