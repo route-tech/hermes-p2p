@@ -9,7 +9,7 @@
 `install.sh --mode systemd` verifies these prerequisites before touching the host:
 - **Linux `amd64` (`x86_64`) or `arm64` (`aarch64`)** with **`systemd` as PID 1**
 - **Root privileges** (`sudo`; a sudo-less single-user mode is out of scope for v1 because it collapses key-holder isolation I2)
-- **`util-linux` tools:** `/usr/bin/flock`, `runuser`, and `setsid` (all gateway-user probes run in a new session with stdin `/dev/null`, pipe-only stdio, clean `env -i`, and `timeout` so gateway-controlled code never inherits root's controlling terminal)
+- **`util-linux` tools:** `/usr/bin/flock`, `runuser`, and `setsid` (all gateway-user probes run in a new session with stdin `/dev/null`, 0700 temp-file stdio, clean `env -i`, and an unescapable process-group timeout that kills the entire `setsid` process group on timeout so gateway-controlled code never inherits root's controlling terminal or hangs the installer)
 - **glibc ≥ 2.33**, **`libstdc++.so.6` (`CXXABI_1.3.13`)**, and **`libatomic.so.1`** (Debian 12+, Ubuntu 22.04+/24.04+; Alpine/musl and Debian 11 / Ubuntu 20.04 are rejected at preflight because `udx-native` / `sodium-native` require glibc ≥ 2.33)
 - **Hermes CLI** supporting `hermes gateway tickets --probe` protocol 1
 
@@ -40,7 +40,7 @@ Only `hermes-p2p@<inst>.service` receives `SupplementaryGroups=hermes-p2p-ipc-<i
 Both units are installed as **system units** (supporting system-unit, `--user`, and manual Hermes gateways identically):
 
 - **`/etc/systemd/system/hermes-p2p@.service`** + drop-in `/etc/systemd/system/hermes-p2p@<inst>.service.d/override.conf`:
-  - `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=`, `UMask=0077`, `MemoryMax=256M`, no `EnvironmentFile=`.
+  - `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=`, `UMask=0077`, `MemoryMax=256M`, `RestartPreventExitStatus=78` (prevents restart loops while `.restore.journal` exists), no `EnvironmentFile=`.
   - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (`AF_NETLINK` is required by `dht-rpc`/`udx-native` network interface enumeration).
   - `ReadWritePaths=/var/lib/hermes-p2p/%i`, `ReadOnlyPaths=-/run/hermes-p2p/%i`, drop-in `InaccessiblePaths=-"<HERMES_HOME>"` (with systemd `%` escaping).
   - `MemoryDenyWriteExecute` is intentionally omitted (incompatible with V8 JIT).
@@ -86,7 +86,7 @@ sudo sh install.sh \
 
 ## Staging, Upgrade, Reconcile & Rollback
 
-Every install and upgrade runs under `umask 022`, downloads the release tarball and `SHA256SUMS` over TLS 1.2+, verifies SHA-256 **before** unpacking, inspects tar entries (accepting normal relative symlinks confined inside the archive root while failing closed on escaping symlinks, traversal, special files, or tar/awk errors), unpacks with `tar --no-same-owner`, normalizes ownership to `root:root` (`chmod -R go-w`), runs the bundled Node `--smoke-test` gate as `nobody`, and only then atomically switches `<prefix>/current` via `mv -Tf`. The prior release target is saved at `<prefix>/previous` (and `rollback` swaps `current` and `previous`). Custom `--prefix` values are persisted in `/etc/hermes-p2p/<inst>.env` and honored automatically by `reconcile`, `upgrade`, `rollback`, and `uninstall`.
+Every install and upgrade runs under `umask 022`, downloads the release tarball and `SHA256SUMS` over TLS 1.2+, verifies SHA-256 **before** unpacking, validates every archive entry (iteratively resolving symlink chains across the archive graph and rejecting escapes, loops, dangling/absolute links, critical-file symlinks, hardlinks under GNU and BusyBox tar, traversal, special files, or tar/awk errors), unpacks with `tar --no-same-owner`, re-validates the extracted staging tree before any `chmod`/`chown`, normalizes ownership to `root:root` (`chmod -R go-w`), runs the bundled Node `--smoke-test` gate as `nobody`, and only then atomically switches `<prefix>/current` via `mv -Tf`. The prior release target is saved at `<prefix>/previous` (and `rollback` swaps `current` and `previous`). Custom `--prefix` values are persisted in `/etc/hermes-p2p/<inst>.env` and honored automatically by `reconcile`, `upgrade`, `rollback`, and `uninstall`.
 
 ```sh
 # Upgrade to a newer version (preserves previous release, restarts only package units):
@@ -116,6 +116,8 @@ sudo systemctl restart hermes-p2p-ticketer@default.service hermes-p2p@default.se
 ---
 
 ## Uninstall
+
+Uninstall stops both `hermes-p2p@<inst>.service` and `hermes-p2p-ticketer@<inst>.service`, positively verifies both are `inactive`/`failed`, and disables them **before** touching configuration or state; any failure aborts loudly and leaves all configuration and state intact.
 
 ```sh
 # Remove units, drop-ins, tmpfiles, and instance config while KEEPING paired state:
