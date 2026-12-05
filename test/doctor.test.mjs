@@ -5,7 +5,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { configSha, createOrReadKey, pairDevice, parseBootstrapList } from '../src/state.mjs'
-import { formatDoctorHuman, parseMountinfo, runDoctor } from '../src/doctor.mjs'
+import { formatDoctorHuman, inspectHermesHomeHost, parseMountinfo, runDoctor } from '../src/doctor.mjs'
 import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -327,7 +327,7 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
   }
 })
 
-test('VPS root doctor drops via runuser and merges host + key-holder JSON; Docker host check merges into one JSON & exit code', () => {
+test('VPS root doctor drops via runuser and merges host + key-holder JSON; Docker host check merges into one JSON & exit code', async () => {
   const tmp = mkTempDir('p2p-doc-split-')
   try {
     const stateDir = path.join(tmp, 'state')
@@ -384,7 +384,23 @@ process.exit(r.status ?? 1)
     assert.match(byId(docFail, 'p2p.ticketer').summary, /group\/world-writable/)
     const runuserCalls = fs.readFileSync(runuserLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
     assert.ok(runuserCalls.some(a => a[0] === '-u' && a[1] === 'hermes-p2p-prod' && a.includes('--keyholder-only')), 'must run key-holder doctor via runuser')
-    assert.ok(runuserCalls.some(a => a[0] === '-u' && a[1] === 'alice'), 'must inspect HERMES_HOME as gateway user via runuser')
+    assert.ok(runuserCalls.some(a => a[0] === '-u' && a[1] === 'alice' && a.includes('-i') && a.includes('HOME=/tmp')), 'must inspect HERMES_HOME as gateway user via runuser with clean env -i')
+
+    // Direct unit assertion that inspectHermesHomeHost detaches ctty via setsid -w and clears env via env -i
+    const capturedExec = []
+    inspectHermesHomeHost({
+      instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'alice', HERMES_HOME: hermesHome },
+      euid: 0,
+      execFn: (cmd, argv) => {
+        capturedExec.push({ cmd, argv })
+        return { status: 0, stdout: '{"mode":488,"pointer":null}\n', stderr: '', error: null }
+      }
+    })
+    assert.equal(capturedExec.length, 1)
+    assert.match(capturedExec[0].cmd, /setsid$/)
+    assert.equal(capturedExec[0].argv[0], '-w')
+    assert.ok(capturedExec[0].argv.includes('-u') && capturedExec[0].argv.includes('alice'))
+    assert.ok(capturedExec[0].argv.includes('-i') && capturedExec[0].argv.includes('HOME=/tmp'))
 
     // Fix HERMES_HOME mode -> root doctor exits 0 with one merged JSON document!
     fs.chmodSync(hermesHome, 0o750)
@@ -418,6 +434,53 @@ process.exit(r.status ?? 1)
     assert.equal(docMerged.ok, false)
     assert.equal(byId(docMerged, 'p2p.install').status, 'FAIL')
     assert.match(byId(docMerged, 'p2p.install').hint, /reconcile/)
+
+    // 3. Root `doctor --keyholder-only` MUST ALSO drop privileges via runuser!
+    fs.writeFileSync(runuserLog, '')
+    const rRootKhOnly = spawnSync(BIN_CLI, ['--instance', 'prod', '--config-dir', cfgDir, 'doctor', '--keyholder-only', '--json', '--no-net'], {
+      encoding: 'utf8',
+      env: cleanTestEnv({
+        PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+        HERMES_P2P_TEST_FORCE_ROOT: '1',
+        HERMES_P2P_RUNUSER_BIN: stubRunuser
+      })
+    })
+    assert.equal(rRootKhOnly.status, 0, rRootKhOnly.stdout + rRootKhOnly.stderr)
+    const khOnlyCalls = fs.readFileSync(runuserLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(khOnlyCalls.some(a => a[0] === '-u' && a[1] === 'hermes-p2p-prod' && a.includes('--keyholder-only')), 'root doctor --keyholder-only must drop via runuser')
+
+    // 4. Nested mountinfo artifact (/data/.hermes under /data) & ANSI sanitization of gateway.sock.path
+    const nestedRep = await runDoctor({
+      instanceName: 'nested',
+      stateDir,
+      configDir: path.join(tmp, 'empty-cfg'),
+      noNet: true,
+      isContainer: true,
+      env: cleanTestEnv(),
+      mountinfoText: '10 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 1 8:10 / /data rw - ext4 /dev/sdx1 rw\n',
+      probeMountArtifacts: true,
+      readdirSyncFn: (p) => (p === '/data' ? ['.hermes'] : []),
+      existsSyncFn: (p) => p === '/data/.hermes/config.yaml' || p === '/data/.hermes/.env'
+    })
+    assert.equal(byId(nestedRep, 'p2p.state.isolation').status, 'FAIL')
+    assert.ok(byId(nestedRep, 'p2p.state.isolation').details.visible_hermes_mounts.includes('/data'))
+
+    // ANSI escape in gateway.sock.path must be sanitized before terminal output!
+    const ansiHome = path.join(tmp, 'ansi-home')
+    fs.mkdirSync(ansiHome, { mode: 0o700 })
+    fs.writeFileSync(path.join(ansiHome, 'gateway.sock.path'), '/tmp/\x1b[31mevil\x1b[0m/control.sock\n', { mode: 0o600 })
+    const ansiRep = await runDoctor({
+      instanceName: 'ansi',
+      stateDir,
+      configDir: path.join(tmp, 'empty-cfg'),
+      instanceCfg: { MODE: 'systemd', HERMES_HOME: ansiHome },
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv(),
+      execFn: () => ({ status: 0, stdout: 'active\n', stderr: '', error: null })
+    })
+    assert.ok(!JSON.stringify(ansiRep).includes('\x1b'), 'doctor output must never contain raw ANSI escapes from gateway.sock.path')
+    assert.ok(!formatDoctorHuman(ansiRep).includes('\x1b'))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

@@ -15,6 +15,7 @@ import {
   SafeFsError,
   UsageError,
   allowTestHooks,
+  assertNoRestoreJournal,
   assertStateOutsideHomes,
   configSha,
   createInvite,
@@ -35,8 +36,10 @@ import {
   readStatusJson,
   restoreStateBackup,
   revokeInvite,
+  rollbackStateRestore,
   sanitizeNameHint,
   unpairDevice,
+  validateBackupOutputPath,
   validateInstanceName,
   writeArchiveFileSafe
 } from './state.mjs'
@@ -95,8 +98,9 @@ Commands:
   status                                   Show passive P2P status (read-only, zero network)
   probe [--bootstrap LIST] [--timeout MS]  Active HyperDHT bootstrap UDP reachability probe
   doctor [--no-net]                        Run host, key-holder, and relay diagnostics
-  backup <file.tar>                        Create 0600 owner-equivalent backup of auth state
-  restore <file.tar> [--force]             Validate and restore auth state from backup
+  backup <file.tar|->                      Create 0600 owner-equivalent backup of auth state
+  restore <file.tar|-> [--force]           Validate and restore auth state from backup
+  restore --rollback                       Roll back an interrupted restore from its recovery copy
   reconcile                                Re-pin Docker container or refresh VPS systemd units
   upgrade [--version VER]                  Upgrade release (preserves previous version for rollback)
   rollback                                 Atomically roll back VPS release to previous version
@@ -239,7 +243,7 @@ function parseArgv (argv) {
       opts.configDir = a.slice('--config-dir='.length)
       continue
     }
-    if (a === '--no-net' || a === '--force' || a === '--purge-state' || a === '--yes' || a === '--all' || a === '--dry-run' || a === '--keyholder-only' || a === '--stdout' || a === '--stdin') {
+    if (a === '--no-net' || a === '--force' || a === '--rollback' || a === '--purge-state' || a === '--yes' || a === '--all' || a === '--dry-run' || a === '--keyholder-only' || a === '--stdout' || a === '--stdin') {
       cmdFlags[a.slice(2)] = true
       continue
     }
@@ -317,17 +321,25 @@ function resolveSystemctlBin (realEuid) {
   return 'systemctl'
 }
 
-function readStdinBounded (maxBytes = 16 * 1024 * 1024) {
+function readStdinBounded (maxBytes = 16 * 1024 * 1024, timeoutMs = 30000) {
   const chunks = []
   let total = 0
   const limit = maxBytes + 1
   const buf = Buffer.allocUnsafe(65536)
+  const sleepView = new Int32Array(new SharedArrayBuffer(4))
+  const deadline = Date.now() + timeoutMs
   while (total < limit) {
     let n
     try {
       n = fs.readSync(0, buf, 0, Math.min(buf.length, limit - total), null)
     } catch (e) {
-      if (e.code === 'EAGAIN') continue
+      if (e.code === 'EAGAIN' || e.code === 'EWOULDBLOCK') {
+        if (Date.now() >= deadline) {
+          throw new SafeFsError('timed out waiting for stdin archive stream', 'TIMEOUT')
+        }
+        Atomics.wait(sleepView, 0, 0, 10)
+        continue
+      }
       throw e
     }
     if (n === 0) break
@@ -358,30 +370,38 @@ function quiesceSystemdUnit (instName, cfg, realEuid) {
   if (!cfg || cfg.MODE !== 'systemd') return null
   const systemctl = resolveSystemctlBin(realEuid)
   const unit = `hermes-p2p@${instName}.service`
-  const st = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8' })
+  const st = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   if (st.error) {
     throw new Error(`cannot query service state via ${systemctl}: ${st.error.code || st.error.message}`)
   }
   const state = (st.stdout || '').trim()
-  if (st.status === 0 || state === 'active' || state === 'activating' || state === 'reloading') {
+  // Positively verify stopped states only; NEVER treat unknown/error/empty output as inactive!
+  if ((state === 'inactive' || state === 'failed') && (st.status === 3 || st.status === 0)) {
+    return null
+  }
+  if (state === 'active' || state === 'activating' || state === 'reloading' || state === 'deactivating') {
     const stopRes = spawnSync(systemctl, ['stop', unit], { stdio: 'inherit' })
     if (stopRes.error || stopRes.status !== 0) {
       throw new Error(`failed to stop ${unit} before backup/restore (exit ${stopRes.status ?? 'error'}); aborting`)
     }
-    const postSt = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8' })
+    const postSt = spawnSync(systemctl, ['is-active', unit], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    if (postSt.error) {
+      throw new Error(`cannot verify ${unit} stopped after stop command (${postSt.error.code || postSt.error.message}); aborting`)
+    }
     const postState = (postSt.stdout || '').trim()
-    if (postSt.status === 0 || postState === 'active') {
-      throw new Error(`${unit} is still active after stop; aborting backup/restore`)
+    if (postState !== 'inactive' && postState !== 'failed') {
+      throw new Error(`${unit} is not positively stopped after stop (state=${JSON.stringify(postState || 'unknown')}, exit=${postSt.status}); aborting backup/restore`)
     }
     return { unit, systemctl }
   }
-  return null
+  throw new Error(`cannot verify ${unit} is stopped (systemctl is-active exited ${st.status}, state=${JSON.stringify(state || 'empty')}); aborting backup/restore`)
 }
 
 function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, instName, scriptPath }) {
   const isBackup = opts.cmd === 'backup'
+  const isRollback = !isBackup && Boolean(opts.cmdFlags.rollback)
   const isStreamOut = isBackup && (Boolean(opts.cmdFlags.stdout) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-'))
-  const isStreamIn = !isBackup && (Boolean(opts.cmdFlags.stdin) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-'))
+  const isStreamIn = !isBackup && !isRollback && (Boolean(opts.cmdFlags.stdin) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-'))
 
   // 1. Validate CLI arguments BEFORE touching any service or reading state.
   if (isBackup) {
@@ -390,6 +410,10 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
     }
     if (!isStreamOut && opts.cmdArgs.length !== 1) {
       throw new UsageError('usage: hermes-p2p backup <archive.tar>')
+    }
+  } else if (isRollback) {
+    if (opts.cmdArgs.length > 0 || opts.cmdFlags.stdin) {
+      throw new UsageError('usage: hermes-p2p restore --rollback')
     }
   } else {
     if (isStreamIn && opts.cmdArgs.length > 1) {
@@ -402,30 +426,20 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
 
   // 2. Read root-owned instance config (fails closed if missing/untrusted).
   const cfg = readRootInstanceConfig(instName, { configDir: opts.configDir, requireRootOwned: requireRootConfig }).values
+  const stateCheckDir = opts.state || cfg.STATE_DIR || path.join('/var/lib/hermes-p2p', instName)
 
   // 3. Validate host archive path / read input archive on the privileged host side BEFORE quiescing
   //    so the dropped key-holder process NEVER needs access to the host archive path!
   let outAbs = null
   let restoreBuf = null
+  const { uid: sudoUid, gid: sudoGid } = parseSudoOwner(realEuid)
   if (isBackup && !isStreamOut) {
-    outAbs = path.resolve(opts.cmdArgs[0])
-    if (!outAbs || outAbs.includes('\0')) throw new UsageError('invalid backup output path')
-    const stateCheckDir = opts.state || cfg.STATE_DIR || path.join('/var/lib/hermes-p2p', instName)
-    if (stateCheckDir && (outAbs === path.resolve(stateCheckDir) || outAbs.startsWith(path.resolve(stateCheckDir) + '/'))) {
-      throw new SafeFsError(`refusing to write backup archive inside state directory (${outAbs})`, 'UNSAFE_PATH')
-    }
-    const outDirSt = fs.lstatSync(path.dirname(outAbs))
-    if (outDirSt.isSymbolicLink() || !outDirSt.isDirectory()) {
-      throw new SafeFsError('backup output directory must be a real directory', 'NOT_DIR')
-    }
-    try {
-      const existingSt = fs.lstatSync(outAbs)
-      if (existingSt.isSymbolicLink()) throw new SafeFsError(`backup output path ${outAbs} must not be a symlink`, 'SYMLINK')
-      if (!existingSt.isFile()) throw new SafeFsError(`backup output path ${outAbs} is not a regular file`, 'NOT_REGULAR')
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e
-    }
-  } else if (!isBackup) {
+    const validated = validateBackupOutputPath(opts.cmdArgs[0], {
+      stateDir: stateCheckDir,
+      ownerUid: sudoUid
+    })
+    outAbs = validated.outAbs
+  } else if (!isBackup && !isRollback) {
     if (isStreamIn) {
       restoreBuf = readStdinBounded(16 * 1024 * 1024)
     } else {
@@ -434,7 +448,7 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
     }
   }
 
-  // 4. Quiesce the key-holder service (failed stop ABORTS — never suppressed!).
+  // 4. Quiesce the key-holder service (failed stop or unknown state ABORTS — never suppressed!).
   const quiesced = quiesceSystemdUnit(instName, cfg, realEuid)
   let exitCode = 1
   try {
@@ -462,11 +476,10 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
           if (isStreamOut) {
             process.stdout.write(tarBuf)
           } else {
-            const { uid: ownerUid, gid: ownerGid } = parseSudoOwner(realEuid)
             writeArchiveFileSafe(outAbs, tarBuf, {
-              stateDir: opts.state || cfg.STATE_DIR || null,
-              ownerUid,
-              ownerGid
+              stateDir: stateCheckDir,
+              ownerUid: sudoUid,
+              ownerGid: sudoGid
             })
             if (opts.asJson) {
               console.log(JSON.stringify({
@@ -484,6 +497,19 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
           tarBuf.fill(0)
         }
       }
+    } else if (isRollback) {
+      childArgs.push('restore', '--rollback')
+      if (opts.asJson) childArgs.push('--json')
+      const reexec = maybeReexecAsKeyHolder({
+        euid: 0,
+        instanceName: instName,
+        configDir: opts.configDir,
+        scriptPath,
+        rawArgs: childArgs,
+        requireRootConfig,
+        stdio: ['ignore', 'inherit', 'inherit']
+      })
+      exitCode = reexec.status
     } else {
       childArgs.push('restore', '--stdin')
       if (opts.cmdFlags.force) childArgs.push('--force')
@@ -503,10 +529,23 @@ function handleRootStreamingBackupRestore (opts, { realEuid, requireRootConfig, 
   } finally {
     if (restoreBuf) restoreBuf.fill(0)
     if (quiesced) {
-      const startRes = spawnSync(quiesced.systemctl, ['start', quiesced.unit], { stdio: 'inherit' })
-      if (startRes.error || startRes.status !== 0) {
-        console.error(`hermes-p2p: failed to restart ${quiesced.unit} after ${opts.cmd}`)
-        if (exitCode === 0) exitCode = 1
+      let journalBlockingRestart = false
+      if (!isBackup && exitCode !== 0) {
+        try {
+          fs.lstatSync(path.join(stateCheckDir, '.restore.journal'))
+          journalBlockingRestart = true
+        } catch (e) {
+          if (e.code !== 'ENOENT') journalBlockingRestart = true
+        }
+      }
+      if (journalBlockingRestart) {
+        console.error(`hermes-p2p: NOT restarting ${quiesced.unit} because an interrupted restore journal (.restore.journal) is present; complete with \`hermes-p2p restore <archive.tar> --force\` or roll back with \`hermes-p2p restore --rollback\``)
+      } else {
+        const startRes = spawnSync(quiesced.systemctl, ['start', quiesced.unit], { stdio: 'inherit' })
+        if (startRes.error || startRes.status !== 0) {
+          console.error(`hermes-p2p: failed to restart ${quiesced.unit} after ${opts.cmd}`)
+          if (exitCode === 0) exitCode = 1
+        }
       }
     }
   }
@@ -536,9 +575,19 @@ async function cmdRootDoctor (opts, { realEuid, requireRootConfig, instName, scr
   }).values
 
   const systemctlBin = resolveSystemctlBin(realEuid)
+  const cleanChildEnv = {
+    PATH: realEuid === 0 ? '/usr/local/bin:/usr/bin:/bin' : (process.env.PATH || '/usr/local/bin:/usr/bin:/bin'),
+    HOME: '/tmp',
+    LANG: 'C.UTF-8'
+  }
   const execFn = (cmd, argv) => {
     const bin = cmd === 'systemctl' ? systemctlBin : cmd
-    const r = spawnSync(bin, argv, { encoding: 'utf8', timeout: 5000 })
+    const r = spawnSync(bin, argv, {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanChildEnv
+    })
     return {
       status: r.status ?? 1,
       stdout: r.stdout || '',
@@ -770,7 +819,7 @@ export async function main (argv = process.argv.slice(2)) {
     }
   }
 
-  if (isRootMode && KEYHOLDER_COMMANDS.has(opts.cmd)) {
+  if (isRootMode && (KEYHOLDER_COMMANDS.has(opts.cmd) || (opts.cmd === 'doctor' && opts.cmdFlags['keyholder-only']))) {
     const instName = opts.instance || 'default'
     if (opts.cmd === 'backup' || opts.cmd === 'restore') {
       try {
@@ -803,11 +852,15 @@ export async function main (argv = process.argv.slice(2)) {
 
   const ctx = resolveStateContext(opts, { requireRootConfig: realEuid === 0 })
 
-  // Central D5 Hermes-home exclusion before any state-mutating or capability command.
-  const HOME_GUARDED_COMMANDS = new Set(['key', 'pair', 'unpair', 'invite', 'invite-revoke', 'backup', 'restore'])
+  // Central D5 Hermes-home exclusion before EVERY state-touching or capability command (reads AND writes).
+  const HOME_GUARDED_COMMANDS = new Set(['key', 'pair', 'unpair', 'list', 'status', 'probe', 'invite', 'invite-revoke', 'backup', 'restore'])
+  const JOURNAL_GUARDED_COMMANDS = new Set(['key', 'pair', 'unpair', 'list', 'status', 'invite', 'invite-revoke', 'backup'])
   try {
     if (HOME_GUARDED_COMMANDS.has(opts.cmd)) {
       assertStateOutsideHomes(ctx.stateDir, ctx.forbiddenHomes)
+    }
+    if (JOURNAL_GUARDED_COMMANDS.has(opts.cmd)) {
+      assertNoRestoreJournal(ctx.stateDir)
     }
 
     switch (opts.cmd) {
@@ -1178,6 +1231,21 @@ export async function main (argv = process.argv.slice(2)) {
       }
 
       case 'restore': {
+        if (opts.cmdFlags.rollback) {
+          if (opts.cmdArgs.length > 0 || opts.cmdFlags.stdin) {
+            throw new UsageError('usage: hermes-p2p restore --rollback')
+          }
+          const res = rollbackStateRestore(ctx.stateDir, {
+            forbiddenHomes: ctx.forbiddenHomes
+          })
+          if (opts.asJson) {
+            console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res }, null, 2))
+          } else {
+            console.log(`Rolled back interrupted restore (identity: ${res.public_key || 'empty state'})`)
+            if (res.recovery_dir) console.log(`Restored from recovery copy: ${res.recovery_dir}`)
+          }
+          return 0
+        }
         const fromStdin = Boolean(opts.cmdFlags.stdin) || (opts.cmdArgs.length === 1 && opts.cmdArgs[0] === '-')
         let res
         if (fromStdin) {

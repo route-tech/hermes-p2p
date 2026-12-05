@@ -18,8 +18,10 @@ import {
   configSha,
   detectHermesHomeAncestor,
   discoverForbiddenHomes,
+  inspectRestoreJournal,
   inspectSeed,
   isPathInsideDir,
+  isRootUidAccount,
   openRegularReadSafe,
   parseBootstrapList,
   parseIsoTs,
@@ -63,13 +65,17 @@ function makeAgg () {
 }
 
 function defaultExec (cmd, argv) {
-  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 5000 })
+  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] })
   return {
     status: r.status ?? 1,
     stdout: r.stdout || '',
     stderr: r.stderr || '',
     error: r.error ? (r.error.code || r.error.message) : null
   }
+}
+
+function sanitizeTerminalText (str, maxLen = 120) {
+  return String(str || '').replace(/[\x00-\x1f\x7f-\x9f]/g, '?').slice(0, maxLen)
 }
 
 export function parseMountinfo (text) {
@@ -190,7 +196,7 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
   const details = { mode }
 
   if (mode === 'systemd') {
-    if (instanceCfg.GATEWAY_USER === 'root') {
+    if (instanceCfg.GATEWAY_USER && isRootUidAccount(instanceCfg.GATEWAY_USER)) {
       if (instanceCfg.ALLOW_ROOT_GATEWAY === '1') {
         agg.add('WARN', 'gateway runs as root (--allow-root-gateway enabled; key-holder isolation I2 is void)', 'run Hermes gateway as a dedicated non-root user')
       } else {
@@ -237,7 +243,7 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
     details.pinned_container_id = pinnedId
     details.network_mode = netMode
 
-    if (targetName && netMode !== 'host') {
+    if (targetName) {
       const insp = execFn('docker', ['inspect', '--format', '{{.Id}}', targetName])
       if (insp.error) {
         agg.add('INFO', `docker unavailable (${insp.error})`)
@@ -246,7 +252,7 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
       } else {
         const liveId = insp.stdout.trim()
         details.live_container_id = liveId
-        if (pinnedId && liveId && liveId !== pinnedId) {
+        if (netMode !== 'host' && pinnedId && liveId && liveId !== pinnedId) {
           agg.add(
             'FAIL',
             `Hermes container '${targetName}' was recreated (pinned ${pinnedId.slice(0, 12)} != live ${liveId.slice(0, 12)}); key-holder network namespace is stale`,
@@ -284,16 +290,24 @@ export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultE
 
 function checkState ({ stateDir, seed, eff, inv }) {
   const agg = makeAgg()
+  const journal = inspectRestoreJournal(stateDir)
   const details = {
     state_dir: stateDir,
     seed_state: seed.state,
+    restore_journal_present: journal.exists,
     allow_state: eff.allow.state,
     redeemed_state: eff.redeemed.state,
     revoked_state: eff.revoked.state,
     invites_state: inv.state
   }
 
-  if (seed.state === 'dir_missing' || seed.state === 'missing') {
+  if (journal.exists) {
+    agg.add(
+      'FAIL',
+      `interrupted restore journal present (${journal.path}); key holder refuses startup until resolved`,
+      'run `hermes-p2p restore --rollback` to restore the recovery copy, or re-run `hermes-p2p restore <archive.tar> --force`'
+    )
+  } else if (seed.state === 'dir_missing' || seed.state === 'missing') {
     agg.add('FAIL', `no server.seed yet (${seed.error})`, 'hermes-p2p key')
   } else if (seed.state === 'bad_perms') {
     agg.add('FAIL', seed.error, `chmod 0600 ${path.join(stateDir, 'server.seed')}`)
@@ -378,6 +392,7 @@ function checkStateIsolation ({
   forbiddenHomes,
   env = process.env,
   existsSyncFn = fs.existsSync,
+  readdirSyncFn = fs.readdirSync,
   probeMountArtifacts = undefined
 }) {
   const agg = makeAgg()
@@ -391,7 +406,12 @@ function checkStateIsolation ({
     if (sib.values.HERMES_HOME) homes.add(sib.values.HERMES_HOME)
   }
 
-  const details = { checked_homes: [...homes], duplicate_seed_instances: [], visible_hermes_mounts: [] }
+  const details = {
+    checked_homes: [...homes],
+    duplicate_seed_instances: [],
+    unreadable_sibling_instances: [],
+    visible_hermes_mounts: []
+  }
 
   // 1. State dir must live outside every Hermes home (configured, ~/.hermes, or detected by artifacts)
   for (const home of homes) {
@@ -413,7 +433,8 @@ function checkStateIsolation ({
     )
   }
 
-  // 2. Duplicate seed check across local instances (compares seed_sha256 only; never prints seed)
+  // 2. Duplicate seed check across local instances (compares seed_sha256 only; never prints seed).
+  //    On VPS hosts with per-instance 0700 users, sibling dirs are unreadable by design; disclose them transparently.
   if (seed.seed_sha256) {
     for (const sib of siblings) {
       const sibState = sib.values.STATE_DIR
@@ -427,8 +448,12 @@ function checkStateIsolation ({
             `shares server.seed with local instance '${sib.instance}' (two instances must never share one DHT identity)`,
             'remove the duplicate server.seed on one instance and run: hermes-p2p key'
           )
+        } else if (sibSeed.state === 'unreadable') {
+          details.unreadable_sibling_instances.push(sib.instance)
         }
-      } catch {}
+      } catch {
+        details.unreadable_sibling_instances.push(sib.instance)
+      }
     }
   }
 
@@ -443,6 +468,17 @@ function checkStateIsolation ({
     try { mText = fs.readFileSync('/proc/self/mountinfo', 'utf8') } catch {}
   }
   const doArtifactProbe = probeMountArtifacts !== undefined ? probeMountArtifacts : (mountinfoText === undefined)
+  const hasHermesArtifactsAt = (dirPath) => {
+    try {
+      return (
+        existsSyncFn(path.join(dirPath, 'gateway.sock')) ||
+        existsSyncFn(path.join(dirPath, 'gateway.sock.path')) ||
+        (existsSyncFn(path.join(dirPath, 'config.yaml')) && existsSyncFn(path.join(dirPath, '.env')))
+      )
+    } catch {
+      return false
+    }
+  }
   if (mText) {
     const mounts = parseMountinfo(mText)
     const normState = path.resolve(stateDir)
@@ -476,16 +512,20 @@ function checkStateIsolation ({
         }
       }
       if (!suspicious && doArtifactProbe) {
-        // Live/injected heuristic: does this mount contain Hermes gateway artifacts?
-        try {
-          if (
-            existsSyncFn(path.join(mp, 'gateway.sock')) ||
-            existsSyncFn(path.join(mp, 'gateway.sock.path')) ||
-            (existsSyncFn(path.join(mp, 'config.yaml')) && existsSyncFn(path.join(mp, '.env')))
-          ) {
-            suspicious = true
-          }
-        } catch {}
+        // Live/injected heuristic: inspect mount root AND immediate subdirectories (e.g. /data/.hermes under /data).
+        if (hasHermesArtifactsAt(mp)) {
+          suspicious = true
+        } else {
+          try {
+            const subEntries = readdirSyncFn(mp).slice(0, 64)
+            for (const sub of subEntries) {
+              if (hasHermesArtifactsAt(path.join(mp, sub))) {
+                suspicious = true
+                break
+              }
+            }
+          } catch {}
+        }
       }
       if (suspicious) {
         if (!details.visible_hermes_mounts.includes(mp)) details.visible_hermes_mounts.push(mp)
@@ -498,7 +538,10 @@ function checkStateIsolation ({
     }
   }
 
-  return agg.emit('p2p.state.isolation', 'key-holder', 'state dir isolated outside Hermes home; no duplicate local seeds', details)
+  const okSummary = details.unreadable_sibling_instances.length > 0
+    ? `state dir isolated outside Hermes home (${details.unreadable_sibling_instances.length} sibling instance dir(s) isolated/unreadable by design)`
+    : 'state dir isolated outside Hermes home; no duplicate local seeds'
+  return agg.emit('p2p.state.isolation', 'key-holder', okSummary, details)
 }
 
 function checkConfig ({ bootstrapRaw, stState, stDoc, fresh }) {
@@ -647,7 +690,7 @@ export function inspectHermesHomeHost ({ instanceCfg, execFn = defaultExec, euid
   if (!hermesHome) return { findings, details }
 
   const gwUser = instanceCfg.GATEWAY_USER || ''
-  const useRunuser = euid === 0 && gwUser && gwUser !== 'root' && /^[a-z_][a-z0-9_-]{0,31}$/.test(gwUser)
+  const useRunuser = euid === 0 && gwUser && !isRootUidAccount(gwUser) && /^[a-z_][a-z0-9_-]{0,31}$/.test(gwUser)
 
   let hmode = null
   let pointer = null
@@ -655,6 +698,8 @@ export function inspectHermesHomeHost ({ instanceCfg, execFn = defaultExec, euid
     const runuserBin = (allowTestHooks() && process.env.HERMES_P2P_RUNUSER_BIN)
       ? process.env.HERMES_P2P_RUNUSER_BIN
       : '/usr/sbin/runuser'
+    const setsidBin = fs.existsSync('/usr/bin/setsid') ? '/usr/bin/setsid' : 'setsid'
+    const envBin = fs.existsSync('/usr/bin/env') ? '/usr/bin/env' : 'env'
     const script = [
       'import fs from "node:fs"; import path from "node:path";',
       'const h = process.argv[1];',
@@ -675,7 +720,13 @@ export function inspectHermesHomeHost ({ instanceCfg, execFn = defaultExec, euid
       '} catch {}',
       'console.log(JSON.stringify(out));'
     ].join(' ')
-    const r = execFn(runuserBin, ['-u', gwUser, '--', process.execPath, '--input-type=module', '-e', script, hermesHome])
+    // Always detach controlling terminal (setsid -w) and clear environment (env -i) before
+    // dropping to the untrusted gateway user (TIOCSTI / ptrace defense).
+    const r = execFn(setsidBin, [
+      '-w', runuserBin, '-u', gwUser, '--',
+      envBin, '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/tmp',
+      process.execPath, '--input-type=module', '-e', script, hermesHome
+    ])
     if (!r.error && r.status === 0) {
       try {
         const doc = JSON.parse(r.stdout.trim())
@@ -702,13 +753,14 @@ export function inspectHermesHomeHost ({ instanceCfg, execFn = defaultExec, euid
     if ((hmode & 0o022) !== 0) {
       findings.push({
         status: 'FAIL',
-        message: `HERMES_HOME (${hermesHome}) has mode ${hmode.toString(8).padStart(4, '0')} (group/world-writable; upstream ticket broker refuses it)`,
-        hint: `chmod go-w ${hermesHome}`
+        message: `HERMES_HOME (${sanitizeTerminalText(hermesHome, 160)}) has mode ${hmode.toString(8).padStart(4, '0')} (group/world-writable; upstream ticket broker refuses it)`,
+        hint: `chmod go-w ${sanitizeTerminalText(hermesHome, 160)}`
       })
     }
   }
   if (pointer) {
-    details.gateway_sock_pointer = pointer
+    const safePtr = sanitizeTerminalText(pointer, 80)
+    details.gateway_sock_pointer = safePtr
     const normHome = path.resolve(hermesHome)
     const normTarget = path.resolve(pointer)
     if (normTarget !== normHome && !normTarget.startsWith(normHome + '/')) {
@@ -717,7 +769,7 @@ export function inspectHermesHomeHost ({ instanceCfg, execFn = defaultExec, euid
         : 'verify the gateway control socket directory is readable by the gateway user (and ticketer unit does not enable PrivateTmp)'
       findings.push({
         status: 'FAIL',
-        message: `gateway.sock.path points outside HERMES_HOME (${pointer.slice(0, 80)}): control socket unreachable from ticketer`,
+        message: `gateway.sock.path points outside HERMES_HOME (${safePtr}): control socket unreachable from ticketer`,
         hint: modeHint
       })
     }
@@ -865,6 +917,7 @@ export async function runDoctor ({
   isContainer = undefined,
   env = process.env,
   existsSyncFn = fs.existsSync,
+  readdirSyncFn = fs.readdirSync,
   probeMountArtifacts = undefined,
   execFn = defaultExec,
   probeFn = defaultProbeDht,
@@ -904,6 +957,7 @@ export async function runDoctor ({
     forbiddenHomes,
     env,
     existsSyncFn,
+    readdirSyncFn,
     probeMountArtifacts
   }))
   const cfgRes = checkConfig({ bootstrapRaw, stState, stDoc, fresh })

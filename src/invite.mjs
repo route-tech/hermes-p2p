@@ -601,7 +601,7 @@ export function verifyInviteVectors (vectorsPath = DEFAULT_VECTORS_PATH) {
   }
 }
 
-// ---------- Host-shared authorization & invite file readers (matches lib/p2p.py) ----------
+// ---------- Host-shared authorization & invite file readers (state format v1) ----------
 
 function fsyncDirBestEffort (dirPath) {
   let dfd

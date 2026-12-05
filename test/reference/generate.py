@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Generate committed Python parity transcripts from lib/p2p.py @ 73701dd (D6).
+"""Regenerate committed Python parity transcripts from the pre-extraction source module (D6).
+
+Note: `test/reference/transcripts.json` is committed in-repo so `test/parity.test.mjs`
+runs standalone without any external checkout. This helper is only used when
+regenerating transcripts against a pre-extraction deployment checkout (`HERMES_REPO`).
 
 Offline, stdlib-only, touches no database or Sentry, uses only a disposable temp
 state directory, and writes deterministic golden transcripts to
 test/reference/transcripts.json.
 
 Usage:
-  HERMES_REPO=/path/to/hermes-checkout python3 test/reference/generate.py
+  HERMES_REPO=/path/to/pre-extraction-checkout python3 test/reference/generate.py
 """
 
 from __future__ import annotations

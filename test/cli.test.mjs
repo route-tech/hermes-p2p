@@ -17,10 +17,12 @@ import {
   createInvite,
   createOrReadKey,
   createStateBackup,
+  createStateBackupBuffer,
   decodeInvite,
   deriveInviteMaterial,
   ed25519PublicKey,
   encodeInvite,
+  inspectRestoreJournal,
   inspectSeed,
   isInstalledReleaseDir,
   maybeReexecAsKeyHolder,
@@ -32,6 +34,8 @@ import {
   readRedeemed,
   recoverRedeemedTempLinks,
   restoreStateBackup,
+  revokeInvite,
+  rollbackStateRestore,
   unpairDevice,
   validateTrustedAncestry
 } from '../src/state.mjs'
@@ -481,7 +485,7 @@ test('D12 backup & restore: 0600 archive, excludes invites/status, refuses unsaf
     }, null, 2) + '\n', { mode: 0o600 })
     fs.writeFileSync(path.join(srcState, 'revoked.txt'), `${devC}  # old-tablet\n`, { mode: 0o600 })
     createInvite(srcState, { label: 'ephemeral-inv', ttlSecs: 600 })
-    fs.writeFileSync(path.join(srcState, 'status.json'), JSON.stringify({ version: 1, ts: new Date().toISOString() }), { mode: 0o600 })
+    fs.writeFileSync(path.join(srcState, 'status.json'), JSON.stringify({ version: 1, ts: new Date().toISOString(), pid: 2147483640 }), { mode: 0o600 })
 
     const archive = path.join(tmp, 'backup.tar')
     const bk = createStateBackup(srcState, archive, { instanceName: 'prod' })
@@ -810,13 +814,16 @@ test('Hermes-home exclusion enforced on ALL commands and test hooks disabled in 
     pairDevice(stateInHome, dev, 'd1')
     const inv = createInvite(stateInHome, { label: 'i1', ttlSecs: 600 })
 
-    // With HERMES_HOME set: ALL mutating/capability CLI commands MUST refuse!
+    // With HERMES_HOME set: ALL state/capability CLI commands (writes AND reads: list, status, probe) MUST refuse!
     for (const cmdArgs of [
       ['--state', stateInHome, 'key'],
       ['--state', stateInHome, 'pair', 'ef'.repeat(32), 'd2'],
       ['--state', stateInHome, 'invite', '--label', 'nope'],
       ['--state', stateInHome, 'unpair', 'd1', '--wait', '0'],
       ['--state', stateInHome, 'invite-revoke', inv.id, '--wait', '0'],
+      ['--state', stateInHome, 'list'],
+      ['--state', stateInHome, 'status'],
+      ['--state', stateInHome, 'probe', '--timeout', '50'],
       ['--state', stateInHome, 'backup', path.join(tmp, 'nope.tar')]
     ]) {
       const r = runCli(cmdArgs, { HERMES_HOME: fakeHermesHome })
@@ -891,6 +898,264 @@ test('Hermes-home exclusion enforced on ALL commands and test hooks disabled in 
     })
     assert.equal(rInstalled.status, 0, rInstalled.stderr)
     assert.equal(rInstalled.stdout.trim(), 'REAL_CLI_OK', 'installed release launcher must ignore HERMES_P2P_NODE')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('journaled restore atomicity: crash at every stage fails closed across server.mjs and CLI, supports --rollback and roll-forward', () => {
+  const tmp = mkTempDir('p2p-restore-journal-')
+  try {
+    const stateA = path.join(tmp, 'state-a')
+    const stateB = path.join(tmp, 'state-b')
+    const { publicKey: pubA } = createOrReadKey(stateA)
+    const { publicKey: pubB } = createOrReadKey(stateB)
+    assert.notEqual(pubA, pubB)
+
+    const devA1 = '11'.repeat(32)
+    const devA2 = '22'.repeat(32)
+    const devB1 = '44'.repeat(32)
+    const devB2 = '55'.repeat(32)
+    pairDevice(stateA, devA1, 'a-manual')
+    fs.mkdirSync(path.join(stateA, 'redeemed'), { mode: 0o700 })
+    fs.writeFileSync(path.join(stateA, 'redeemed', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json'), JSON.stringify({
+      version: 1, id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', device_public_key: devA2, label: 'a-red', redeemed_at: 1700000100
+    }, null, 2) + '\n', { mode: 0o600 })
+
+    pairDevice(stateB, devB1, 'b-manual')
+    fs.mkdirSync(path.join(stateB, 'redeemed'), { mode: 0o700 })
+    fs.writeFileSync(path.join(stateB, 'redeemed', 'cccccccccccccccccccccccccccccccc.json'), JSON.stringify({
+      version: 1, id: 'cccccccccccccccccccccccccccccccc', device_public_key: devB2, label: 'b-red', redeemed_at: 1700000200
+    }, null, 2) + '\n', { mode: 0o600 })
+
+    const bkB = path.join(tmp, 'bk-b.tar')
+    createStateBackup(stateB, bkB, { instanceName: 'b' })
+
+    const stages = [
+      'after_journal',
+      'after_redeemed_move',
+      'after_revoked',
+      'after_allow',
+      'after_redeemed_install',
+      'before_journal_clear'
+    ]
+    const serverMjs = path.join(REPO, 'src', 'server.mjs')
+
+    for (const failStage of stages) {
+      // Inject crash (simulated ENOSPC) at failStage
+      assert.throws(() => {
+        restoreStateBackup(stateA, bkB, {
+          force: true,
+          onStage: (st) => {
+            if (st === failStage) {
+              const err = new Error(`simulated ENOSPC at ${failStage}`)
+              err.code = 'ENOSPC'
+              throw err
+            }
+          }
+        })
+      }, /simulated ENOSPC/)
+
+      // 1. Journal marker MUST exist
+      const j = inspectRestoreJournal(stateA)
+      assert.equal(j.exists, true, `journal must exist after crash at ${failStage}`)
+      assert.equal(j.valid, true)
+
+      // 2. Direct JS state readers MUST refuse to treat mixed state as valid!
+      assert.equal(inspectSeed(stateA).state, 'restore_in_progress', `inspectSeed must fail closed at ${failStage}`)
+      assert.equal(readEffectiveDevices(stateA).ok, false, `readEffectiveDevices must fail closed at ${failStage}`)
+
+      // 3. Key holder (server.mjs startup) MUST refuse to start while journal exists!
+      const rSrv = spawnSync(process.execPath, [serverMjs, '--state', stateA, '--bootstrap', '127.0.0.1:49800'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env: cleanTestEnv()
+      })
+      assert.equal(rSrv.status, 1, `server.mjs must refuse startup at ${failStage}`)
+      assert.match(rSrv.stderr, /interrupted restore|\.restore\.journal/)
+
+      // 4. Every CLI command MUST fail closed while journal exists!
+      for (const cmdArgs of [
+        ['--state', stateA, 'key'],
+        ['--state', stateA, 'list'],
+        ['--state', stateA, 'status'],
+        ['--state', stateA, 'pair', 'ee'.repeat(32), 'nope'],
+        ['--state', stateA, 'invite', '--label', 'nope'],
+        ['--state', stateA, 'backup', path.join(tmp, 'nope.tar')],
+        ['--state', stateA, 'doctor', '--no-net', '--json']
+      ]) {
+        const rCmd = runCli(cmdArgs)
+        assert.equal(rCmd.status, 1, `${cmdArgs.join(' ')} must fail closed at ${failStage} (got ${rCmd.status})`)
+      }
+
+      // 5. `restore --rollback` restores original Identity A completely and clears journal!
+      const rRb = runCli(['--state', stateA, 'restore', '--rollback', '--json'])
+      assert.equal(rRb.status, 0, `rollback failed at ${failStage}: ${rRb.stderr}`)
+      const rbDoc = JSON.parse(rRb.stdout)
+      assert.equal(rbDoc.rolled_back, true)
+      assert.equal(rbDoc.public_key, pubA)
+      assert.equal(inspectRestoreJournal(stateA).exists, false)
+      assert.equal(inspectSeed(stateA).public_key, pubA)
+      const effA = readEffectiveDevices(stateA)
+      assert.equal(effA.ok, true)
+      assert.ok(effA.keys.has(devA1) && effA.keys.has(devA2), `Identity A devices must be intact after rollback at ${failStage}`)
+      assert.ok(!effA.keys.has(devB1) && !effA.keys.has(devB2), `Identity B devices must not exist after rollback at ${failStage}`)
+    }
+
+    // 6. Roll-forward after crash at `after_redeemed_install`: re-running `restore bkB --force` completes cleanly to Identity B!
+    assert.throws(() => {
+      restoreStateBackup(stateA, bkB, {
+        force: true,
+        onStage: (st) => { if (st === 'after_redeemed_install') throw new Error('crash before seed') }
+      })
+    }, /crash before seed/)
+    assert.equal(inspectRestoreJournal(stateA).exists, true)
+
+    // 7. Root wrapper MUST NOT restart systemd unit when restore fails leaving .restore.journal!
+    const cfgDir = path.join(tmp, 'etc')
+    const stubBin = path.join(tmp, 'stub-bin')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    fs.mkdirSync(stubBin, { mode: 0o755 })
+    fs.writeFileSync(path.join(cfgDir, 'rtest.env'), `INSTANCE=rtest\nMODE=systemd\nKEYHOLDER_USER=hermes-p2p-rtest\nSTATE_DIR=${stateA}\n`, { mode: 0o644 })
+    const sysLog = path.join(tmp, 'sys-journal.log')
+    const activeFile = path.join(tmp, 'rtest-active')
+    fs.writeFileSync(activeFile, '1')
+    fs.writeFileSync(path.join(stubBin, 'systemctl'), `#!/usr/bin/env node
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(sysLog)}, JSON.stringify(args) + '\\n')
+if (args[0] === 'is-active') {
+  if (fs.existsSync(${JSON.stringify(activeFile)})) { console.log('active'); process.exit(0) }
+  console.log('inactive'); process.exit(3)
+}
+if (args[0] === 'stop') { try { fs.unlinkSync(${JSON.stringify(activeFile)}) } catch {} process.exit(0) }
+if (args[0] === 'start') { fs.writeFileSync(${JSON.stringify(activeFile)}, '1'); process.exit(0) }
+process.exit(0)
+`, { mode: 0o755 })
+    fs.chmodSync(path.join(stubBin, 'systemctl'), 0o755)
+    const failRunuser = path.join(stubBin, 'runuser')
+    fs.writeFileSync(failRunuser, '#!/bin/sh\necho "simulated mid-restore failure" >&2\nexit 1\n', { mode: 0o755 })
+    fs.chmodSync(failRunuser, 0o755)
+
+    const rNoRestart = runCli(['--instance', 'rtest', '--config-dir', cfgDir, 'restore', bkB, '--force'], {
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HERMES_P2P_TEST_FORCE_ROOT: '1',
+      HERMES_P2P_RUNUSER_BIN: failRunuser
+    })
+    assert.equal(rNoRestart.status, 1)
+    assert.match(rNoRestart.stderr, /NOT restarting/)
+    assert.ok(!fs.readFileSync(sysLog, 'utf8').includes('"start"'), 'must NEVER restart unit while .restore.journal exists')
+
+    const rFwd = runCli(['--state', stateA, 'restore', bkB, '--force', '--json'])
+    assert.equal(rFwd.status, 0, rFwd.stderr)
+    assert.equal(JSON.parse(rFwd.stdout).public_key, pubB)
+    assert.equal(inspectRestoreJournal(stateA).exists, false)
+    const effB = readEffectiveDevices(stateA)
+    assert.equal(effB.ok, true)
+    assert.ok(effB.keys.has(devB1) && effB.keys.has(devB2))
+    assert.ok(!effB.keys.has(devA1) && !effB.keys.has(devA2))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('quiescence fails closed: stale-timestamp live sidecar, missing-status running sidecar, corrupt status, unknown systemctl state, root backup symlink escape, and invite-revoke nlink>=3', () => {
+  const tmp = mkTempDir('p2p-quiesce-edge-')
+  try {
+    const stateDir = path.join(tmp, 'state')
+    const { publicKey } = createOrReadKey(stateDir)
+    const dev1 = '11'.repeat(32)
+    pairDevice(stateDir, dev1, 'd1')
+
+    // 1. Fake /proc with a LIVE process (parent PID is guaranteed alive) running `server.mjs --state <stateDir>`
+    const livePid = process.ppid > 1 ? process.ppid : process.pid
+    const fakeProc = path.join(tmp, 'proc')
+    fs.mkdirSync(path.join(fakeProc, String(livePid)), { recursive: true })
+    fs.writeFileSync(
+      path.join(fakeProc, String(livePid), 'cmdline'),
+      `/usr/local/bin/node\0/opt/hermes-p2p/src/server.mjs\0--state\0${stateDir}\0`
+    )
+
+    // 1a. Live sidecar with STALE timestamp (2 hours old!) MUST STILL BLOCK backup!
+    fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify({
+      version: 1,
+      ts: new Date(Date.now() - 7200 * 1000).toISOString(),
+      pid: livePid
+    }), { mode: 0o600 })
+    assert.throws(
+      () => createStateBackupBuffer(stateDir, { procRoot: fakeProc }),
+      /still running|currently running/
+    )
+
+    // 1b. Live sidecar with MISSING status.json MUST STILL BLOCK backup via /proc scan!
+    fs.unlinkSync(path.join(stateDir, 'status.json'))
+    assert.throws(
+      () => createStateBackupBuffer(stateDir, { procRoot: fakeProc }),
+      /currently running/
+    )
+
+    // 1c. Corrupt or missing-pid status.json MUST FAIL CLOSED!
+    const emptyProc = path.join(tmp, 'empty-proc')
+    fs.mkdirSync(emptyProc, { recursive: true })
+    fs.writeFileSync(path.join(stateDir, 'status.json'), '{not-valid-json', { mode: 0o600 })
+    assert.throws(
+      () => createStateBackupBuffer(stateDir, { procRoot: emptyProc }),
+      /status\.json is invalid/
+    )
+    fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify({ version: 1, ts: new Date().toISOString() }), { mode: 0o600 })
+    assert.throws(
+      () => createStateBackupBuffer(stateDir, { procRoot: emptyProc }),
+      /missing a valid pid/
+    )
+    fs.unlinkSync(path.join(stateDir, 'status.json'))
+
+    // 2. Root wrapper systemctl is-active returning unknown/error MUST FAIL CLOSED (never treat as inactive!)
+    const cfgDir = path.join(tmp, 'etc')
+    const stubBin = path.join(tmp, 'stub-bin')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    fs.mkdirSync(stubBin, { mode: 0o755 })
+    fs.writeFileSync(path.join(cfgDir, 'prod.env'), `INSTANCE=prod\nMODE=systemd\nKEYHOLDER_USER=hermes-p2p-prod\nSTATE_DIR=${stateDir}\n`, { mode: 0o644 })
+    fs.writeFileSync(path.join(stubBin, 'systemctl'), '#!/bin/sh\necho unknown\nexit 1\n', { mode: 0o755 })
+    fs.chmodSync(path.join(stubBin, 'systemctl'), 0o755)
+    const stubRunuser = path.join(stubBin, 'runuser')
+    fs.writeFileSync(stubRunuser, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    fs.chmodSync(stubRunuser, 0o755)
+
+    const rUnknownSys = runCli(['--instance', 'prod', '--config-dir', cfgDir, 'backup', path.join(tmp, 'out.tar')], {
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HERMES_P2P_TEST_FORCE_ROOT: '1',
+      HERMES_P2P_RUNUSER_BIN: stubRunuser
+    })
+    assert.equal(rUnknownSys.status, 1, 'unknown systemctl is-active state must fail closed')
+    assert.match(rUnknownSys.stderr, /cannot verify .* is stopped/)
+
+    // 3. Symlinked parent directory pointing into stateDir/redeemed MUST be refused on backup!
+    const redDir = path.join(stateDir, 'redeemed')
+    fs.mkdirSync(redDir, { mode: 0o700 })
+    const evilLink = path.join(tmp, 'link-to-redeemed')
+    fs.symlinkSync(redDir, evilLink)
+    assert.throws(
+      () => createStateBackup(stateDir, path.join(evilLink, 'drop.tar'), { procRoot: emptyProc }),
+      err => err instanceof SafeFsError && (err.code === 'SYMLINK' || err.code === 'NOT_DIR' || err.code === 'UNSAFE_PATH')
+    )
+    assert.deepEqual(fs.readdirSync(redDir), [])
+
+    // 4. invite-revoke MUST still revoke redeemed/<id>.json even when nlink >= 3!
+    const invId = '99999999999999999999999999999999'
+    const devRed = '77'.repeat(32)
+    const redPath = path.join(redDir, `${invId}.json`)
+    fs.writeFileSync(redPath, JSON.stringify({
+      version: 1, id: invId, device_public_key: devRed, label: 'nlink3-dev', redeemed_at: 1700000500
+    }, null, 2) + '\n', { mode: 0o600 })
+    fs.linkSync(redPath, path.join(tmp, 'ext-hardlink-1'))
+    fs.linkSync(redPath, path.join(tmp, 'ext-hardlink-2'))
+    assert.equal(fs.lstatSync(redPath).nlink, 3)
+
+    const revRes = revokeInvite(stateDir, invId, { waitSecs: 0 })
+    assert.equal(revRes.was_redeemed, true)
+    assert.equal(revRes.device_key, devRed)
+    assert.ok(fs.readFileSync(path.join(stateDir, 'revoked.txt'), 'utf8').includes(devRed))
+    assert.equal(inspectSeed(stateDir).public_key, publicKey)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

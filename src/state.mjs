@@ -117,7 +117,7 @@ export function ed25519PublicKey (seedBuf) {
   }
 }
 
-// ---------- Strict text, JSON, bootstrap, TTL & invite codec (parity with lib/p2p.py) ----------
+// ---------- Strict text, JSON, bootstrap, TTL & invite codec (state format v1) ----------
 
 export function decodeUtf8StrictNoBom (buf) {
   return UTF8_STRICT.decode(buf)
@@ -671,7 +671,7 @@ export function allowTestHooks ({ euid = currentUid(), baseDir = STATE_REPO } = 
   return true
 }
 
-function isRootUidAccount (username) {
+export function isRootUidAccount (username) {
   if (username === 'root') return true
   try {
     const passwd = fs.readFileSync('/etc/passwd', 'utf8')
@@ -833,7 +833,16 @@ export function isPathInsideDir (childPath, parentDir) {
   const rel = path.relative(normParent, normChild)
   if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return true
   try {
-    const rChild = fs.realpathSync(normChild)
+    let rChild
+    try {
+      rChild = fs.realpathSync(normChild)
+    } catch (e) {
+      if (e.code === 'ENOENT') {
+        rChild = path.join(fs.realpathSync(path.dirname(normChild)), path.basename(normChild))
+      } else {
+        throw e
+      }
+    }
     const rParent = fs.realpathSync(normParent)
     if (rChild === rParent) return true
     const rRel = path.relative(rParent, rChild)
@@ -1125,7 +1134,60 @@ export function withAllowLock (stateDir, fn, opts = {}) {
 
 // ---------- Seed inspection & creation (O_EXCL, never regenerates) ----------
 
-export function inspectSeed (stateDir, { expectedUid = currentUid() } = {}) {
+export const RESTORE_JOURNAL_NAME = '.restore.journal'
+const RECOVERY_DIR_BASENAME_RE = /^\.recovery\.[A-Za-z0-9._-]+$/
+
+export function inspectRestoreJournal (stateDir, { expectedUid = currentUid() } = {}) {
+  const abs = path.resolve(stateDir)
+  const journalPath = path.join(abs, RESTORE_JOURNAL_NAME)
+  let st
+  try {
+    st = fs.lstatSync(journalPath)
+  } catch (e) {
+    if (e.code === 'ENOENT') return { exists: false, valid: false, path: journalPath, journal: null, error: null }
+    return { exists: true, valid: false, path: journalPath, journal: null, error: `cannot inspect ${RESTORE_JOURNAL_NAME}: ${e.code || e.message}` }
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} is not a regular file` }
+  }
+  try {
+    const { stat, data } = openRegularReadSafe(journalPath, { label: RESTORE_JOURNAL_NAME, expectedUid, maxBytes: 16384, maxNlink: 1 })
+    if ((stat.mode & 0o077) !== 0) {
+      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} has unsafe mode ${(stat.mode & 0o777).toString(8).padStart(4, '0')}` }
+    }
+    const doc = JSON.parse(decodeUtf8StrictNoBom(data))
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.version !== 1 || doc.op !== 'restore') {
+      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} is corrupt or unsupported` }
+    }
+    if (doc.recovery_dir !== null && (typeof doc.recovery_dir !== 'string' || !RECOVERY_DIR_BASENAME_RE.test(doc.recovery_dir))) {
+      return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} has invalid recovery_dir` }
+    }
+    return { exists: true, valid: true, path: journalPath, journal: doc, error: null }
+  } catch (e) {
+    return { exists: true, valid: false, path: journalPath, journal: null, error: `${RESTORE_JOURNAL_NAME} unreadable: ${e.message}` }
+  }
+}
+
+export function assertNoRestoreJournal (stateDir) {
+  const abs = path.resolve(stateDir)
+  const journalPath = path.join(abs, RESTORE_JOURNAL_NAME)
+  let exists = false
+  try {
+    fs.lstatSync(journalPath)
+    exists = true
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return
+    throw new SafeFsError(`cannot inspect restore journal ${journalPath}: ${e.code || e.message}`, 'RESTORE_IN_PROGRESS')
+  }
+  if (exists) {
+    throw new SafeFsError(
+      `interrupted restore in progress (${journalPath} exists); complete with \`hermes-p2p restore <archive.tar> --force\` or roll back with \`hermes-p2p restore --rollback\``,
+      'RESTORE_IN_PROGRESS'
+    )
+  }
+}
+
+export function inspectSeed (stateDir, { expectedUid = currentUid(), allowDuringRestore = false } = {}) {
   const out = {
     state: 'missing',
     dir_mode: null,
@@ -1166,6 +1228,15 @@ export function inspectSeed (stateDir, { expectedUid = currentUid() } = {}) {
 
   const dirSt = fs.lstatSync(abs)
   out.dir_mode = dirSt.mode & 0o777
+
+  if (!allowDuringRestore) {
+    const j = inspectRestoreJournal(abs, { expectedUid })
+    if (j.exists) {
+      out.state = 'restore_in_progress'
+      out.error = `interrupted restore in progress (${j.path} exists); run \`hermes-p2p restore --rollback\` or re-run \`hermes-p2p restore <archive.tar> --force\``
+      return out
+    }
+  }
 
   const seedPath = path.join(abs, 'server.seed')
   let res
@@ -1228,6 +1299,7 @@ export function inspectSeed (stateDir, { expectedUid = currentUid() } = {}) {
 
 export function createOrReadKey (stateDir, { expectedUid = currentUid(), forbiddenHomes = [] } = {}) {
   const abs = ensureStateDir(stateDir, { expectedUid, forbiddenHomes })
+  assertNoRestoreJournal(abs)
   const seedPath = path.join(abs, 'server.seed')
   let created = false
 
@@ -1280,7 +1352,7 @@ export function createOrReadKey (stateDir, { expectedUid = currentUid(), forbidd
   return { publicKey: info.public_key, created }
 }
 
-// ---------- Allowlist, revoked.txt, redeemed/, invites/ readers (parity with lib/p2p.py) ----------
+// ---------- Allowlist, revoked.txt, redeemed/, invites/ readers (state format v1) ----------
 
 export function parseAllowlistBytes (rawBuf) {
   const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex')
@@ -1798,10 +1870,26 @@ export function readInvites (stateDir, { redeemedIds = null, now = null, expecte
   }
 }
 
-export function readEffectiveDevices (stateDir, { serverPk = null, expectedUid = currentUid(), redeemedMaxNlink = 2 } = {}) {
+export function readEffectiveDevices (stateDir, { serverPk = null, expectedUid = currentUid(), redeemedMaxNlink = 2, allowDuringRestore = false } = {}) {
   const al = readAllowlist(stateDir, { expectedUid })
   const red = readRedeemed(stateDir, { serverPk, expectedUid, maxNlink: redeemedMaxNlink })
   const rev = readRevoked(stateDir, { expectedUid })
+
+  if (!allowDuringRestore) {
+    const j = inspectRestoreJournal(stateDir, { expectedUid })
+    if (j.exists) {
+      const msg = `interrupted restore in progress (${j.path} exists); run \`hermes-p2p restore --rollback\` or re-run \`hermes-p2p restore <archive.tar> --force\``
+      return {
+        ok: false,
+        entries: [],
+        keys: new Set(),
+        allow: al,
+        redeemed: red,
+        revoked: rev,
+        errors: [msg]
+      }
+    }
+  }
 
   let hasSeed = false
   try {
@@ -1997,6 +2085,7 @@ export function pairDevice (stateDir, pubkey, label = '', { expectedUid = curren
   const lbl = validateLabel(label || '')
 
   const abs = ensureStateDir(stateDir, { expectedUid, forbiddenHomes })
+  assertNoRestoreJournal(abs)
   const seedInfo = inspectSeed(abs, { expectedUid })
   if (seedInfo.public_key && key === seedInfo.public_key) {
     throw new UsageError('refusing to pair the server\'s own public key')
@@ -2120,6 +2209,7 @@ export function unpairDevice (stateDir, target, { waitSecs = 5.0, expectedUid = 
     }
     throw e
   }
+  assertNoRestoreJournal(abs)
 
   let ast = null
   let rst = null
@@ -2235,6 +2325,7 @@ export function createInvite (stateDir, {
     if (e.code === 'ENOENT') throw new Error('no server.seed exists — run `hermes-p2p key` first')
     throw e
   }
+  assertNoRestoreJournal(abs)
 
   const seedInfo = inspectSeed(abs, { expectedUid })
   if (seedInfo.state === 'dir_missing' || seedInfo.state === 'missing') {
@@ -2399,6 +2490,7 @@ export function revokeInvite (stateDir, inviteId, { waitSecs = 5.0, expectedUid 
     if (e.code === 'ENOENT') throw new Error(`no invite found with id ${JSON.stringify(invId)}`)
     throw e
   }
+  assertNoRestoreJournal(abs)
 
   let deletedInvite = false
   let deletedAt = null
@@ -2453,7 +2545,12 @@ export function revokeInvite (stateDir, inviteId, { waitSecs = 5.0, expectedUid 
   }
 
   if (redExists) {
-    const red = readRedeemed(abs, { serverPk: seedInfo.public_key, expectedUid, recover: true })
+    let red = readRedeemed(abs, { serverPk: seedInfo.public_key, expectedUid, recover: true })
+    // Mirror unpairDevice fallback: if redeemed/ failed ONLY due to nlink >= 3 (which server.mjs still authorizes),
+    // relax maxNlink so operators can still revoke the redeemed device key.
+    if (!red.ok && red.error_code === 'HARDLINK') {
+      red = readRedeemed(abs, { serverPk: seedInfo.public_key, expectedUid, recover: true, maxNlink: Number.POSITIVE_INFINITY })
+    }
     if (!red.ok) throw new Error(`redeemed/ is unusable (${red.error})`)
     const rec = red.records[invId]
     if (!rec) throw new Error(`redeemed/${invId}.json could not be loaded`)
@@ -2656,30 +2753,139 @@ function copyRegularFileSafe (srcPath, dstDir, dstName, { expectedUid = currentU
   }
 }
 
-function assertSidecarNotRunning (abs, { expectedUid = currentUid() } = {}) {
-  const { state, doc } = readStatusJson(abs, { expectedUid })
-  if (state !== 'ok' || !doc || !Number.isInteger(doc.pid) || doc.pid <= 1 || doc.pid === process.pid) return
-  const ts = parseIsoTs(doc.ts)
-  if (ts === null || ((Date.now() / 1000) - ts) > STATUS_FRESH_SECS) return
+function resolveRealOrLexical (p) {
   try {
-    process.kill(doc.pid, 0)
+    return fs.realpathSync(p)
   } catch {
-    return
+    return path.resolve(p)
   }
-  try {
-    const cmdline = fs.readFileSync(`/proc/${doc.pid}/cmdline`, 'utf8')
-    if (!cmdline.includes('server.mjs')) return
-  } catch {
-    return
-  }
-  throw new Error(`key-holder sidecar (pid ${doc.pid}) appears to be running; stop it before backup/restore (or run via sudo/host shim to quiesce)`)
 }
 
-export function createStateBackupBuffer (stateDir, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true } = {}) {
+function scanProcForRunningSidecar (abs, procRoot) {
+  let entries
+  try {
+    entries = fs.readdirSync(procRoot)
+  } catch {
+    return
+  }
+  const realAbs = resolveRealOrLexical(abs)
+  for (const name of entries) {
+    if (!/^[0-9]+$/.test(name)) continue
+    const pid = Number(name)
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue
+    let cmdRaw
+    try {
+      cmdRaw = fs.readFileSync(path.join(procRoot, name, 'cmdline'), 'utf8')
+    } catch {
+      continue
+    }
+    if (!cmdRaw.includes('server.mjs')) continue
+    const argv = cmdRaw.split('\0').filter(Boolean)
+    let targetState = null
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === '--state' && i + 1 < argv.length) {
+        targetState = argv[i + 1]
+        break
+      }
+      if (argv[i].startsWith('--state=')) {
+        targetState = argv[i].slice('--state='.length)
+        break
+      }
+    }
+    if (!targetState) {
+      try {
+        const envRaw = fs.readFileSync(path.join(procRoot, name, 'environ'), 'utf8')
+        for (const kv of envRaw.split('\0')) {
+          if (kv.startsWith('HERMES_P2P_STATE=')) {
+            targetState = kv.slice('HERMES_P2P_STATE='.length)
+            break
+          }
+        }
+      } catch {}
+    }
+    if (targetState) {
+      const normTarget = resolveRealOrLexical(targetState)
+      if (normTarget === realAbs || path.resolve(targetState) === abs) {
+        throw new Error(`key-holder sidecar (pid ${pid}) is currently running against ${abs}; stop it before backup/restore (or run via sudo/host shim to quiesce)`)
+      }
+    }
+  }
+}
+
+export function assertSidecarNotRunning (abs, { expectedUid = currentUid(), procRoot = '/proc' } = {}) {
+  const { state, doc } = readStatusJson(abs, { expectedUid })
+  if (state !== 'missing') {
+    if (state !== 'ok' || !doc) {
+      throw new Error(`cannot verify key-holder sidecar is stopped: status.json is ${state}; stop the sidecar and inspect ${path.join(abs, 'status.json')}`)
+    }
+    if (!Number.isInteger(doc.pid) || doc.pid <= 1) {
+      throw new Error('cannot verify key-holder sidecar is stopped: status.json is missing a valid pid')
+    }
+    if (doc.pid !== process.pid) {
+      let pidAlive = false
+      let epermAlive = false
+      try {
+        process.kill(doc.pid, 0)
+        pidAlive = true
+      } catch (e) {
+        if (e.code === 'EPERM') {
+          pidAlive = true
+          epermAlive = true
+        } else if (e.code !== 'ESRCH') {
+          throw new Error(`cannot verify whether key-holder pid ${doc.pid} is stopped (${e.code || e.message})`)
+        }
+      }
+      if (pidAlive) {
+        let cmdline = null
+        try {
+          cmdline = fs.readFileSync(path.join(procRoot, String(doc.pid), 'cmdline'), 'utf8')
+        } catch (e) {
+          if (e.code === 'ENOENT') {
+            // Process may have just exited; re-verify with kill(0) before accepting.
+            try {
+              process.kill(doc.pid, 0)
+              throw new Error(`cannot verify whether live pid ${doc.pid} is the key-holder sidecar (${procRoot}/${doc.pid}/cmdline missing)`)
+            } catch (e2) {
+              if (e2.code !== 'ESRCH') throw e2
+              pidAlive = false
+            }
+          } else {
+            throw new Error(`cannot verify whether live pid ${doc.pid} is the key-holder sidecar (${e.code || e.message}; eperm=${epermAlive})`)
+          }
+        }
+        if (pidAlive) {
+          if (!cmdline || cmdline.includes('server.mjs')) {
+            throw new Error(`key-holder sidecar (pid ${doc.pid}) is still running; stop it before backup/restore (or run via sudo/host shim to quiesce)`)
+          }
+        }
+      }
+    }
+  }
+  scanProcForRunningSidecar(abs, procRoot)
+}
+
+function cleanupStaleBackupTemps (abs) {
+  try {
+    for (const name of fs.readdirSync(abs)) {
+      if (!name.startsWith('.tmp.backup.')) continue
+      const p = path.join(abs, name)
+      try {
+        const st = fs.lstatSync(p)
+        if (!st.isSymbolicLink() && st.isDirectory()) {
+          fs.rmSync(p, { recursive: true, force: true })
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+export function createStateBackupBuffer (stateDir, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true, procRoot = '/proc' } = {}) {
   const { abs } = validateExistingStateDir(stateDir, { expectedUid, requireMode0700: true, forbiddenHomes })
 
   return withAllowLock(abs, () => {
-    if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid })
+    assertNoRestoreJournal(abs)
+    if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid, procRoot })
+    cleanupStaleBackupTemps(abs)
 
     const seed = inspectSeed(abs, { expectedUid })
     if (seed.state !== 'ok') throw new Error(`cannot backup state: ${seed.error}`)
@@ -2727,11 +2933,19 @@ export function createStateBackupBuffer (stateDir, { expectedUid = currentUid(),
       const r = spawnSync(tarBin, ['--owner=0', '--group=0', '--numeric-owner', '-cf', '-', '-C', stageDir, ...files], {
         maxBuffer: MAX_BACKUP_ARCHIVE_BYTES
       })
-      if (r.error) throw new Error(`tar failed: ${r.error.message}`)
-      if (r.status !== 0) throw new Error(`tar create failed (exit ${r.status}): ${Buffer.from(r.stderr || '').toString('utf8').trim()}`)
+      if (r.error) {
+        if (Buffer.isBuffer(r.stdout)) r.stdout.fill(0)
+        throw new Error(`tar failed: ${r.error.message}`)
+      }
+      if (r.status !== 0) {
+        if (Buffer.isBuffer(r.stdout)) r.stdout.fill(0)
+        throw new Error(`tar create failed (exit ${r.status}): ${Buffer.from(r.stderr || '').toString('utf8').trim()}`)
+      }
 
+      // Return the stdout Buffer directly without creating an extra unzeroed heap copy of server.seed.
+      const tarBuffer = Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.from(r.stdout || '')
       return {
-        tarBuffer: Buffer.from(r.stdout),
+        tarBuffer,
         public_key: seed.public_key,
         files,
         classification: 'OWNER-EQUIVALENT-SECRET'
@@ -2742,12 +2956,9 @@ export function createStateBackupBuffer (stateDir, { expectedUid = currentUid(),
   }, { expectedUid, forbiddenHomes, ...lockOpts })
 }
 
-export function writeArchiveFileSafe (outputFile, tarBuffer, { stateDir = null, ownerUid = null, ownerGid = null } = {}) {
+export function validateBackupOutputPath (outputFile, { stateDir = null, ownerUid = null } = {}) {
   const outAbs = path.resolve(outputFile)
   if (!outAbs || outAbs.includes('\0')) throw new UsageError('invalid backup output path')
-  if (stateDir && isPathInsideDir(outAbs, path.resolve(stateDir))) {
-    throw new SafeFsError(`refusing to write backup archive inside state directory (${outAbs})`, 'UNSAFE_PATH')
-  }
   const outDir = path.dirname(outAbs)
   let dirSt
   try {
@@ -2757,6 +2968,22 @@ export function writeArchiveFileSafe (outputFile, tarBuffer, { stateDir = null, 
   }
   if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
     throw new SafeFsError('backup output directory must be a real directory', 'NOT_DIR')
+  }
+  // Verify trusted ancestry of output directory (no symlinks, no group/world-writable non-sticky ancestors).
+  const expectedDirUid = ownerUid !== null ? ownerUid : currentUid()
+  validateTrustedAncestry(outDir, { expectedUid: expectedDirUid })
+  const realOutDir = fs.realpathSync(outDir)
+  const realOutAbs = path.join(realOutDir, path.basename(outAbs))
+  if (stateDir) {
+    const stateAbs = path.resolve(stateDir)
+    const realStateDir = resolveRealOrLexical(stateAbs)
+    if (
+      isPathInsideDir(outAbs, stateAbs) ||
+      isPathInsideDir(realOutAbs, stateAbs) ||
+      isPathInsideDir(realOutAbs, realStateDir)
+    ) {
+      throw new SafeFsError(`refusing to write backup archive inside state directory (${outAbs})`, 'UNSAFE_PATH')
+    }
   }
   try {
     const existingSt = fs.lstatSync(outAbs)
@@ -2769,6 +2996,11 @@ export function writeArchiveFileSafe (outputFile, tarBuffer, { stateDir = null, 
   } catch (e) {
     if (e.code !== 'ENOENT') throw e
   }
+  return { outAbs, outDir: realOutDir }
+}
+
+export function writeArchiveFileSafe (outputFile, tarBuffer, { stateDir = null, ownerUid = null, ownerGid = null } = {}) {
+  const { outAbs, outDir } = validateBackupOutputPath(outputFile, { stateDir, ownerUid })
 
   const tmpArchive = path.join(outDir, `.hermes-p2p-backup.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`)
   const fd = fs.openSync(tmpArchive, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -2801,14 +3033,10 @@ export function writeArchiveFileSafe (outputFile, tarBuffer, { stateDir = null, 
   }
 }
 
-export function createStateBackup (stateDir, outputFile, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true } = {}) {
-  const outAbs = path.resolve(outputFile)
-  if (!outAbs || outAbs.includes('\0')) throw new UsageError('invalid backup output path')
+export function createStateBackup (stateDir, outputFile, { expectedUid = currentUid(), instanceName = 'default', forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, checkNotRunning = true, procRoot = '/proc' } = {}) {
   const stateAbs = path.resolve(stateDir)
-  if (isPathInsideDir(outAbs, stateAbs)) {
-    throw new SafeFsError(`refusing to write backup archive inside state directory (${outAbs})`, 'UNSAFE_PATH')
-  }
-  const bk = createStateBackupBuffer(stateDir, { expectedUid, instanceName, forbiddenHomes, tarBin, lockOpts, checkNotRunning })
+  const { outAbs } = validateBackupOutputPath(outputFile, { stateDir: stateAbs })
+  const bk = createStateBackupBuffer(stateDir, { expectedUid, instanceName, forbiddenHomes, tarBin, lockOpts, checkNotRunning, procRoot })
   try {
     writeArchiveFileSafe(outAbs, bk.tarBuffer, { stateDir: stateAbs })
     return {
@@ -2859,7 +3087,23 @@ function validateDestinationStateBeforeRestore (abs, { expectedUid }) {
   }
 }
 
-export function restoreStateBackup (stateDir, archiveSource, { force = false, expectedUid = currentUid(), forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, fromBuffer = false, checkNotRunning = true } = {}) {
+function writeRestoreJournalLocked (abs, journalObj, { expectedUid }) {
+  const buf = Buffer.from(JSON.stringify(journalObj, null, 2) + '\n', 'utf8')
+  atomicWriteFileSafe(abs, RESTORE_JOURNAL_NAME, buf, { expectedUid, mode: 0o600, prefix: '.restore.journal.tmp.' })
+  fsyncDirBestEffort(abs)
+}
+
+function clearRestoreJournalLocked (abs) {
+  const jp = path.join(abs, RESTORE_JOURNAL_NAME)
+  try {
+    fs.unlinkSync(jp)
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e
+  }
+  fsyncDirBestEffort(abs)
+}
+
+export function restoreStateBackup (stateDir, archiveSource, { force = false, expectedUid = currentUid(), forbiddenHomes = [], tarBin = 'tar', lockOpts = {}, fromBuffer = false, checkNotRunning = true, procRoot = '/proc', onStage = null } = {}) {
   const abs = ensureStateDir(stateDir, { expectedUid, forbiddenHomes })
 
   // Stage inside stateDir (0700 owned by key holder) so restore works on VPS (parent root 0711)
@@ -2944,7 +3188,7 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
     }
 
     // Validate full staged state BEFORE acquiring lock or modifying destination!
-    const stagedSeed = inspectSeed(extractDir, { expectedUid })
+    const stagedSeed = inspectSeed(extractDir, { expectedUid, allowDuringRestore: true })
     if (stagedSeed.state !== 'ok') {
       throw new Error(`archive contains invalid server.seed: ${stagedSeed.error}`)
     }
@@ -2962,11 +3206,16 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
     }
 
     return withAllowLock(abs, () => {
-      if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid })
+      if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid, procRoot })
 
       // Validate ALL destination paths (no symlinks, no wrong owners, no non-regular entries)
       // BEFORE touching anything or creating recovery copies!
       validateDestinationStateBeforeRestore(abs, { expectedUid })
+
+      const existingJournal = inspectRestoreJournal(abs, { expectedUid })
+      if (existingJournal.exists && !existingJournal.valid) {
+        throw new SafeFsError(`cannot proceed with corrupt restore journal: ${existingJournal.error}`, 'RESTORE_IN_PROGRESS')
+      }
 
       // Always validate current revoked.txt — a corrupt current revoked.txt MUST FAIL restore
       // and NEVER be silently treated as empty (even when server.seed is absent)!
@@ -2974,22 +3223,46 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
       if (!curRev.ok) {
         throw new Error(`refusing restore: current revoked.txt is ${curRev.state} (${curRev.error})`)
       }
-      const existingRevKeys = curRev.keys
+      const existingRevKeys = new Set(curRev.keys)
 
       const curSeedPath = path.join(abs, 'server.seed')
       const hasExistingSeed = (() => {
         try { fs.lstatSync(curSeedPath); return true } catch { return false }
       })()
-      if (hasExistingSeed && !force) {
-        throw new Error('server.seed already exists in state directory; re-run with --force to replace (existing state will be saved as a recovery copy)')
+
+      // When rolling forward over an existing journal, preserve the original recovery_dir and pre-restore identity!
+      let recoveryDir = null
+      let recoveryBasename = null
+      let existingPubKey = null
+      let hadPriorSeed = hasExistingSeed
+
+      if (existingJournal.exists && existingJournal.valid) {
+        const jdoc = existingJournal.journal
+        if (jdoc.previous_public_key && !force) {
+          throw new Error('interrupted restore journal exists for a prior identity; re-run with --force to roll forward or run `hermes-p2p restore --rollback`')
+        }
+        existingPubKey = jdoc.previous_public_key || null
+        hadPriorSeed = Boolean(existingPubKey)
+        if (jdoc.recovery_dir) {
+          recoveryBasename = jdoc.recovery_dir
+          recoveryDir = path.join(abs, recoveryBasename)
+          // Merge any revocations from the original pre-restore recovery snapshot if rolling forward same-identity
+          const recRev = readRevoked(recoveryDir, { expectedUid })
+          if (recRev.ok) {
+            for (const k of recRev.keys) existingRevKeys.add(k)
+          }
+        }
+      } else {
+        if (hasExistingSeed && !force) {
+          throw new Error('server.seed already exists in state directory; re-run with --force to replace (existing state will be saved as a recovery copy)')
+        }
+        if (hasExistingSeed) {
+          const curSeedInfo = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
+          existingPubKey = curSeedInfo.public_key
+        }
       }
 
-      let existingPubKey = null
-      if (hasExistingSeed) {
-        const curSeedInfo = inspectSeed(abs, { expectedUid })
-        existingPubKey = curSeedInfo.public_key
-      }
-      const sameIdentity = Boolean(hasExistingSeed && existingPubKey && existingPubKey === stagedSeed.public_key)
+      const sameIdentity = Boolean(hadPriorSeed && existingPubKey && existingPubKey === stagedSeed.public_key)
 
       // Check whether any existing auth state is present so we preserve a recovery copy inside stateDir.
       const hasExistingAuth = hasExistingSeed ||
@@ -2997,18 +3270,18 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
         curRev.state === 'ok' ||
         fs.existsSync(path.join(abs, 'redeemed'))
 
-      if (sameIdentity) {
+      if (!existingJournal.exists && sameIdentity) {
         const curRed = readRedeemed(abs, { serverPk: existingPubKey, expectedUid, recover: true })
         if (!curRed.ok) {
           throw new Error(`refusing same-identity restore: current redeemed/ is ${curRed.state} (${curRed.error})`)
         }
       }
 
-      let recoveryDir = null
-      if (hasExistingAuth) {
+      if (!existingJournal.exists && hasExistingAuth) {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-')
         const rand = crypto.randomBytes(3).toString('hex')
-        recoveryDir = path.join(abs, `.recovery.${stamp}.${rand}`)
+        recoveryBasename = `.recovery.${stamp}.${rand}`
+        recoveryDir = path.join(abs, recoveryBasename)
         fs.mkdirSync(recoveryDir, { mode: 0o700 })
         fs.chmodSync(recoveryDir, 0o700)
         for (const [item, maxB, zero] of [
@@ -3039,6 +3312,19 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
         fsyncDirBestEffort(recoveryDir)
         fsyncDirBestEffort(abs)
       }
+
+      // Journaled restore: write & fsync .restore.journal BEFORE ANY live-state mutation!
+      // While .restore.journal exists, server.mjs refuses startup and every CLI state command fails closed.
+      writeRestoreJournalLocked(abs, {
+        version: 1,
+        op: 'restore',
+        started_at: new Date().toISOString(),
+        same_identity: sameIdentity,
+        target_public_key: stagedSeed.public_key,
+        previous_public_key: existingPubKey,
+        recovery_dir: recoveryBasename
+      }, { expectedUid })
+      if (onStage) onStage('after_journal')
 
       // Remove stale status.json and pending invites from previous state (never backed up).
       try {
@@ -3084,8 +3370,10 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
           } else if (existingRevKeys.size > 0) {
             finalRevCount = existingRevKeys.size
           }
+          if (onStage) onStage('after_revoked')
 
           atomicWriteFileSafe(abs, 'allow.txt', allowData, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
+          if (onStage) onStage('after_allow')
 
           // Install archive redeemed/ records (using .tmp.red. prefix so crash leftovers are never
           // mistaken for corrupt records!) while preserving same-identity redemptions.
@@ -3103,6 +3391,7 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
               atomicWriteFileSafe(targetRed, rf, rdata, { expectedUid, mode: 0o600, prefix: '.tmp.red.', maxExistingNlink: 2 })
             }
           }
+          if (onStage) onStage('after_redeemed_install')
           const postRed = readRedeemed(abs, { serverPk: stagedSeed.public_key, expectedUid })
           if (postRed.ok) finalRedeemedCount = postRed.entries.length
 
@@ -3122,6 +3411,7 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
               fs.renameSync(targetRed, oldRedMoved)
               fsyncDirBestEffort(abs)
             }
+            if (onStage) onStage('after_redeemed_move')
 
             // 2. Stage the new redeemed/ directory completely before swapping it in.
             if (stagedRed.state === 'ok' && stagedRed.entries.length > 0) {
@@ -3136,7 +3426,7 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
             }
 
             // 3. Replace revoked.txt cleanly (or preserve existing revocations only if there was NO prior identity seed).
-            const preserveSeedlessRev = !hasExistingSeed && existingRevKeys.size > 0
+            const preserveSeedlessRev = !hadPriorSeed && existingRevKeys.size > 0
             if (stagedRev.state === 'ok') {
               let revBuf
               if (preserveSeedlessRev) {
@@ -3168,14 +3458,19 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
               }
               finalRevCount = 0
             }
+            if (onStage) onStage('after_revoked')
 
             // 4. Install new allow.txt, swap new redeemed/ atomically, then install new server.seed.
             atomicWriteFileSafe(abs, 'allow.txt', allowData, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
+            if (onStage) onStage('after_allow')
+
             if (newRedStaged) {
               fs.renameSync(newRedStaged, targetRed)
               newRedStaged = null
               fsyncDirBestEffort(abs)
             }
+            if (onStage) onStage('after_redeemed_install')
+
             atomicWriteFileSafe(abs, 'server.seed', seedData, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
           } finally {
             if (oldRedMoved) { try { fs.rmSync(oldRedMoved, { recursive: true, force: true }) } catch {} }
@@ -3185,6 +3480,21 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
       } finally {
         seedData.fill(0)
       }
+
+      // Verify post-restore identity & authorization consistency BEFORE clearing .restore.journal!
+      const postSeed = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
+      if (postSeed.state !== 'ok' || postSeed.public_key !== stagedSeed.public_key) {
+        throw new Error(`post-restore verification failed: server.seed inconsistent (${postSeed.error || postSeed.state})`)
+      }
+      const postEff = readEffectiveDevices(abs, { serverPk: postSeed.public_key, expectedUid, allowDuringRestore: true })
+      if (!postEff.ok) {
+        throw new Error(`post-restore verification failed: ${postEff.errors.join('; ')}`)
+      }
+      fsyncDirBestEffort(abs)
+      if (onStage) onStage('before_journal_clear')
+
+      // Commit point: remove .restore.journal ONLY after complete, verified consistency!
+      clearRestoreJournalLocked(abs)
 
       return {
         public_key: stagedSeed.public_key,
@@ -3198,4 +3508,167 @@ export function restoreStateBackup (stateDir, archiveSource, { force = false, ex
   } finally {
     try { fs.rmSync(stageDir, { recursive: true, force: true }) } catch {}
   }
+}
+
+export function rollbackStateRestore (stateDir, { expectedUid = currentUid(), forbiddenHomes = [], lockOpts = {}, checkNotRunning = true, procRoot = '/proc', onStage = null } = {}) {
+  const { abs } = validateExistingStateDir(stateDir, { expectedUid, requireMode0700: true, forbiddenHomes })
+
+  return withAllowLock(abs, () => {
+    if (checkNotRunning) assertSidecarNotRunning(abs, { expectedUid, procRoot })
+
+    const j = inspectRestoreJournal(abs, { expectedUid })
+    if (!j.exists) {
+      throw new Error('no interrupted restore journal (.restore.journal) found; nothing to roll back')
+    }
+    if (!j.valid) {
+      throw new SafeFsError(`cannot roll back: ${j.error}`, 'RESTORE_IN_PROGRESS')
+    }
+
+    const doc = j.journal
+    const recBase = doc.recovery_dir
+    const targetRed = path.join(abs, 'redeemed')
+
+    if (!recBase) {
+      // Interrupted restore was into a previously empty state directory -> remove partial artifacts cleanly.
+      for (const fname of ['server.seed', 'allow.txt', 'revoked.txt', 'status.json']) {
+        const fp = path.join(abs, fname)
+        try {
+          const st = fs.lstatSync(fp)
+          if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(fp)
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e
+        }
+      }
+      try {
+        const rst = fs.lstatSync(targetRed)
+        if (!rst.isSymbolicLink() && rst.isDirectory()) {
+          fs.rmSync(targetRed, { recursive: true, force: true })
+        }
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e
+      }
+      fsyncDirBestEffort(abs)
+      if (onStage) onStage('before_journal_clear')
+      clearRestoreJournalLocked(abs)
+      return {
+        rolled_back: true,
+        public_key: null,
+        recovery_dir: null
+      }
+    }
+
+    const recDir = path.join(abs, recBase)
+    let recSt
+    try {
+      recSt = fs.lstatSync(recDir)
+    } catch (e) {
+      throw new SafeFsError(`recovery directory ${recDir} is missing or unreadable: ${e.code || e.message}`, 'UNSAFE_PATH')
+    }
+    if (recSt.isSymbolicLink() || !recSt.isDirectory()) {
+      throw new SafeFsError(`recovery directory ${recDir} is not a real directory`, 'NOT_DIR')
+    }
+    if (expectedUid !== null && recSt.uid !== expectedUid) {
+      throw new SafeFsError(`recovery directory ${recDir} has unexpected owner uid ${recSt.uid}`, 'BAD_OWNER')
+    }
+
+    validateDestinationStateBeforeRestore(abs, { expectedUid })
+
+    const recSeedPath = path.join(recDir, 'server.seed')
+    const recAllowPath = path.join(recDir, 'allow.txt')
+    const recRevPath = path.join(recDir, 'revoked.txt')
+    const recRedDir = path.join(recDir, 'redeemed')
+
+    const hasRecSeed = fs.existsSync(recSeedPath)
+    const hasRecAllow = fs.existsSync(recAllowPath)
+    const hasRecRev = fs.existsSync(recRevPath)
+    const hasRecRed = fs.existsSync(recRedDir)
+
+    let recSeedInfo = null
+    if (hasRecSeed) {
+      recSeedInfo = inspectSeed(recDir, { expectedUid, allowDuringRestore: true })
+      if (recSeedInfo.state !== 'ok') {
+        throw new Error(`recovery copy server.seed is invalid: ${recSeedInfo.error}`)
+      }
+    }
+
+    let oldRedMoved = null
+    let newRedStaged = null
+    let seedBuf = null
+    try {
+      // 1. Replace redeemed/ from recovery copy (or remove if absent in recovery)
+      let hasCurRed = false
+      try { fs.lstatSync(targetRed); hasCurRed = true } catch (e) { if (e.code !== 'ENOENT') throw e }
+      if (hasCurRed) {
+        oldRedMoved = path.join(abs, `.tmp.rollback-red-old.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+        fs.renameSync(targetRed, oldRedMoved)
+        fsyncDirBestEffort(abs)
+      }
+      if (hasRecRed) {
+        const rrSt = fs.lstatSync(recRedDir)
+        if (rrSt.isSymbolicLink() || !rrSt.isDirectory()) {
+          throw new SafeFsError('recovery redeemed/ is not a real directory', 'NOT_DIR')
+        }
+        newRedStaged = path.join(abs, `.tmp.rollback-red-new.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
+        fs.mkdirSync(newRedStaged, { mode: 0o700 })
+        fs.chmodSync(newRedStaged, 0o700)
+        for (const rf of fs.readdirSync(recRedDir).sort()) {
+          if (!rf.endsWith('.json')) continue
+          copyRegularFileSafe(path.join(recRedDir, rf), newRedStaged, rf, { expectedUid, maxBytes: MAX_RECORD_BYTES, maxNlink: 1 })
+        }
+        fsyncDirBestEffort(newRedStaged)
+        fs.renameSync(newRedStaged, targetRed)
+        newRedStaged = null
+        fsyncDirBestEffort(abs)
+      }
+
+      // 2. Replace revoked.txt
+      if (hasRecRev) {
+        const revBuf = openRegularReadSafe(recRevPath, { label: 'recovery revoked.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+        atomicWriteFileSafe(abs, 'revoked.txt', revBuf, { expectedUid, mode: 0o600, prefix: '.revoked.tmp.' })
+      } else {
+        try { fs.unlinkSync(path.join(abs, 'revoked.txt')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
+      }
+
+      // 3. Replace allow.txt
+      if (hasRecAllow) {
+        const allowBuf = openRegularReadSafe(recAllowPath, { label: 'recovery allow.txt', expectedUid, maxBytes: MAX_ALLOW_BYTES, maxNlink: 1 }).data
+        atomicWriteFileSafe(abs, 'allow.txt', allowBuf, { expectedUid, mode: 0o600, prefix: '.allow.tmp.' })
+      } else {
+        try { fs.unlinkSync(path.join(abs, 'allow.txt')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
+      }
+
+      // 4. Replace server.seed
+      if (hasRecSeed) {
+        seedBuf = openRegularReadSafe(recSeedPath, { label: 'recovery server.seed', expectedUid, maxBytes: MAX_SEED_BYTES, maxNlink: 1 }).data
+        atomicWriteFileSafe(abs, 'server.seed', seedBuf, { expectedUid, mode: 0o600, prefix: '.seed.tmp.' })
+      } else {
+        try { fs.unlinkSync(path.join(abs, 'server.seed')); fsyncDirBestEffort(abs) } catch (e) { if (e.code !== 'ENOENT') throw e }
+      }
+    } finally {
+      if (seedBuf) seedBuf.fill(0)
+      if (oldRedMoved) { try { fs.rmSync(oldRedMoved, { recursive: true, force: true }) } catch {} }
+      if (newRedStaged) { try { fs.rmSync(newRedStaged, { recursive: true, force: true }) } catch {} }
+    }
+
+    // Verify rolled-back consistency BEFORE removing .restore.journal!
+    if (hasRecSeed) {
+      const postSeed = inspectSeed(abs, { expectedUid, allowDuringRestore: true })
+      if (postSeed.state !== 'ok' || postSeed.public_key !== recSeedInfo.public_key) {
+        throw new Error(`rollback verification failed: server.seed inconsistent (${postSeed.error || postSeed.state})`)
+      }
+      const postEff = readEffectiveDevices(abs, { serverPk: postSeed.public_key, expectedUid, allowDuringRestore: true })
+      if (!postEff.ok) {
+        throw new Error(`rollback verification failed: ${postEff.errors.join('; ')}`)
+      }
+    }
+    fsyncDirBestEffort(abs)
+    if (onStage) onStage('before_journal_clear')
+
+    clearRestoreJournalLocked(abs)
+    return {
+      rolled_back: true,
+      public_key: recSeedInfo ? recSeedInfo.public_key : null,
+      recovery_dir: recDir
+    }
+  }, { expectedUid, forbiddenHomes, ...lockOpts })
 }

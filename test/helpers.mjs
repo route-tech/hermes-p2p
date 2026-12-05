@@ -17,10 +17,15 @@ function isInsideAmbientOrDetectedHome (dirPath) {
 // disposable test fixtures never place state inside a real Hermes home even
 // when a caller sets TMPDIR inside HERMES_HOME.
 export function safeTestTmpRoot () {
-  const preferred = os.tmpdir()
-  if (!isInsideAmbientOrDetectedHome(preferred)) return preferred
-  if (!isInsideAmbientOrDetectedHome('/tmp')) return '/tmp'
-  return preferred
+  const candidates = [os.tmpdir(), '/tmp', '/var/tmp']
+  for (const cand of candidates) {
+    try {
+      if (!cand || !fs.existsSync(cand)) continue
+      fs.accessSync(cand, fs.constants.W_OK | fs.constants.X_OK)
+      if (!isInsideAmbientOrDetectedHome(cand)) return cand
+    } catch {}
+  }
+  throw new Error(`cannot find writable temp root outside HERMES_HOME=${process.env.HERMES_HOME || '(unset)'}`)
 }
 
 // Minimal explicit child environment (never spreads process.env, so host HERMES_HOME

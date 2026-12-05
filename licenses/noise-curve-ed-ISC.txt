@@ -4,6 +4,7 @@ Declared SPDX license in package.json: ISC
 Note: The upstream npm tarball does not include a standalone LICENSE file;
       the standard ISC license terms declared in package.json follow.
 
+Copyright (c) noise-curve-ed contributors (https://github.com/chm-diederichs/noise-curve-ed)
 
 Permission to use, copy, modify, and/or distribute this software for any
 purpose with or without fee is hereby granted, provided that the above

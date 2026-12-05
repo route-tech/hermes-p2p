@@ -26,11 +26,12 @@ const ALLOWED_STATE_EXACT = new Set([
   'revoked.txt',
   'status.json',
   '.allow.lock',
+  '.restore.journal',
   'invites',
   'redeemed',
   'lost+found'
 ])
-const ALLOWED_STATE_PREFIXES = ['.tmp.', '.recovery.', '.status.json.tmp.', '.allow.tmp.', '.revoked.tmp.', '.seed.tmp.']
+const ALLOWED_STATE_PREFIXES = ['.tmp.', '.recovery.', '.status.json.tmp.', '.allow.tmp.', '.revoked.tmp.', '.seed.tmp.', '.restore.journal.tmp.']
 const ALLOWED_IPC_EXACT = new Set(['tickets.sock', 'lost+found'])
 const ALLOWED_RELAY_EXACT = new Set(['ticket-relay.mjs', '.relay-version', 'lost+found'])
 const ALLOWED_RELAY_PREFIXES = ['.ticket-relay.mjs.tmp.', '.relay-version.tmp.']

@@ -238,6 +238,17 @@ function loadAndValidateIdentity () {
     failState(`state directory ${stateDir} has mode ${dirMode.toString(8).padStart(4, '0')}, expected 0700`)
   }
 
+  // Narrow D2 startup-only exception: refuse to start while an interrupted restore journal exists.
+  const restoreJournalFile = path.join(stateDir, '.restore.journal')
+  try {
+    fs.lstatSync(restoreJournalFile)
+    failState(`interrupted restore in progress (${restoreJournalFile} exists); complete with \`hermes-p2p restore <archive.tar> --force\` or roll back with \`hermes-p2p restore --rollback\``)
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      failState(`cannot inspect restore journal ${restoreJournalFile} (${e.code || e.message})`)
+    }
+  }
+
   const seedFile = path.join(stateDir, 'server.seed')
   let seedSt
   try {
