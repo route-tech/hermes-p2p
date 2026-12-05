@@ -18,6 +18,7 @@ import {
   acquireAllowLock,
   acquireServerQuiescenceLock,
   allowTestHooks,
+  cleanupStaleStageTemps,
   createInvite,
   createOrReadKey,
   createStateBackup,
@@ -1391,6 +1392,250 @@ test('authoritative runtime-lock quiescence: real server.mjs (relative --state &
     if (srvProc && srvProc.exitCode === null) {
       try { srvProc.kill('SIGKILL') } catch {}
     }
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('stale-temp cleanup confinement (codex 1): never writes/overwrites outside state via symlinked intermediate dirs or hardlinks, and only unlinks exact temp patterns', () => {
+  const tmp = mkTempDir('p2p-stale-confine-')
+  try {
+    const stateDir = path.join(tmp, 'state')
+    const { publicKey } = createOrReadKey(stateDir)
+    pairDevice(stateDir, '11'.repeat(32), 'dev1')
+
+    // Outside sentinels that MUST remain byte-for-byte untouched!
+    const outsideDir = path.join(tmp, 'outside-dir')
+    fs.mkdirSync(outsideDir, { mode: 0o700 })
+    const symDirSentinel = path.join(outsideDir, 'server.seed')
+    const symDirSentinelBytes = 'OUTSIDE_SYMLINK_DIR_SENTINEL_DO_NOT_WIPE\n'
+    fs.writeFileSync(symDirSentinel, symDirSentinelBytes, { mode: 0o600 })
+
+    const hardlinkSeedSentinel = path.join(tmp, 'outside-hardlink-seed.txt')
+    const hardlinkSeedBytes = 'OUTSIDE_HARDLINK_SEED_SENTINEL_DO_NOT_WIPE\n'
+    fs.writeFileSync(hardlinkSeedSentinel, hardlinkSeedBytes, { mode: 0o600 })
+
+    const hardlinkTarSentinel = path.join(tmp, 'outside-hardlink-tar.txt')
+    const hardlinkTarBytes = 'OUTSIDE_HARDLINK_TAR_SENTINEL_DO_NOT_WIPE\n'
+    fs.writeFileSync(hardlinkTarSentinel, hardlinkTarBytes, { mode: 0o600 })
+
+    const symFileSentinel = path.join(tmp, 'outside-sym-file.txt')
+    const symFileBytes = 'OUTSIDE_SYM_FILE_SENTINEL_DO_NOT_WIPE\n'
+    fs.writeFileSync(symFileSentinel, symFileBytes, { mode: 0o600 })
+
+    const symLogSentinel = path.join(tmp, 'outside-log-file.txt')
+    const symLogBytes = 'OUTSIDE_LOG_SENTINEL_DO_NOT_DELETE\n'
+    fs.writeFileSync(symLogSentinel, symLogBytes, { mode: 0o600 })
+
+    // 1. Intermediate symlink inside `.tmp.restore.*`: `.tmp.restore.evil01/extracted -> outsideDir`
+    const evil1 = path.join(stateDir, '.tmp.restore.evil01')
+    fs.mkdirSync(evil1, { mode: 0o700 })
+    fs.symlinkSync(outsideDir, path.join(evil1, 'extracted'))
+
+    // 2. Hardlinked `server.seed`, `extracted/server.seed`, and `input.tar` inside `.tmp.restore.evil02`
+    const evil2 = path.join(stateDir, '.tmp.restore.evil02')
+    fs.mkdirSync(path.join(evil2, 'extracted'), { recursive: true, mode: 0o700 })
+    fs.linkSync(hardlinkSeedSentinel, path.join(evil2, 'server.seed'))
+    fs.linkSync(hardlinkSeedSentinel, path.join(evil2, 'extracted', 'server.seed'))
+    fs.linkSync(hardlinkTarSentinel, path.join(evil2, 'input.tar'))
+
+    // 3. Direct file symlink `.tmp.restore.evil03/server.seed -> symFileSentinel`
+    const evil3 = path.join(stateDir, '.tmp.restore.evil03')
+    fs.mkdirSync(evil3, { mode: 0o700 })
+    fs.symlinkSync(symFileSentinel, path.join(evil3, 'server.seed'))
+
+    // 4. Non-matching temp names inside stateDir MUST NOT be touched
+    const keepCustom = path.join(stateDir, '.tmp.custom-keep')
+    const keepShort = path.join(stateDir, '.tmp.backup.ab')
+    const keepBadLog = path.join(stateDir, '.tmp.restore-journal.log.notpid')
+    fs.mkdirSync(keepCustom, { mode: 0o700 })
+    fs.writeFileSync(path.join(keepCustom, 'note.txt'), 'keep\n', { mode: 0o600 })
+    fs.mkdirSync(keepShort, { mode: 0o700 })
+    fs.writeFileSync(keepBadLog, 'keep-log\n', { mode: 0o600 })
+
+    // 5. Valid confined stale temp dir & valid stale log file SHOULD be swept, while symlinked log file MUST NOT touch target
+    const validStale = path.join(stateDir, '.tmp.restore.valid01')
+    fs.mkdirSync(path.join(validStale, 'extracted'), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(validStale, 'extracted', 'server.seed'), 'a'.repeat(64) + '\n', { mode: 0o600 })
+    const validLog = path.join(stateDir, '.tmp.restore-journal.log.4242.deadbeef')
+    fs.writeFileSync(validLog, 'stale\n', { mode: 0o600 })
+    const symLog = path.join(stateDir, '.tmp.restore-journal.log.4242.cafebabe')
+    fs.symlinkSync(symLogSentinel, symLog)
+
+    // Ordinary backup triggers locked stale-temp cleanup
+    const bk = createStateBackupBuffer(stateDir)
+    assert.equal(bk.public_key, publicKey)
+    bk.tarBuffer.fill(0)
+
+    // Every outside sentinel MUST be 100% intact (never zeroed, never deleted)
+    assert.equal(fs.readFileSync(symDirSentinel, 'utf8'), symDirSentinelBytes, 'symlinked intermediate extracted/ must NEVER overwrite outside server.seed')
+    assert.equal(fs.readFileSync(hardlinkSeedSentinel, 'utf8'), hardlinkSeedBytes, 'hardlinked server.seed must NEVER overwrite external inode')
+    assert.equal(fs.lstatSync(hardlinkSeedSentinel).nlink, 1)
+    assert.equal(fs.readFileSync(hardlinkTarSentinel, 'utf8'), hardlinkTarBytes, 'hardlinked input.tar must NEVER overwrite external inode')
+    assert.equal(fs.lstatSync(hardlinkTarSentinel).nlink, 1)
+    assert.equal(fs.readFileSync(symFileSentinel, 'utf8'), symFileBytes, 'symlinked file must NEVER overwrite external target')
+    assert.equal(fs.readFileSync(symLogSentinel, 'utf8'), symLogBytes, 'symlinked temp log must NEVER delete external target')
+
+    // Abandoned stage dirs & valid stale log were safely removed
+    assert.equal(fs.existsSync(evil1), false)
+    assert.equal(fs.existsSync(evil2), false)
+    assert.equal(fs.existsSync(evil3), false)
+    assert.equal(fs.existsSync(validStale), false)
+    assert.equal(fs.existsSync(validLog), false)
+
+    // Non-matching entries inside stateDir were NOT unlinked
+    assert.equal(fs.existsSync(path.join(keepCustom, 'note.txt')), true, 'non-matching .tmp.* dir must not be swept')
+    assert.equal(fs.existsSync(keepShort), true, 'too-short .tmp.backup.* name must not be swept')
+    assert.equal(fs.existsSync(keepBadLog), true, 'non-matching .tmp.restore-journal.log.* must not be swept')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('active & journaled restore stage protection (codex 2 / claude 1): sweep requires exclusive lock, protects journal-referenced stage, and concurrent backup during restore leaves restore resumable', async () => {
+  const tmp = mkTempDir('p2p-restore-conc-')
+  try {
+    const stateA = path.join(tmp, 'state-a')
+    const stateB = path.join(tmp, 'state-b')
+    const { publicKey: pubA } = createOrReadKey(stateA)
+    const { publicKey: pubB } = createOrReadKey(stateB)
+    pairDevice(stateA, '11'.repeat(32), 'a1')
+    pairDevice(stateB, '22'.repeat(32), 'b1')
+    const bkA = path.join(tmp, 'bk-a.tar')
+    const bkB = path.join(tmp, 'bk-b.tar')
+    createStateBackup(stateA, bkA, { instanceName: 'a' })
+    createStateBackup(stateB, bkB, { instanceName: 'b' })
+
+    // 1. cleanupStaleStageTemps MUST refuse to run without lockHeld: true
+    assert.throws(
+      () => cleanupStaleStageTemps(stateA),
+      err => err instanceof LockError && err.code === 'LOCK_REQUIRED'
+    )
+
+    // 2. Pre-lock race (Codex 2 / Claude 1 exact scenario):
+    //    Hold .allow.lock while launching restore in a child process; verify restore creates NO
+    //    .tmp.restore.* stage dir before acquiring the exclusive lock!
+    const holdAllow = acquireAllowLock(stateA)
+    let restoreChild = null
+    try {
+      const stateMjsUrl = `file://${path.join(REPO, 'src', 'state.mjs')}`
+      restoreChild = spawn(process.execPath, [
+        '--input-type=module', '-e',
+        `import { restoreStateBackup } from ${JSON.stringify(stateMjsUrl)};
+         const r = restoreStateBackup(${JSON.stringify(stateA)}, ${JSON.stringify(bkB)}, { force: true, lockOpts: { timeoutSec: 10 } });
+         console.log(JSON.stringify(r));`
+      ], { encoding: 'utf8', env: cleanTestEnv() })
+
+      await new Promise(resolve => setTimeout(resolve, 400))
+      const prematureStages = fs.readdirSync(stateA).filter(n => n.startsWith('.tmp.restore.'))
+      assert.deepEqual(prematureStages, [], 'restore MUST NOT create .tmp.restore.* before acquiring the exclusive lock')
+    } finally {
+      holdAllow.release()
+    }
+    const childExit = await new Promise((resolve, reject) => {
+      let out = ''
+      let err = ''
+      restoreChild.stdout.on('data', d => { out += d })
+      restoreChild.stderr.on('data', d => { err += d })
+      restoreChild.once('error', reject)
+      restoreChild.once('exit', code => resolve({ code, out, err }))
+    })
+    assert.equal(childExit.code, 0, `queued restore must succeed cleanly: ${childExit.err}`)
+    assert.equal(JSON.parse(childExit.out).public_key, pubB)
+
+    // 3. Concurrent backup WHILE restore is actively staging (inside exclusive lock) + mid-restore interruption:
+    //    Restore holds .allow.lock + .server.lock throughout staging; concurrent backup fails with LOCK_TIMEOUT
+    //    without touching the active stage; then restore crashes at after_journal, another concurrent backup
+    //    fails with RESTORE_IN_PROGRESS without touching the journal or stage, and restore remains 100% resumable!
+    let sawActiveStage = null
+    let backupDuringStage = null
+    assert.throws(() => {
+      restoreStateBackup(stateA, bkA, {
+        force: true,
+        onStage: (st) => {
+          if (st === 'after_stage') {
+            const stages = fs.readdirSync(stateA).filter(n => n.startsWith('.tmp.restore.'))
+            assert.equal(stages.length, 1, 'active restore must have its own locked stage dir')
+            sawActiveStage = stages[0]
+            const stateMjsUrl = `file://${path.join(REPO, 'src', 'state.mjs')}`
+            backupDuringStage = spawnSync(process.execPath, [
+              '--input-type=module', '-e',
+              `import { createStateBackupBuffer } from ${JSON.stringify(stateMjsUrl)};
+               try {
+                 createStateBackupBuffer(${JSON.stringify(stateA)}, { lockOpts: { timeoutSec: 1 } });
+                 console.log('UNEXPECTED_OK');
+               } catch (e) {
+                 console.log(JSON.stringify({ name: e.name, code: e.code, message: e.message }));
+                 process.exit(2);
+               }`
+            ], { encoding: 'utf8', env: cleanTestEnv(), timeout: 8000 })
+            assert.equal(fs.existsSync(path.join(stateA, sawActiveStage)), true, 'concurrent backup MUST NOT delete active restore stage dir')
+          }
+          if (st === 'after_journal') {
+            throw new Error('simulated crash during restore')
+          }
+        }
+      })
+    }, /simulated crash during restore/)
+
+    assert.ok(sawActiveStage, 'after_stage hook must have run')
+    assert.equal(backupDuringStage.status, 2, `concurrent backup during active restore must fail closed: ${backupDuringStage.stdout} ${backupDuringStage.stderr}`)
+    const bkStageErr = JSON.parse(backupDuringStage.stdout.trim())
+    assert.equal(bkStageErr.code, 'LOCK_TIMEOUT', 'concurrent backup during active restore must be blocked by exclusive lock')
+
+    // Verify .restore.journal recorded stage_dir and is intact
+    const jInfo = inspectRestoreJournal(stateA)
+    assert.equal(jInfo.exists, true)
+    assert.equal(jInfo.valid, true)
+    assert.equal(jInfo.journal.stage_dir, sawActiveStage)
+
+    // 4. Simulate SIGKILLed restore whose journal-referenced stage dir is still on disk alongside an orphan stage dir:
+    const refStagePath = path.join(stateA, sawActiveStage)
+    fs.mkdirSync(path.join(refStagePath, 'extracted'), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(refStagePath, 'extracted', 'marker.txt'), 'referenced-by-journal\n', { mode: 0o600 })
+    const orphanStagePath = path.join(stateA, '.tmp.restore.orphan01')
+    fs.mkdirSync(orphanStagePath, { mode: 0o700 })
+    fs.writeFileSync(path.join(orphanStagePath, 'junk.txt'), 'orphan\n', { mode: 0o600 })
+
+    // Concurrent backup after crash fails closed with RESTORE_IN_PROGRESS and touches NOTHING
+    assert.throws(
+      () => createStateBackupBuffer(stateA),
+      err => err instanceof SafeFsError && err.code === 'RESTORE_IN_PROGRESS'
+    )
+    assert.equal(fs.existsSync(refStagePath), true, 'backup during interrupted restore must leave journal-referenced stage intact')
+    assert.equal(fs.existsSync(orphanStagePath), true, 'backup rejected on journal must not sweep')
+
+    // Locked sweep while journal exists NEVER sweeps the journal-referenced stage, while sweeping unrelated orphans
+    cleanupStaleStageTemps(stateA, { lockHeld: true })
+    assert.equal(fs.existsSync(path.join(refStagePath, 'extracted', 'marker.txt')), true, 'stage referenced by .restore.journal must NEVER be swept')
+    assert.equal(fs.existsSync(orphanStagePath), false, 'unreferenced orphan stage may be swept')
+
+    // Wrong-identity roll-forward fails closed AND leaves journal-referenced stage untouched
+    assert.throws(
+      () => restoreStateBackup(stateA, bkB, { force: true }),
+      err => err instanceof SafeFsError && err.code === 'IDENTITY_MISMATCH'
+    )
+    assert.equal(fs.existsSync(path.join(refStagePath, 'extracted', 'marker.txt')), true, 'failed roll-forward must leave journal-referenced stage intact')
+
+    // Corrupt journal fails closed in cleanupStaleStageTemps (sweeps nothing)
+    const origJournalRaw = fs.readFileSync(jInfo.path)
+    const orphan2 = path.join(stateA, '.tmp.restore.orphan02')
+    fs.mkdirSync(orphan2, { mode: 0o700 })
+    fs.writeFileSync(jInfo.path, '{corrupt json', { mode: 0o600 })
+    cleanupStaleStageTemps(stateA, { lockHeld: true })
+    assert.equal(fs.existsSync(refStagePath), true, 'corrupt journal must fail closed and sweep nothing')
+    assert.equal(fs.existsSync(orphan2), true, 'corrupt journal must fail closed and sweep nothing')
+    fs.writeFileSync(jInfo.path, origJournalRaw, { mode: 0o600 })
+
+    // Finally, resume the restore (roll-forward with bkA) -> succeeds cleanly, clears journal, and sweeps abandoned stages!
+    const resumed = restoreStateBackup(stateA, bkA, { force: true })
+    assert.equal(resumed.public_key, pubA)
+    assert.equal(inspectRestoreJournal(stateA).exists, false)
+    assert.equal(fs.existsSync(refStagePath), false, 'once journal clears, previously referenced abandoned stage is cleaned up')
+    assert.equal(fs.existsSync(orphan2), false)
+    const effAfter = readEffectiveDevices(stateA)
+    assert.equal(effAfter.ok, true)
+    assert.ok(effAfter.keys.has('11'.repeat(32)))
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
