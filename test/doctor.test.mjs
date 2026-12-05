@@ -1,22 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { configSha, createOrReadKey, pairDevice, parseBootstrapList } from '../src/state.mjs'
 import { formatDoctorHuman, parseMountinfo, runDoctor } from '../src/doctor.mjs'
+import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const BIN_CLI = path.join(REPO, 'bin', 'hermes-p2p')
-
-function mkTempDir (prefix) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  fs.chmodSync(d, 0o700)
-  return d
-}
 
 function byId (report, id) {
   return report.checks.find(c => c.id === id)
@@ -71,6 +65,7 @@ test('doctor: healthy fixture passes all host, key-holder, and relay-reported gr
       bootstrapRaw: '127.0.0.1:49800',
       noNet: false,
       isContainer: false,
+      env: cleanTestEnv(),
       execFn: (cmd, argv) => {
         if (cmd === 'systemctl' && argv[0] === 'is-active') return { status: 0, stdout: 'active\n', stderr: '', error: null }
         if (cmd === 'loginctl') return { status: 0, stdout: 'yes\n', stderr: '', error: null }
@@ -93,7 +88,7 @@ test('doctor: healthy fixture passes all host, key-holder, and relay-reported gr
   }
 })
 
-test('doctor: flags isolation violations (state inside home, duplicate seed, mountinfo exposure)', async () => {
+test('doctor: flags isolation violations (state inside home, ambient HERMES_HOME, duplicate seed, mountinfo ancestor/child/root/artifact heuristics)', async () => {
   const tmp = mkTempDir('p2p-doc-iso-')
   try {
     const cfgDir = path.join(tmp, 'etc')
@@ -125,6 +120,7 @@ test('doctor: flags isolation violations (state inside home, duplicate seed, mou
       instanceCfg: { MODE: 'docker', HERMES_HOME: hermesHome, STATE_DIR: stateInside },
       noNet: true,
       isContainer: true,
+      env: cleanTestEnv(),
       mountinfoText: fakeMountinfo,
       execFn: () => ({ status: 0, stdout: 'running\n', stderr: '', error: null })
     })
@@ -134,22 +130,90 @@ test('doctor: flags isolation violations (state inside home, duplicate seed, mou
     assert.match(iso.summary, /overlaps Hermes home/)
     assert.match(iso.summary, /shares server\.seed with local instance 'other'/)
     assert.match(iso.summary, /exposes Hermes home mount/)
-    // Ensure server.seed secret never leaks in doctor output
     const seedVal = fs.readFileSync(path.join(stateInside, 'server.seed'), 'utf8').trim()
     assert.ok(!JSON.stringify(report).includes(seedVal))
+
+    // Ambient HERMES_HOME overlapping stateDir MUST be caught explicitly
+    const cleanState = path.join(tmp, 'clean-state')
+    createOrReadKey(cleanState)
+    const ambRep = await runDoctor({
+      instanceName: 'amb',
+      stateDir: cleanState,
+      configDir: path.join(tmp, 'empty-cfg'),
+      noNet: true,
+      isContainer: false,
+      env: cleanTestEnv({ HERMES_HOME: tmp })
+    })
+    assert.equal(byId(ambRep, 'p2p.state.isolation').status, 'FAIL')
+
+    // Mountinfo robustness (Claude #22):
+    // (a) Ancestor mount exposing /var/lib when HERMES_HOME is /var/lib/hermes/data
+    // (b) Child mount exposing /var/lib/hermes/data/sub
+    // (c) Bind mount whose mountRoot overlaps HERMES_HOME mounted at /mnt/sneaky
+    // (d) Unconfigured mount containing gateway.sock or config.yaml+.env (artifact heuristic!)
+    const mountCases = [
+      {
+        name: 'ancestor mount',
+        line: '20 1 8:4 / /srv/container-data rw - ext4 /dev/sdd1 rw',
+        home: '/srv/container-data/hermes',
+        wantMount: '/srv/container-data'
+      },
+      {
+        name: 'child mount',
+        line: '21 1 8:5 / /srv/hermes-data/sub rw - ext4 /dev/sde1 rw',
+        home: '/srv/hermes-data',
+        wantMount: '/srv/hermes-data/sub'
+      },
+      {
+        name: 'host mountRoot bind',
+        line: '22 1 8:6 /srv/hermes-data /mnt/unrelated rw - ext4 /dev/sdf1 rw',
+        home: '/srv/hermes-data',
+        wantMount: '/mnt/unrelated'
+      }
+    ]
+    for (const mc of mountCases) {
+      const rep = await runDoctor({
+        instanceName: 'mtest',
+        stateDir: cleanState,
+        configDir: path.join(tmp, 'empty-cfg'),
+        instanceCfg: { MODE: 'docker', HERMES_HOME: mc.home },
+        noNet: true,
+        isContainer: true,
+        env: cleanTestEnv(),
+        mountinfoText: `10 1 8:1 / / rw - ext4 /dev/sda1 rw\n${mc.line}\n`,
+        execFn: () => ({ status: 0, stdout: 'running\n', stderr: '', error: null })
+      })
+      const isoC = byId(rep, 'p2p.state.isolation')
+      assert.equal(isoC.status, 'FAIL', `mountinfo ${mc.name} must FAIL`)
+      assert.ok(isoC.details.visible_hermes_mounts.includes(mc.wantMount), `expected ${mc.wantMount} in visible_hermes_mounts`)
+    }
+
+    // Artifact heuristic test: unconfigured mount /mnt/mystery containing config.yaml + .env OR gateway.sock
+    const repArtifact = await runDoctor({
+      instanceName: 'mart',
+      stateDir: cleanState,
+      configDir: path.join(tmp, 'empty-cfg'),
+      noNet: true,
+      isContainer: true,
+      env: cleanTestEnv(),
+      mountinfoText: '10 1 8:1 / / rw - ext4 /dev/sda1 rw\n25 1 8:9 / /mnt/mystery rw - ext4 /dev/sdz1 rw\n',
+      probeMountArtifacts: true,
+      existsSyncFn: (p) => p === '/mnt/mystery/config.yaml' || p === '/mnt/mystery/.env'
+    })
+    assert.equal(byId(repArtifact, 'p2p.state.isolation').status, 'FAIL')
+    assert.ok(byId(repArtifact, 'p2p.state.isolation').details.visible_hermes_mounts.includes('/mnt/mystery'))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode go-w, and socket pointer outside mount', async () => {
+test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode go-w, socket pointer, and distinguishes partnered vs unpartnered redeemed nlink=2', async () => {
   const tmp = mkTempDir('p2p-doc-edge-')
   try {
     const stateDir = path.join(tmp, 'state')
     const hermesHome = path.join(tmp, 'hermes-home')
     fs.mkdirSync(hermesHome, { mode: 0o770 })
     fs.chmodSync(hermesHome, 0o770)
-    // Socket pointer pointing to /tmp/hermes-gw-xxx/control.sock (outside HERMES_HOME)
     fs.writeFileSync(path.join(hermesHome, 'gateway.sock.path'), '/tmp/hermes-gw-0123456789abcdef/control.sock\n', { mode: 0o600 })
     createOrReadKey(stateDir)
     fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify({
@@ -180,6 +244,7 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
       bootstrapRaw: '127.0.0.1:49800',
       noNet: false,
       isContainer: false,
+      env: cleanTestEnv(),
       execFn: (cmd, argv) => {
         if (cmd === 'docker' && argv[0] === 'inspect') return { status: 0, stdout: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n', stderr: '', error: null }
         return { status: 0, stdout: 'running\n', stderr: '', error: null }
@@ -203,6 +268,7 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
       instanceCfg: { MODE: 'systemd', GATEWAY_USER: 'root', GATEWAY_SCOPE: 'user' },
       noNet: true,
       isContainer: false,
+      env: cleanTestEnv(),
       execFn: (cmd) => {
         if (cmd === 'systemctl') return { status: 0, stdout: 'active\n', stderr: '', error: null }
         if (cmd === 'loginctl') return { status: 0, stdout: 'no\n', stderr: '', error: null }
@@ -213,10 +279,10 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
     assert.match(byId(vpsReport, 'p2p.install').summary, /gateway runs as root/)
     assert.match(byId(vpsReport, 'p2p.install').summary, /linger disabled/)
 
-    // 3. CLI `bin/hermes-p2p --state ... doctor --json --no-net` wiring: exits 1 when p2p.dht is FAIL (0/1 nodes)
+    // 3. CLI `bin/hermes-p2p --state ... doctor --json --no-net` wiring
     const rCli = spawnSync(BIN_CLI, ['--state', stateDir, '--config-dir', path.join(tmp, 'empty-cfg'), 'doctor', '--json', '--no-net'], {
       encoding: 'utf8',
-      env: { ...process.env, HERMES_P2P_BOOTSTRAP: '127.0.0.1:49800' }
+      env: cleanTestEnv({ HERMES_P2P_BOOTSTRAP: '127.0.0.1:49800' })
     })
     assert.equal(rCli.status, 1, rCli.stderr)
     const parsed = JSON.parse(rCli.stdout)
@@ -225,14 +291,133 @@ test('doctor: flags Docker stale ID pin, VPS root gateway, linger=no, home mode 
     assert.ok(parsed.checks.some(c => c.id === 'p2p.state'))
     assert.equal(byId(parsed, 'p2p.dht').status, 'FAIL')
 
-    // And exits 0 when healthy (no FAIL checks)
+    // Clean state exits 0
     const cleanState = path.join(tmp, 'clean-state')
     createOrReadKey(cleanState)
     const rCliOk = spawnSync(BIN_CLI, ['--state', cleanState, '--config-dir', path.join(tmp, 'empty-cfg'), 'doctor', '--json', '--no-net'], {
-      encoding: 'utf8'
+      encoding: 'utf8',
+      env: cleanTestEnv()
     })
     assert.equal(rCliOk.status, 0, rCliOk.stdout + rCliOk.stderr)
     assert.equal(JSON.parse(rCliOk.stdout).ok, true)
+
+    // 4. Distinguished nlink=2 in redeemed/: .tmp.*-partnered -> INFO, external hardlink -> WARN (Agy #21)
+    const n2State = path.join(tmp, 'nlink2-state')
+    createOrReadKey(n2State)
+    const redDir = path.join(n2State, 'redeemed')
+    fs.mkdirSync(redDir, { mode: 0o700 })
+    const inv1 = '11111111111111111111111111111111'
+    const inv2 = '22222222222222222222222222222222'
+    const rec1 = JSON.stringify({ version: 1, id: inv1, device_public_key: 'aa'.repeat(32), label: 'p1', redeemed_at: 1700000100 }) + '\n'
+    const rec2 = JSON.stringify({ version: 1, id: inv2, device_public_key: 'bb'.repeat(32), label: 'p2', redeemed_at: 1700000101 }) + '\n'
+    fs.writeFileSync(path.join(redDir, `.tmp.${inv1}.1.abc`), rec1, { mode: 0o600 })
+    fs.linkSync(path.join(redDir, `.tmp.${inv1}.1.abc`), path.join(redDir, `${inv1}.json`))
+    // Partnered only -> INFO
+    const repPartner = await runDoctor({ instanceName: 'p', stateDir: n2State, configDir: path.join(tmp, 'empty-cfg'), noNet: true, isContainer: false, env: cleanTestEnv() })
+    assert.equal(byId(repPartner, 'p2p.state').status, 'INFO')
+    assert.match(byId(repPartner, 'p2p.state').summary, /crash-interrupted/)
+    // Add unpartnered external hardlink -> WARN!
+    fs.writeFileSync(path.join(redDir, `${inv2}.json`), rec2, { mode: 0o600 })
+    fs.linkSync(path.join(redDir, `${inv2}.json`), path.join(tmp, 'external-link'))
+    const repExt = await runDoctor({ instanceName: 'p', stateDir: n2State, configDir: path.join(tmp, 'empty-cfg'), noNet: true, isContainer: false, env: cleanTestEnv() })
+    assert.equal(byId(repExt, 'p2p.state').status, 'WARN')
+    assert.match(byId(repExt, 'p2p.state').summary, /external hard-link/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Regression (Owner #3): VPS root doctor drops via runuser and merges host + key-holder JSON; Docker host check merges into one JSON & exit code', () => {
+  const tmp = mkTempDir('p2p-doc-split-')
+  try {
+    const stateDir = path.join(tmp, 'state')
+    const cfgDir = path.join(tmp, 'etc')
+    const stubBin = path.join(tmp, 'stub-bin')
+    const hermesHome = path.join(tmp, 'alice-hermes')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    fs.mkdirSync(stubBin, { mode: 0o755 })
+    fs.mkdirSync(hermesHome, { mode: 0o770 })
+    fs.chmodSync(hermesHome, 0o770) // group-writable -> host home check MUST flag FAIL!
+
+    createOrReadKey(stateDir)
+    pairDevice(stateDir, 'aa'.repeat(32), 'phone')
+    fs.writeFileSync(
+      path.join(cfgDir, 'prod.env'),
+      `INSTANCE=prod\nMODE=systemd\nKEYHOLDER_USER=hermes-p2p-prod\nGATEWAY_USER=alice\nGATEWAY_SCOPE=user\nSTATE_DIR=${stateDir}\nHERMES_HOME=${hermesHome}\n`,
+      { mode: 0o644 }
+    )
+
+    const runuserLog = path.join(tmp, 'runuser.jsonl')
+    const stubRunuser = path.join(stubBin, 'runuser')
+    fs.writeFileSync(stubRunuser, `#!/usr/bin/env node
+import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(runuserLog)}, JSON.stringify(args) + '\\n')
+const idx = args.indexOf('--')
+const r = spawnSync(args[idx + 1], args.slice(idx + 2), { stdio: 'inherit' })
+process.exit(r.status ?? 1)
+`, { mode: 0o755 })
+    fs.chmodSync(stubRunuser, 0o755)
+
+    fs.writeFileSync(path.join(stubBin, 'systemctl'), '#!/bin/sh\necho active\nexit 0\n', { mode: 0o755 })
+    fs.chmodSync(path.join(stubBin, 'systemctl'), 0o755)
+    fs.writeFileSync(path.join(stubBin, 'loginctl'), '#!/bin/sh\necho yes\nexit 0\n', { mode: 0o755 })
+    fs.chmodSync(path.join(stubBin, 'loginctl'), 0o755)
+
+    // 1. VPS root doctor: drops to key-holder AND gateway user, merges into ONE JSON doc, exits 1 due to go-w home!
+    const rFail = spawnSync(BIN_CLI, ['--instance', 'prod', '--config-dir', cfgDir, 'doctor', '--json', '--no-net'], {
+      encoding: 'utf8',
+      env: cleanTestEnv({
+        PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+        HERMES_P2P_TEST_FORCE_ROOT: '1',
+        HERMES_P2P_RUNUSER_BIN: stubRunuser
+      })
+    })
+    assert.equal(rFail.status, 1, rFail.stdout + rFail.stderr)
+    const docFail = JSON.parse(rFail.stdout)
+    assert.equal(docFail.schema_version, 1)
+    assert.equal(docFail.ok, false)
+    assert.equal(byId(docFail, 'p2p.install').status, 'OK')
+    assert.equal(byId(docFail, 'p2p.state').status, 'OK')
+    assert.equal(byId(docFail, 'p2p.ticketer').status, 'FAIL')
+    assert.match(byId(docFail, 'p2p.ticketer').summary, /group\/world-writable/)
+    const runuserCalls = fs.readFileSync(runuserLog, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(runuserCalls.some(a => a[0] === '-u' && a[1] === 'hermes-p2p-prod' && a.includes('--keyholder-only')), 'must run key-holder doctor via runuser')
+    assert.ok(runuserCalls.some(a => a[0] === '-u' && a[1] === 'alice'), 'must inspect HERMES_HOME as gateway user via runuser')
+
+    // Fix HERMES_HOME mode -> root doctor exits 0 with one merged JSON document!
+    fs.chmodSync(hermesHome, 0o750)
+    const rOk = spawnSync(BIN_CLI, ['--instance', 'prod', '--config-dir', cfgDir, 'doctor', '--json', '--no-net'], {
+      encoding: 'utf8',
+      env: cleanTestEnv({
+        PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+        HERMES_P2P_TEST_FORCE_ROOT: '1',
+        HERMES_P2P_RUNUSER_BIN: stubRunuser
+      })
+    })
+    assert.equal(rOk.status, 0, rOk.stdout + rOk.stderr)
+    const docOk = JSON.parse(rOk.stdout)
+    assert.equal(docOk.ok, true)
+    assert.equal(byId(docOk, 'p2p.install').status, 'OK')
+    assert.equal(byId(docOk, 'p2p.state').status, 'OK')
+
+    // 2. Docker shim host-check merge via HERMES_P2P_HOST_DOCTOR_CHECK
+    const hostCheckJson = JSON.stringify({
+      status: 'FAIL',
+      summary: 'Hermes container recreated (111111111111 != 222222222222)',
+      hint: 'hermes-p2p --instance prod reconcile',
+      details: { mode: 'docker' }
+    })
+    const rDockerMerged = spawnSync(BIN_CLI, ['--state', stateDir, '--config-dir', path.join(tmp, 'empty-cfg'), 'doctor', '--keyholder-only', '--json', '--no-net'], {
+      encoding: 'utf8',
+      env: cleanTestEnv({ HERMES_P2P_HOST_DOCTOR_CHECK: hostCheckJson })
+    })
+    assert.equal(rDockerMerged.status, 1)
+    const docMerged = JSON.parse(rDockerMerged.stdout)
+    assert.equal(docMerged.ok, false)
+    assert.equal(byId(docMerged, 'p2p.install').status, 'FAIL')
+    assert.match(byId(docMerged, 'p2p.install').hint, /reconcile/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

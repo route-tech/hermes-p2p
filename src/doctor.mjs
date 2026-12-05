@@ -14,7 +14,10 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import {
   STATUS_FRESH_SECS,
+  allowTestHooks,
   configSha,
+  detectHermesHomeAncestor,
+  discoverForbiddenHomes,
   inspectSeed,
   isPathInsideDir,
   openRegularReadSafe,
@@ -79,12 +82,30 @@ export function parseMountinfo (text) {
     const left = line.slice(0, sep).split(' ')
     const right = line.slice(sep + 3).split(' ')
     if (left.length < 5 || right.length < 2) continue
+    const mountRoot = left[3].replace(/\\040/g, ' ').replace(/\\011/g, '\t')
     const mountPoint = left[4].replace(/\\040/g, ' ').replace(/\\011/g, '\t')
     const fsType = right[0]
     const mountSource = right[1]
-    mounts.push({ mountPoint, fsType, mountSource })
+    mounts.push({ mountRoot, mountPoint, fsType, mountSource })
   }
   return mounts
+}
+
+const VALID_DOCTOR_STATUSES = new Set(['OK', 'WARN', 'INFO', 'FAIL', 'SKIP'])
+
+export function parseHostDoctorCheckEnv (raw) {
+  if (!raw || typeof raw !== 'string') return null
+  try {
+    const doc = JSON.parse(raw)
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return null
+    if (!VALID_DOCTOR_STATUSES.has(doc.status)) return null
+    const summary = typeof doc.summary === 'string' ? doc.summary.slice(0, 512) : ''
+    const hint = typeof doc.hint === 'string' ? doc.hint.slice(0, 512) : ''
+    const details = (doc.details && typeof doc.details === 'object' && !Array.isArray(doc.details)) ? doc.details : {}
+    return { status: doc.status, summary, hint, details }
+  } catch {
+    return null
+  }
 }
 
 function defaultProbeDht (bootstrapList, timeoutMs = 2500) {
@@ -139,8 +160,18 @@ function scanSiblingConfigs (configDir, currentInstance) {
   return siblings
 }
 
-function checkHostInstall ({ instanceName, instanceCfg, execFn, keyholderOnly }) {
+export function checkHostInstall ({ instanceName, instanceCfg, execFn = defaultExec, keyholderOnly = false, hostCheck = null } = {}) {
   if (keyholderOnly) {
+    if (hostCheck) {
+      return {
+        id: 'p2p.install',
+        group: 'host',
+        status: hostCheck.status,
+        summary: hostCheck.summary,
+        hint: hostCheck.hint || '',
+        details: hostCheck.details || {}
+      }
+    }
     return { id: 'p2p.install', group: 'host', status: 'SKIP', summary: 'skipped in --keyholder-only mode', hint: '', details: {} }
   }
   if (!instanceCfg || !instanceCfg.MODE) {
@@ -305,8 +336,13 @@ function checkState ({ stateDir, seed, eff, inv }) {
     if (red.bad_perms_files.length > 0) {
       agg.add('WARN', `redeemed/ has ${red.bad_perms_files.length} file(s) with loose permissions`, `chmod 0600 ${path.join(stateDir, 'redeemed')}/*.json`)
     }
-    if (red.nlink2_files && red.nlink2_files.length > 0) {
-      agg.add('INFO', `redeemed/ has ${red.nlink2_files.length} crash-interrupted link(s) (nlink=2; accepted and auto-recovered on next write)`)
+    const partnered = red.nlink2_partnered_files || []
+    const unpartnered = red.nlink2_unpartnered_files || []
+    if (partnered.length > 0) {
+      agg.add('INFO', `redeemed/ has ${partnered.length} crash-interrupted link(s) (nlink=2 with .tmp.* partner; accepted and auto-recovered on next write)`)
+    }
+    if (unpartnered.length > 0) {
+      agg.add('WARN', `redeemed/ has ${unpartnered.length} external hard-link(s) (nlink=2 without a matching .tmp.* partner)`, `inspect hard-links in ${path.join(stateDir, 'redeemed')}`)
     }
   }
 
@@ -330,11 +366,25 @@ function checkState ({ stateDir, seed, eff, inv }) {
   return agg.emit('p2p.state', 'key-holder', `state dir 0700 and seed 0600 ok (key ${seed.public_key ? seed.public_key.slice(0, 8) + '...' : 'none'})`, details)
 }
 
-function checkStateIsolation ({ instanceName, stateDir, seed, instanceCfg, configDir, mountinfoText, isContainer, keyholderOnly, forbiddenHomes }) {
+function checkStateIsolation ({
+  instanceName,
+  stateDir,
+  seed,
+  instanceCfg,
+  configDir,
+  mountinfoText,
+  isContainer,
+  keyholderOnly,
+  forbiddenHomes,
+  env = process.env,
+  existsSyncFn = fs.existsSync,
+  probeMountArtifacts = undefined
+}) {
   const agg = makeAgg()
   const homes = new Set(forbiddenHomes || [])
-  if (instanceCfg && instanceCfg.HERMES_HOME) homes.add(instanceCfg.HERMES_HOME)
-  if (process.env.HERMES_HOME) homes.add(process.env.HERMES_HOME)
+  for (const h of discoverForbiddenHomes({ instanceCfg, configDir, env })) {
+    homes.add(h)
+  }
 
   const siblings = scanSiblingConfigs(configDir, instanceName)
   for (const sib of siblings) {
@@ -343,7 +393,7 @@ function checkStateIsolation ({ instanceName, stateDir, seed, instanceCfg, confi
 
   const details = { checked_homes: [...homes], duplicate_seed_instances: [], visible_hermes_mounts: [] }
 
-  // 1. State dir must live outside every Hermes home
+  // 1. State dir must live outside every Hermes home (configured, ~/.hermes, or detected by artifacts)
   for (const home of homes) {
     if (isPathInsideDir(stateDir, home) || isPathInsideDir(home, stateDir)) {
       agg.add(
@@ -352,6 +402,15 @@ function checkStateIsolation ({ instanceName, stateDir, seed, instanceCfg, confi
         'move P2P state directory outside every Hermes home (e.g. /var/lib/hermes-p2p/<instance>)'
       )
     }
+  }
+  const detectedHome = detectHermesHomeAncestor(stateDir)
+  if (detectedHome && !homes.has(detectedHome)) {
+    details.checked_homes.push(detectedHome)
+    agg.add(
+      'FAIL',
+      `state directory (${stateDir}) overlaps detected Hermes home (${detectedHome}) — violates key-holder isolation (I2)`,
+      'move P2P state directory outside every Hermes home (e.g. /var/lib/hermes-p2p/<instance>)'
+    )
   }
 
   // 2. Duplicate seed check across local instances (compares seed_sha256 only; never prints seed)
@@ -373,36 +432,63 @@ function checkStateIsolation ({ instanceName, stateDir, seed, instanceCfg, confi
     }
   }
 
-  // 3. Container /proc/self/mountinfo check: verify NO Hermes home is visible to the key holder (D14)
+  // 3. Container /proc/self/mountinfo check: verify NO Hermes home is visible to the key holder (D14).
+  // Only run in key-holder container environments (HERMES_P2P_CONTAINER=1 set in Dockerfile/compose/shim),
+  // never in a VPS host shell's mount namespace where systemd InaccessiblePaths is only active inside the unit.
   const containerEnv = isContainer !== undefined
     ? isContainer
-    : (process.env.HERMES_P2P_CONTAINER === '1' || (keyholderOnly && fs.existsSync('/.dockerenv')))
+    : (env.HERMES_P2P_CONTAINER === '1')
   let mText = mountinfoText
   if (mText === undefined && containerEnv) {
     try { mText = fs.readFileSync('/proc/self/mountinfo', 'utf8') } catch {}
   }
+  const doArtifactProbe = probeMountArtifacts !== undefined ? probeMountArtifacts : (mountinfoText === undefined)
   if (mText) {
     const mounts = parseMountinfo(mText)
     const normState = path.resolve(stateDir)
+    const isSystemMount = (p) => (
+      p === '/' ||
+      p === normState ||
+      p === '/tmp' ||
+      p === '/opt/hermes-p2p' ||
+      p === '/proc' || p.startsWith('/proc/') ||
+      p === '/sys' || p.startsWith('/sys/') ||
+      p === '/dev' || p.startsWith('/dev/') ||
+      p === '/run' || p.startsWith('/run/') ||
+      p === '/etc' || p.startsWith('/etc/')
+    )
     for (const m of mounts) {
       const mp = path.resolve(m.mountPoint)
-      if (mp === '/' || mp === normState || mp.startsWith('/proc') || mp.startsWith('/sys') || mp.startsWith('/dev') || mp.startsWith('/run') || mp.startsWith('/etc')) {
-        continue
-      }
+      if (isSystemMount(mp)) continue
       let suspicious = false
       for (const h of homes) {
-        if (mp === path.resolve(h)) suspicious = true
+        const nh = path.resolve(h)
+        if (isPathInsideDir(nh, mp) || isPathInsideDir(mp, nh)) {
+          suspicious = true
+          break
+        }
+        if (m.mountRoot && m.mountRoot !== '/' && path.isAbsolute(m.mountRoot)) {
+          const mr = path.resolve(m.mountRoot)
+          if (isPathInsideDir(nh, mr) || isPathInsideDir(mr, nh)) {
+            suspicious = true
+            break
+          }
+        }
       }
-      if (!suspicious && mountinfoText === undefined) {
-        // Live check: does this mount contain Hermes gateway artifacts?
+      if (!suspicious && doArtifactProbe) {
+        // Live/injected heuristic: does this mount contain Hermes gateway artifacts?
         try {
-          if (fs.existsSync(path.join(mp, 'gateway.sock')) || (fs.existsSync(path.join(mp, 'config.yaml')) && fs.existsSync(path.join(mp, '.env')))) {
+          if (
+            existsSyncFn(path.join(mp, 'gateway.sock')) ||
+            existsSyncFn(path.join(mp, 'gateway.sock.path')) ||
+            (existsSyncFn(path.join(mp, 'config.yaml')) && existsSyncFn(path.join(mp, '.env')))
+          ) {
             suspicious = true
           }
         } catch {}
       }
       if (suspicious) {
-        details.visible_hermes_mounts.push(mp)
+        if (!details.visible_hermes_mounts.includes(mp)) details.visible_hermes_mounts.push(mp)
         agg.add(
           'FAIL',
           `key holder mount namespace exposes Hermes home mount ${mp} (violates I2)`,
@@ -551,7 +637,95 @@ function checkDevices ({ eff, inv, stState, stDoc, fresh }) {
   return agg.emit('p2p.devices', 'key-holder', `${eff.entries.length} paired device(s), ${eff.revoked.keys.size} revoked${invTxt}`, details)
 }
 
-function checkTicketer ({ instanceCfg, stState, stDoc, keyholderOnly }) {
+// Inspect HERMES_HOME safely without opening agent-controlled files as root:
+// when invoked as root with a non-root GATEWAY_USER, drop to GATEWAY_USER via runuser
+// to inspect HERMES_HOME mode and gateway.sock.path.
+export function inspectHermesHomeHost ({ instanceCfg, execFn = defaultExec, euid = typeof process.geteuid === 'function' ? process.geteuid() : null } = {}) {
+  const findings = []
+  const details = {}
+  const hermesHome = (instanceCfg && instanceCfg.HERMES_HOME) ? instanceCfg.HERMES_HOME : null
+  if (!hermesHome) return { findings, details }
+
+  const gwUser = instanceCfg.GATEWAY_USER || ''
+  const useRunuser = euid === 0 && gwUser && gwUser !== 'root' && /^[a-z_][a-z0-9_-]{0,31}$/.test(gwUser)
+
+  let hmode = null
+  let pointer = null
+  if (useRunuser) {
+    const runuserBin = (allowTestHooks() && process.env.HERMES_P2P_RUNUSER_BIN)
+      ? process.env.HERMES_P2P_RUNUSER_BIN
+      : '/usr/sbin/runuser'
+    const script = [
+      'import fs from "node:fs"; import path from "node:path";',
+      'const h = process.argv[1];',
+      'const out = { mode: null, pointer: null };',
+      'try {',
+      '  const st = fs.lstatSync(h);',
+      '  if (st.isDirectory() && !st.isSymbolicLink()) {',
+      '    out.mode = st.mode & 0o777;',
+      '    const p = path.join(h, "gateway.sock.path");',
+      '    try {',
+      '      const pst = fs.lstatSync(p);',
+      '      if (pst.isFile() && !pst.isSymbolicLink() && pst.nlink <= 1 && pst.size <= 4096) {',
+      '        const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));',
+      '        try { out.pointer = fs.readFileSync(fd, "utf8").trim() || null } finally { fs.closeSync(fd) }',
+      '      }',
+      '    } catch {}',
+      '  }',
+      '} catch {}',
+      'console.log(JSON.stringify(out));'
+    ].join(' ')
+    const r = execFn(runuserBin, ['-u', gwUser, '--', process.execPath, '--input-type=module', '-e', script, hermesHome])
+    if (!r.error && r.status === 0) {
+      try {
+        const doc = JSON.parse(r.stdout.trim())
+        if (typeof doc.mode === 'number') hmode = doc.mode
+        if (typeof doc.pointer === 'string') pointer = doc.pointer
+      } catch {}
+    }
+  } else {
+    try {
+      const hst = fs.lstatSync(hermesHome)
+      if (hst.isDirectory() && !hst.isSymbolicLink()) {
+        hmode = hst.mode & 0o777
+        const ptrPath = path.join(hermesHome, 'gateway.sock.path')
+        try {
+          const { data } = openRegularReadSafe(ptrPath, { label: ptrPath, expectedUid: null, maxBytes: 4096, maxNlink: 1 })
+          pointer = data.toString('utf8').trim() || null
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if (hmode !== null) {
+    details.hermes_home_mode = hmode.toString(8).padStart(4, '0')
+    if ((hmode & 0o022) !== 0) {
+      findings.push({
+        status: 'FAIL',
+        message: `HERMES_HOME (${hermesHome}) has mode ${hmode.toString(8).padStart(4, '0')} (group/world-writable; upstream ticket broker refuses it)`,
+        hint: `chmod go-w ${hermesHome}`
+      })
+    }
+  }
+  if (pointer) {
+    details.gateway_sock_pointer = pointer
+    const normHome = path.resolve(hermesHome)
+    const normTarget = path.resolve(pointer)
+    if (normTarget !== normHome && !normTarget.startsWith(normHome + '/')) {
+      const modeHint = instanceCfg.MODE === 'docker'
+        ? 'Docker ticketer only mounts HERMES_HOME; move Hermes home to a shorter path on a Linux filesystem supporting Unix sockets (do not broaden mounts to /tmp)'
+        : 'verify the gateway control socket directory is readable by the gateway user (and ticketer unit does not enable PrivateTmp)'
+      findings.push({
+        status: 'FAIL',
+        message: `gateway.sock.path points outside HERMES_HOME (${pointer.slice(0, 80)}): control socket unreachable from ticketer`,
+        hint: modeHint
+      })
+    }
+  }
+  return { findings, details }
+}
+
+function checkTicketer ({ instanceCfg, stState, stDoc, keyholderOnly, execFn }) {
   const agg = makeAgg()
   const details = {
     tickets_state: stDoc?.tickets ?? null,
@@ -559,42 +733,12 @@ function checkTicketer ({ instanceCfg, stState, stDoc, keyholderOnly }) {
   }
 
   // Host-visible Hermes home checks (home mode go-w & gateway.sock.path pointer outside mount)
-  const hermesHome = (!keyholderOnly && instanceCfg && instanceCfg.HERMES_HOME) ? instanceCfg.HERMES_HOME : null
-  if (hermesHome) {
-    try {
-      const hst = fs.lstatSync(hermesHome)
-      if (hst.isDirectory() && !hst.isSymbolicLink()) {
-        const hmode = hst.mode & 0o777
-        details.hermes_home_mode = hmode.toString(8).padStart(4, '0')
-        if ((hmode & 0o022) !== 0) {
-          agg.add(
-            'FAIL',
-            `HERMES_HOME (${hermesHome}) has mode ${hmode.toString(8).padStart(4, '0')} (group/world-writable; upstream ticket broker refuses it)`,
-            `chmod go-w ${hermesHome}`
-          )
-        }
-        const ptrPath = path.join(hermesHome, 'gateway.sock.path')
-        try {
-          const { data } = openRegularReadSafe(ptrPath, { label: ptrPath, expectedUid: null, maxBytes: 4096, maxNlink: 1 })
-          const target = data.toString('utf8').trim()
-          if (target) {
-            details.gateway_sock_pointer = target
-            const normHome = path.resolve(hermesHome)
-            const normTarget = path.resolve(target)
-            if (normTarget !== normHome && !normTarget.startsWith(normHome + '/')) {
-              const modeHint = instanceCfg.MODE === 'docker'
-                ? 'Docker ticketer only mounts HERMES_HOME; move Hermes home to a shorter path on a Linux filesystem supporting Unix sockets (do not broaden mounts to /tmp)'
-                : 'verify the gateway control socket directory is readable by the gateway user (and ticketer unit does not enable PrivateTmp)'
-              agg.add(
-                'FAIL',
-                `gateway.sock.path points outside HERMES_HOME (${target.slice(0, 80)}): control socket unreachable from ticketer`,
-                modeHint
-              )
-            }
-          }
-        } catch {}
-      }
-    } catch {}
+  if (!keyholderOnly && instanceCfg && instanceCfg.HERMES_HOME) {
+    const hostHome = inspectHermesHomeHost({ instanceCfg, execFn })
+    Object.assign(details, hostHome.details)
+    for (const f of hostHome.findings) {
+      agg.add(f.status, f.message, f.hint)
+    }
   }
 
   if (stState !== 'ok' || !stDoc) {
@@ -663,6 +807,50 @@ async function checkGateway ({ instanceCfg, stState, stDoc, fresh, noNet, tcpChe
   return agg.emit('p2p.gateway', 'relay-reported', `gateway loopback port ${apiPort} reported ok`, details)
 }
 
+export function mergeDoctorReports ({ instanceName = 'default', hostCheck = null, hostHome = null, keyholderReport = null } = {}) {
+  const baseChecks = Array.isArray(keyholderReport?.checks) ? keyholderReport.checks.map(c => ({ ...c, details: { ...(c.details || {}) } })) : []
+  const checks = []
+  let replacedInstall = false
+
+  for (const c of baseChecks) {
+    if (c.id === 'p2p.install' && hostCheck) {
+      checks.push(hostCheck)
+      replacedInstall = true
+      continue
+    }
+    if (c.id === 'p2p.ticketer' && hostHome && (hostHome.findings.length > 0 || Object.keys(hostHome.details).length > 0)) {
+      Object.assign(c.details, hostHome.details)
+      if (hostHome.findings.length > 0) {
+        const agg = makeAgg()
+        for (const f of hostHome.findings) agg.add(f.status, f.message, f.hint)
+        if (c.status !== 'OK') agg.add(c.status, c.summary, c.hint)
+        const merged = agg.emit('p2p.ticketer', 'relay-reported', c.summary, c.details)
+        checks.push(merged)
+        continue
+      }
+    }
+    checks.push(c)
+  }
+
+  if (hostCheck && !replacedInstall) {
+    checks.unshift(hostCheck)
+  }
+
+  const summary = { ok: 0, warn: 0, fail: 0, skip: 0, info: 0 }
+  for (const c of checks) {
+    const key = String(c.status || '').toLowerCase()
+    if (key in summary) summary[key]++
+  }
+
+  return {
+    schema_version: SCHEMA_VERSION,
+    instance: instanceName,
+    ok: summary.fail === 0,
+    summary,
+    checks
+  }
+}
+
 export async function runDoctor ({
   instanceName = 'default',
   stateDir,
@@ -671,9 +859,13 @@ export async function runDoctor ({
   bootstrapRaw = '',
   noNet = false,
   keyholderOnly = false,
+  hostCheck = undefined,
   forbiddenHomes = [],
   mountinfoText = undefined,
   isContainer = undefined,
+  env = process.env,
+  existsSyncFn = fs.existsSync,
+  probeMountArtifacts = undefined,
   execFn = defaultExec,
   probeFn = defaultProbeDht,
   tcpCheckFn = tcpConnectCheck
@@ -693,16 +885,33 @@ export async function runDoctor ({
     }
   }
 
+  const resolvedHostCheck = hostCheck !== undefined
+    ? hostCheck
+    : (keyholderOnly ? parseHostDoctorCheckEnv(env?.HERMES_P2P_HOST_DOCTOR_CHECK) : null)
+
   const checks = []
-  checks.push(checkHostInstall({ instanceName, instanceCfg, execFn, keyholderOnly }))
+  checks.push(checkHostInstall({ instanceName, instanceCfg, execFn, keyholderOnly, hostCheck: resolvedHostCheck }))
   checks.push(checkState({ stateDir, seed, eff, inv }))
-  checks.push(checkStateIsolation({ instanceName, stateDir, seed, instanceCfg, configDir, mountinfoText, isContainer, keyholderOnly, forbiddenHomes }))
+  checks.push(checkStateIsolation({
+    instanceName,
+    stateDir,
+    seed,
+    instanceCfg,
+    configDir,
+    mountinfoText,
+    isContainer,
+    keyholderOnly,
+    forbiddenHomes,
+    env,
+    existsSyncFn,
+    probeMountArtifacts
+  }))
   const cfgRes = checkConfig({ bootstrapRaw, stState, stDoc, fresh })
   checks.push(cfgRes.check)
   checks.push(checkRuntime({ stState, stDoc, ageS, fresh }))
   checks.push(checkDht({ bootList: cfgRes.bootList, wantSha: cfgRes.wantSha, stState, stDoc, fresh, noNet, probeFn }))
   checks.push(checkDevices({ eff, inv, stState, stDoc, fresh }))
-  checks.push(checkTicketer({ instanceCfg, stState, stDoc, keyholderOnly }))
+  checks.push(checkTicketer({ instanceCfg, stState, stDoc, keyholderOnly, execFn }))
   checks.push(await checkGateway({ instanceCfg, stState, stDoc, fresh, noNet, tcpCheckFn }))
 
   const summary = { ok: 0, warn: 0, fail: 0, skip: 0, info: 0 }

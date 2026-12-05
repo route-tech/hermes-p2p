@@ -520,6 +520,103 @@ function parseWaitSecs (raw, fallback = 5.0) {
   return n
 }
 
+async function cmdRootDoctor (opts, { realEuid, requireRootConfig, instName, scriptPath }) {
+  const {
+    checkHostInstall,
+    formatDoctorHuman,
+    inspectHermesHomeHost,
+    mergeDoctorReports
+  } = await import('./doctor.mjs')
+
+  const cfg = readRootInstanceConfig(instName, {
+    configDir: opts.configDir,
+    requireRootOwned: requireRootConfig
+  }).values
+
+  const systemctlBin = resolveSystemctlBin(realEuid)
+  const execFn = (cmd, argv) => {
+    const bin = cmd === 'systemctl' ? systemctlBin : cmd
+    const r = spawnSync(bin, argv, { encoding: 'utf8', timeout: 5000 })
+    return {
+      status: r.status ?? 1,
+      stdout: r.stdout || '',
+      stderr: r.stderr || '',
+      error: r.error ? (r.error.code || r.error.message) : null
+    }
+  }
+
+  const hostCheck = checkHostInstall({
+    instanceName: instName,
+    instanceCfg: cfg,
+    execFn,
+    keyholderOnly: false
+  })
+  const hostHome = inspectHermesHomeHost({
+    instanceCfg: cfg,
+    execFn,
+    euid: realEuid === 0 ? 0 : 0
+  })
+
+  const childArgs = ['--instance', instName, '--config-dir', opts.configDir]
+  if (opts.state) childArgs.push('--state', opts.state)
+  childArgs.push('doctor', '--keyholder-only', '--json')
+  if (opts.cmdFlags['no-net']) childArgs.push('--no-net')
+
+  let keyholderReport = null
+  let khErr = null
+  try {
+    const reexec = maybeReexecAsKeyHolder({
+      euid: 0,
+      instanceName: instName,
+      configDir: opts.configDir,
+      scriptPath,
+      rawArgs: childArgs,
+      requireRootConfig,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8'
+    })
+    const out = String(reexec.stdout || '').trim()
+    if (out) {
+      try {
+        keyholderReport = JSON.parse(out)
+      } catch (parseErr) {
+        khErr = `invalid JSON from key-holder doctor: ${parseErr.message}`
+      }
+    } else {
+      khErr = `key-holder doctor exited ${reexec.status}: ${String(reexec.stderr || '').trim() || 'no output'}`
+    }
+  } catch (e) {
+    khErr = e.message
+  }
+
+  if (!keyholderReport) {
+    keyholderReport = {
+      checks: [{
+        id: 'p2p.state',
+        group: 'key-holder',
+        status: 'FAIL',
+        summary: `key-holder diagnostics failed (${khErr || 'unknown error'})`,
+        hint: 'verify instance config KEYHOLDER_USER and state directory ownership',
+        details: {}
+      }]
+    }
+  }
+
+  const merged = mergeDoctorReports({
+    instanceName: instName,
+    hostCheck,
+    hostHome,
+    keyholderReport
+  })
+
+  if (opts.asJson) {
+    console.log(JSON.stringify(merged, null, 2))
+  } else {
+    console.log(formatDoctorHuman(merged))
+  }
+  return merged.ok ? 0 : 1
+}
+
 async function cmdDoctor (opts, ctx) {
   const { runDoctor, formatDoctorHuman } = await import('./doctor.mjs')
   const report = await runDoctor({
@@ -632,6 +729,21 @@ export async function main (argv = process.argv.slice(2)) {
   const forceRootTest = hooksAllowed && process.env.HERMES_P2P_TEST_FORCE_ROOT === '1'
   const isRootMode = realEuid === 0 || forceRootTest
   const requireRootConfig = realEuid === 0 ? true : !forceRootTest
+
+  if (isRootMode && opts.cmd === 'doctor' && !opts.cmdFlags['keyholder-only']) {
+    const instName = opts.instance || 'default'
+    try {
+      return await cmdRootDoctor(opts, {
+        realEuid,
+        requireRootConfig,
+        instName,
+        scriptPath: fileURLToPath(import.meta.url)
+      })
+    } catch (e) {
+      console.error(`hermes-p2p: ${e.message}`)
+      return e instanceof UsageError ? 2 : 1
+    }
+  }
 
   if (isRootMode && KEYHOLDER_COMMANDS.has(opts.cmd)) {
     const instName = opts.instance || 'default'
