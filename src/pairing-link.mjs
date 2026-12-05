@@ -21,7 +21,8 @@ function isValidHost (authority) {
   if (authority.includes('@') || authority.includes(':')) return false
   const labels = authority.split('.')
   for (const label of labels) {
-    if (!HOST_LABEL_RE.test(label)) return false
+    // RFC 1035 label length: 1-63 bytes (what Swift/Kotlin/Rust hostname validators enforce).
+    if (label.length > 63 || !HOST_LABEL_RE.test(label)) return false
   }
   return true
 }
