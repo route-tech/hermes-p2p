@@ -9,7 +9,7 @@
 `install.sh --mode systemd` verifies these prerequisites before touching the host:
 - **Linux `amd64` (`x86_64`) or `arm64` (`aarch64`)** with **`systemd` as PID 1**
 - **Root privileges** (`sudo`; a sudo-less single-user mode is out of scope for v1 because it collapses key-holder isolation I2)
-- **`util-linux` tools:** `/usr/bin/flock` and `runuser`
+- **`util-linux` tools:** `/usr/bin/flock`, `runuser`, and `setsid` (all gateway-user probes run in a new session with stdin `/dev/null`, pipe-only stdio, clean `env -i`, and `timeout` so gateway-controlled code never inherits root's controlling terminal)
 - **glibc ≥ 2.33**, **`libstdc++.so.6` (`CXXABI_1.3.13`)**, and **`libatomic.so.1`** (Debian 12+, Ubuntu 22.04+/24.04+; Alpine/musl and Debian 11 / Ubuntu 20.04 are rejected at preflight because `udx-native` / `sodium-native` require glibc ≥ 2.33)
 - **Hermes CLI** supporting `hermes gateway tickets --probe` protocol 1
 
@@ -86,7 +86,7 @@ sudo sh install.sh \
 
 ## Staging, Upgrade, Reconcile & Rollback
 
-Every install and upgrade downloads the release tarball and `SHA256SUMS` over TLS 1.2+, verifies SHA-256 **before** unpacking, inspects tar entries to reject traversal/links, unpacks with `tar --no-same-owner`, normalizes ownership to `root:root` (`chmod -R go-w`), runs the bundled Node `--smoke-test` gate as `nobody`, and only then atomically switches `/opt/hermes-p2p/current` via `mv -Tf`. The prior release target is saved at `/opt/hermes-p2p/previous`.
+Every install and upgrade runs under `umask 022`, downloads the release tarball and `SHA256SUMS` over TLS 1.2+, verifies SHA-256 **before** unpacking, inspects tar entries (accepting normal relative symlinks confined inside the archive root while failing closed on escaping symlinks, traversal, special files, or tar/awk errors), unpacks with `tar --no-same-owner`, normalizes ownership to `root:root` (`chmod -R go-w`), runs the bundled Node `--smoke-test` gate as `nobody`, and only then atomically switches `<prefix>/current` via `mv -Tf`. The prior release target is saved at `<prefix>/previous` (and `rollback` swaps `current` and `previous`). Custom `--prefix` values are persisted in `/etc/hermes-p2p/<inst>.env` and honored automatically by `reconcile`, `upgrade`, `rollback`, and `uninstall`.
 
 ```sh
 # Upgrade to a newer version (preserves previous release, restarts only package units):
@@ -110,8 +110,8 @@ sudo systemctl restart hermes-p2p-ticketer@default.service hermes-p2p@default.se
 ## Running CLI Commands as Root vs Key Holder
 
 - **State & pairing commands** (`sudo hermes-p2p --instance default invite`): the CLI reads `KEYHOLDER_USER` from the root-owned `/etc/hermes-p2p/default.env` and re-execs via `runuser -u hermes-p2p-default --` (clearing supplementary groups) **before opening any state file**.
-- **`doctor`** (`sudo hermes-p2p doctor [--json]`): runs host systemd/unit checks as root, inspects `HERMES_HOME` as `GATEWAY_USER` via `runuser`, runs key-holder state/runtime checks as `KEYHOLDER_USER` via `runuser`, and merges all checks into a single exit code and a single JSON document.
-- **`backup` / `restore`**: root quiesces `hermes-p2p@<inst>.service` (aborting immediately if stop fails), streams archive bytes over `stdout`/`stdin` to/from the dropped key-holder process (so the key holder never accesses host archive paths; output archives are created `0600` owned by the invoking user), and restarts the unit afterward only if it was active beforehand.
+- **`doctor`** (`sudo hermes-p2p doctor [--json]`): runs host systemd/unit checks as root, inspects `HERMES_HOME` as `GATEWAY_USER` via `setsid -w` + `runuser` + `env -i` (never sharing root's controlling terminal), runs key-holder state/runtime checks as `KEYHOLDER_USER` via `runuser` (including `--keyholder-only`), and merges all checks into a single exit code and a single JSON document.
+- **`backup` / `restore`**: root positively verifies `hermes-p2p@<inst>.service` is `inactive`/`failed` (aborting immediately on stop or query failure), streams archive bytes over `stdout`/`stdin` to/from the dropped key-holder process (so the key holder never accesses host archive paths; output archives are created `0600` owned by the invoking user), refuses to restart the unit if an interrupted restore leaves `.restore.journal`, and supports `restore --rollback`.
 
 ---
 

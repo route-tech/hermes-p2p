@@ -38,13 +38,14 @@ sh install.sh --mode docker --container <hermes-container-name>
 ```
 
 What the installer does:
-1. Inspects only selected fields of the target container (ID, `RepoDigests`/image ID, network mode, mounts, `HERMES_HOME`, `HERMES_UID`/`HERMES_GID`/`PUID`/`PGID` — never prints unrelated environment variables).
-2. Determines the **real** gateway UID:GID by combining explicit `HERMES_UID`/`PUID` env keys with a constrained one-shot check in your pinned Hermes image (never silently guesses `10000`; fails closed unless `--gateway-uid` / `--gateway-gid` are supplied explicitly).
-3. Pins `hermes-p2p-ticketer` to the Hermes image's immutable `RepoDigest` (`@sha256:...`), or to its local image ID with an explicit warning when no `RepoDigest` exists.
-4. Writes the Compose project and metadata atomically to:
+1. Discovers Hermes gateway containers while excluding `hermes-p2p` managed containers and companion dashboard containers (such as `hermes-dashboard` from upstream's stock `docker-compose.yml`), so `curl ... | sh -s -- --mode docker` selects the `hermes` gateway cleanly even without a TTY.
+2. Inspects only selected fields of the target container (ID, `RepoDigests`/image ID, network mode, mounts, `HERMES_HOME`, `HERMES_UID`/`HERMES_GID`/`PUID`/`PGID` — never prints unrelated environment variables).
+3. Verifies the **real** gateway UID:GID strictly from verified credentials: `stat` of the live `gateway.sock` (`S_ISSOCK`, non-symlink) via a read-only mount and/or a constrained mountless one-shot in your pinned Hermes image executing the image's privilege-drop logic (`s6-setuidgid`) to report `id -u`:`id -g` (cross-checking both when present). Never trusts directory ownership or unverified image metadata; fails closed unless `--gateway-uid` / `--gateway-gid` are supplied explicitly.
+4. Pins `hermes-p2p-ticketer` to the Hermes image's immutable `RepoDigest` (`@sha256:...`), or to its local image ID with an explicit warning when no `RepoDigest` exists.
+5. Writes the Compose project and metadata atomically to:
    - Root: `/opt/hermes-p2p/docker/<inst>/` + host shim `/usr/local/bin/hermes-p2p`
    - Non-root `docker`-group user: `~/.config/hermes-p2p/docker/<inst>/` + host shim `~/.local/bin/hermes-p2p`
-5. Initializes volumes, generates `server.seed` once via `docker run --rm --network none` (never `docker compose run --network none`), and starts the stack.
+6. Initializes volumes, generates `server.seed` once via `docker run --rm --network none` (never `docker compose run --network none`), and starts the stack.
 
 ### Escape Hatch: Ticketer Network Access
 
@@ -85,7 +86,7 @@ Run:
 hermes-p2p reconcile
 ```
 
-This re-inspects your Hermes container by name, updates the pinned 64-hex container ID, pinned Hermes image digest/ID, and network mode in Compose, and recreates only the `hermes-p2p` package containers. `hermes-p2p doctor` also detects and flags a stale container ID pin, aggregating host and key-holder checks into a single exit code and valid JSON report (`--json`).
+This re-inspects your Hermes container by name, updates the pinned 64-hex container ID, pinned Hermes image digest/ID, and network mode in Compose, and recreates only the `hermes-p2p` package containers. (If your Hermes home mount path or gateway UID changed, re-run `sh install.sh --mode docker --upgrade`.) `hermes-p2p doctor` also detects and flags a stale container ID pin or Hermes image drift (including on `network_mode: host`), aggregating host and key-holder checks into a single exit code and valid JSON report (`--json`).
 
 ---
 
@@ -94,8 +95,8 @@ This re-inspects your Hermes container by name, updates the pinned 64-hex contai
 The installed `hermes-p2p` host shim splits commands by trust boundary:
 - **Host-side commands** (`reconcile`, `upgrade [--version VER | --image REF]`, `uninstall [--purge-state --confirm-instance NAME]`, `backup`, `restore`, `start`, `stop`, host checks of `doctor`) run on the host and strictly filter Docker resources by label (`com.hermes-p2p.managed=true`, `com.hermes-p2p.instance=<inst>`). The key-holder container never has Docker socket access.
 - **Key-holder commands** (`key`, `invite`, `invite-revoke`, `pair`, `unpair`, `list`, `status`, `probe`, key-holder checks of `doctor`) execute via `docker exec` into the running key holder, or automatically fall back to a one-shot `docker run --rm` against the state volume when stopped (forwarding `HERMES_P2P_BOOTSTRAP`, with `--network none` for offline commands and network enabled for `probe`).
-- **`backup` / `restore`**: abort immediately if stopping the key holder fails, stream tar bytes over `stdout`/`stdin` (the container never mounts host archive paths), create backup files with mode `0600` owned by the invoking user, and restart the key holder only if it was running beforehand.
-- **`upgrade`** supports `--version <ver>` and `--image <ref>`, pulls the target image, updates Compose safely without `sed` delimiter injection, re-runs `hermes-p2p-init`, and compares `/relay/.relay-version` so `hermes-p2p-ticketer` is explicitly force-recreated whenever the relay changes.
+- **`backup` / `restore`**: support both `<file.tar>` and `-` (`backup -`, `restore -`), positively verify key-holder quiescence (aborting on stop or `docker ps` query failure), register an `EXIT`/`INT`/`TERM` trap to guarantee container restart after post-stop failures unless `.restore.journal` remains, stream tar bytes over `stdout`/`stdin` (the container never mounts host archive paths), create backup files with mode `0600` owned by the invoking user, and support `restore --rollback`.
+- **`upgrade`** supports `--version <ver>` (preserving registry ports like `registry.local:5000/...` and re-pinning to the pulled image's `@sha256:...` `RepoDigest` when available) and `--image <ref>`, pulls the target image, updates Compose safely without `sed` delimiter injection, re-runs `hermes-p2p-init`, and compares `/relay/.relay-version` so `hermes-p2p-ticketer` is explicitly force-recreated whenever the relay changes.
 - **`uninstall`** requires `--confirm-instance <name>` BEFORE taking containers down when `--purge-state` is requested, and checks `docker volume rm` exit codes before reporting state purged.
 
 ---
@@ -105,3 +106,4 @@ The installed `hermes-p2p` host shim splits commands by trust boundary:
 - **Control socket fallback to `/tmp/hermes-gw-*` (Docker Desktop / VirtioFS / NFS / very long `HERMES_HOME` paths):** If Unix sockets cannot be bound inside `HERMES_HOME`, upstream Hermes binds under `/tmp/hermes-gw-<hash>/control.sock` and writes the path to `HERMES_HOME/gateway.sock.path`. Because `hermes-p2p-ticketer` only mounts `HERMES_HOME`, it cannot reach `/tmp` inside the Hermes container. `install.sh` and `hermes-p2p doctor` detect and report this exact condition; do not broaden mounts to `/tmp` — use a Linux Docker Engine host with a shorter `HERMES_HOME` path on a local filesystem.
 - **Group-writable `HERMES_HOME`:** Because `hermes-p2p-ticketer` runs as a numeric UID without `/etc/passwd` remapping, upstream Hermes refuses a group- or world-writable `HERMES_HOME`. Fix with `chmod go-w <host-bind-path>` (flagged by `hermes-p2p doctor`).
 - **Rootless Docker, Podman, SELinux:** Best-effort support. On SELinux-enforcing hosts with bind mounts, append `:z` (shared) to the Hermes home bind mount on `hermes-p2p-ticketer` if label denials occur. Never use `:z` on sensitive host root directories.
+- **CI Isolation Note (D19):** Automated CI (`e2e:docker-stock-hermes`) runs the stock Hermes image strictly on a `docker network create --internal` network with zero outbound internet access. A live `network_mode: host` stock Hermes container is intentionally not launched inside Docker-in-Docker CI (whose host netns has outbound network access); `network_mode: host` discovery, Compose generation, doctor image-drift detection, and reconcile behavior are verified via canned upstream-compose fixtures in `test/docker.test.mjs` and manual host testing.

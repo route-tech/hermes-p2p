@@ -29,6 +29,7 @@
 - `src/server.mjs`:
   - Updated the missing `server.seed` operator hint to `` `hermes-p2p key` ``.
   - Added allow-listed diagnostic text sanitization (`KNOWN_TICKETER_ERROR_CODES`, safe protocol numbers, allow-listed `spawn_failed` codes) strictly at log and `status.json` output boundaries. Runtime control flow (retries, generation replacement, unknown upstream error code handling, and client HTTP replies) is preserved identically to `73701dd`.
+  - **Narrowly scoped D2 exception (startup refusal only):** at process startup (`loadAndValidateIdentity()`), before opening `server.seed` or binding HyperDHT, `src/server.mjs` checks via `lstatSync` whether `<stateDir>/.restore.journal` exists and exits immediately with a clear recovery hint if present (failing closed on non-ENOENT errors). This guarantees an interrupted or failed restore can never start serving mixed identity/authorization state while leaving all post-startup wire protocol, ticket minting, and runtime control flow byte-for-byte equivalent to `73701dd`.
 - `src/ticket-relay.mjs`:
   - Added validated `--socket-mode 0600|0660` (and `HERMES_P2P_SOCKET_MODE`, default `0600`); rejects any other mode with exit code `2`.
   - Wrapped `server.listen(sockPath)` with temporary `process.umask(0o177)` (restored on listen/error) before `chmodSync` so the Unix socket is never momentarily group/world-accessible.

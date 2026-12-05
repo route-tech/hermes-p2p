@@ -84,10 +84,13 @@ hermes-p2p unpair "My Phone"
 
 ```sh
 hermes-p2p backup ./hermes-p2p-backup.tar
+# Or stream raw tar to stdout (`-`): hermes-p2p backup - > ./hermes-p2p-backup.tar
 # Store encrypted off-host! Never run the same identity on two hosts simultaneously.
 
-# Restore onto a fresh host (use --force to replace an existing identity; saves a recovery copy):
+# Restore onto a fresh host (use --force to replace an existing identity; journaled with recovery copy):
 hermes-p2p restore ./hermes-p2p-backup.tar
+# If a restore is interrupted, server.mjs and CLI fail closed until rolled back or re-run:
+# hermes-p2p restore --rollback
 ```
 
 ---

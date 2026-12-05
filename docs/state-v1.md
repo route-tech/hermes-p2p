@@ -11,7 +11,7 @@ Default locations:
 - **Docker:** named volume `hermes-p2p-<instance>-state` mounted at `/p2p-state` (`0700 <gw_uid>:<gw_gid>`)
 - **Override (tests / power users / migration):** `--state DIR` or `HERMES_P2P_STATE=DIR`
 
-The state directory must **always** reside outside every Hermes home directory (enforced centrally across all CLI commands before any state access).
+The state directory must **always** reside outside every Hermes home directory (enforced centrally across all CLI commands — both reads and writes, including `list`, `status`, and `probe` — before any state access).
 
 | Path | Mode | Max `nlink` | Description |
 |---|---|---|---|
@@ -23,6 +23,7 @@ The state directory must **always** reside outside every Hermes home directory (
 | `invites/` | `0700` | — | Pending invite records (`<32-hex-id>.json`, `0600`). Stores `listener_seed`, `listener_public_key`, `auth_sha256`, `label`, `created_at`, `expires_at` — **never** plaintext `t` or `auth`. |
 | `status.json` | `0600` | `1` | Atomic health snapshot written by `server.mjs` (schema v1 below). |
 | `.allow.lock` | `0600` | `1` | Advisory `flock(2)` lock file for host-side CLI mutations. |
+| `.restore.journal` | `0600` | `1` | Transactional restore marker written & fsynced before any live-state mutation and removed only after post-restore consistency verification succeeds. While present, `server.mjs` refuses startup and all CLI state commands fail closed until rolled forward (`restore <archive.tar> --force`) or rolled back (`restore --rollback`). |
 | `.recovery.<stamp>.<rand>/` | `0700` | — | Recovery snapshot saved inside `<stateDir>` before `--force` restore overwrites existing state (works under root-owned `0711` VPS parents and Docker read-only rootfs). |
 
 ---
@@ -115,6 +116,11 @@ All `--json` outputs include `"schema_version": 1`.
 - `redeemed/<id>.json` (when present)
 - `manifest.json` (`classification: "OWNER-EQUIVALENT-SECRET"`, `public_key`, `created_at`)
 
-`invites/` and `status.json` are excluded. `restore` streams archive bytes over `stdin` to the dropped key holder, verifies the sidecar is not running, inspects every tar entry before extraction (rejecting absolute paths, `..`, symlinks, hardlinks, FIFOs, devices, and unexpected entries), validates all destination files/directories against symlinks, fails closed if current `revoked.txt` is corrupt (never treating corrupt revocations as empty), refuses to overwrite an existing `server.seed` without `--force`, saves replaced state to `<stateDir>/.recovery.<stamp>.<rand>/` (`0700`), and:
-- **Different identity (`--force`):** replaces the entire authorization state (`server.seed`, `allow.txt`, `redeemed/`, `revoked.txt`) via crash-safe directory swap — old `redeemed/` records are never merged into the new identity.
-- **Same identity:** unions existing `revoked.txt` with backup revocations (so revocations and manual unpair tombstones are never lost) and stages new `redeemed/` files via `.tmp.red.*` atomic renames.
+`invites/` and `status.json` are excluded. Both VPS and Docker shims support `-` (`backup -` / `restore -`) for raw archive streaming over `stdout`/`stdin`.
+
+### Quiescence & Journaled Restore Atomicity
+- **Positive quiescence:** `backup` and `restore` verify the key holder is actually stopped before proceeding: systemd units must report `inactive` or `failed` (unknown/query errors abort); Docker containers must report stopped/absent via verified `docker ps` (query errors abort, and an `EXIT`/`INT`/`TERM` trap guarantees restarting the key holder after post-stop errors unless `.restore.journal` remains); and direct CLI execution inspects `status.json` (failing closed on corrupt/unreadable/missing-PID metadata, checking PID liveness even when stale, and scanning `/proc` for any running `server.mjs` using `<stateDir>`).
+- **Restore validation & journaling:** `restore` streams archive bytes over `stdin` to the dropped key holder, inspects every tar entry before extraction (rejecting absolute paths, `..`, symlinks, hardlinks, FIFOs, devices, and unexpected entries), validates all destination files/directories against symlinks, fails closed if current `revoked.txt` is corrupt (never treating corrupt revocations as empty), refuses to overwrite an existing `server.seed` without `--force`, saves replaced state to `<stateDir>/.recovery.<stamp>.<rand>/` (`0700`), and writes + fsyncs `<stateDir>/.restore.journal` **before** mutating any live file:
+  - **Different identity (`--force`):** replaces the entire authorization state (`server.seed`, `allow.txt`, `redeemed/`, `revoked.txt`) via crash-safe directory swap — old `redeemed/` records are never merged into the new identity.
+  - **Same identity:** unions existing `revoked.txt` with backup revocations (so revocations and manual unpair tombstones are never lost) and stages new `redeemed/` files via `.tmp.red.*` atomic renames.
+  - **Commit & failure recovery:** `.restore.journal` is unlinked only after verifying post-restore seed and authorization consistency. If `restore` is interrupted or fails mid-flight, `.restore.journal` remains, `server.mjs` refuses startup (and root/Docker wrappers skip automatic restart), every CLI state command fails closed, and the operator can either roll forward by re-running `hermes-p2p restore <archive.tar> --force` (preserving the original recovery copy) or roll back cleanly via `hermes-p2p restore --rollback`.

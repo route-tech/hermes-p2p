@@ -8,7 +8,7 @@
 
 ### I1 — Host & State Confinement
 Host-side CLI operations (`src/state.mjs`, `src/cli.mjs`) never trust paths controlled by the Hermes agent:
-- The P2P state directory lives **outside** every Hermes home directory (`0700`, owned by the key-holder UID), enforced centrally before any state access across all CLI commands.
+- The P2P state directory lives **outside** every Hermes home directory (`0700`, owned by the key-holder UID), enforced centrally before any state access across all CLI commands (both reads and writes, including `list`, `status`, and `probe`).
 - Trusted ancestry is validated lexically from `/` down to the state directory before any access: every ancestor must be a real directory (no symlinks), owned by root or the key holder, and not group/world-writable.
 - All state files are opened with `O_NOFOLLOW | O_NONBLOCK` and checked via `fstat` for regular file type, owner, mode, and link count (`nlink === 1` for `server.seed`, `allow.txt`, `revoked.txt`, `.allow.lock`, and `invites/*.json`; `nlink <= 2` is tolerated and recovered confined to `redeemed/` for crashes between `link(2)` and `unlink(2)`).
 - Writes publish atomically via same-directory temporary files (`O_EXCL`, `0600`) + `fsync` + `rename` + directory `fsync`.
@@ -16,7 +16,7 @@ Host-side CLI operations (`src/state.mjs`, `src/cli.mjs`) never trust paths cont
 - Admin locking uses `flock(2)` on an open file description of `.allow.lock` opened safely by Node (`O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK`, verified `fstat`, then `/usr/bin/flock -x -w 10 3` on inherited fd 3); `/usr/bin/flock` is never asked to open a path.
 - Privilege drop from root happens strictly by `exec` via `runuser -u <keyholder-user> --` (clearing supplementary groups) using the key-holder identity read from the root-owned instance config (`/etc/hermes-p2p/<inst>.env`), **never** from `--state` directory ownership and never in-process via `setuid`/`setgid`.
 - Test-only override environment hooks (`HERMES_P2P_TEST_FORCE_ROOT`, `HERMES_P2P_RUNUSER_BIN`, `HERMES_P2P_FLOCK_BIN`, `HERMES_P2P_NODE`) are ignored whenever real `euid === 0` or running from an installed release directory, and are never forwarded across privilege drops.
-- Backup and restore stream archive bytes over `stdout`/`stdin` across the privilege boundary (the dropped key holder never accesses host archive paths; output archives are created `0600` owned by the invoking user), abort if quiescing fails, validate all destination paths against symlinks, and never copy via symlink-following helpers.
+- Backup and restore positively verify quiescence (aborting on stop or status query failure), stream archive bytes over `stdout`/`stdin` across the privilege boundary (the dropped key holder never accesses host archive paths; output archives are created `0600` owned by the invoking user), validate output directory realpath and trusted ancestry against symlink escapes, and journal restores via `<stateDir>/.restore.journal` so a mid-restore failure fails closed across `server.mjs` and all CLI commands until rolled forward or rolled back (`restore --rollback`).
 
 ### I2 — Key-Holder Isolation
 The key-holder process (`src/server.mjs`) owns `server.seed` and decides peer admission (`(allow.txt ∪ redeemed/*) − revoked.txt`). It **never** sees, mounts, executes, imports, or parses anything controlled by the Hermes agent:
@@ -29,7 +29,7 @@ The key-holder process (`src/server.mjs`) owns `server.seed` and decides peer ad
 ### I3 — Absolute Binary Resolution & Supply-Chain Integrity
 Neither the key holder nor the ticket relay resolves executables through an agent-writable `PATH`:
 - Both Docker services and systemd units invoke `/usr/local/bin/node` (or the bundled `/opt/hermes-p2p/current/node/bin/node`) and the Hermes CLI by absolute path with a sanitized `PATH`.
-- On VPS hosts, `install.sh` validates detected candidate binaries and never executes a gateway-user-writable `hermes` binary as root; capability and real `AF_UNIX` connectivity probes always execute under `runuser -u <gwuser> -- env -i ...`.
+- On VPS hosts, `install.sh` validates detected candidate binaries and never executes a gateway-user-writable `hermes` binary as root or with root's controlling terminal; every gateway-user probe and `doctor` `HERMES_HOME` inspection runs detached in a new session (`setsid`, `</dev/null`, pipe-only stdio, `timeout`, `runuser -u <gwuser> -- env -i ...`) to prevent `TIOCSTI`/terminal-injection attacks.
 - Release tarballs bundle official Node.js binaries verified against vendored `nodejs/release-keys` GPG signatures (`SHASUMS256.txt.sig`) and `SHASUMS256.txt`, are built with `--owner=0 --group=0 --numeric-owner`, and are unpacked by `install.sh` with `--no-same-owner`, normalized to `root:root` (`go-w`), and smoke-tested under `nobody` before atomic activation.
 
 ---
