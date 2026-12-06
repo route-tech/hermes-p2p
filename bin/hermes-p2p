@@ -30,6 +30,7 @@ find_subcmd() {
     if [ "$skip_next" -eq 1 ]; then skip_next=0; continue; fi
     case "$a" in
       -h|--help) want_help=1 ;;
+      --qr|--qr=*|--no-qr|--qr-columns=*|--qr-too-narrow=*|--qr-no-color) ;;
       --instance|-i|--state|--config-dir|--label|--ttl|--bootstrap|--name-hint|--wait|--timeout|--version|--confirm-instance|--tarball|--sha256sums|--root|--prefix|--image|--gateway-uid|--gateway-gid)
         skip_next=1 ;;
       --) break ;;

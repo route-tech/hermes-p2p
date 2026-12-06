@@ -45,7 +45,16 @@ import {
   validateTrustedAncestry
 } from '../src/state.mjs'
 import { runDockerInit } from '../src/init-docker.mjs'
-import { cleanTestEnv, mkTempDir } from './helpers.mjs'
+import { CLI_VALUE_FLAGS, INVITE_VALUE_FLAGS, main as cliMain, parseArgv } from '../src/cli.mjs'
+import {
+  QR_CAPTION,
+  QR_CAPTION_ASCII,
+  QR_FORWARD_VALUE_FLAGS,
+  QR_NO_COLOR_AUTO_NOTE,
+  QR_NO_COLOR_FORCED_NOTE,
+  QR_SGR_BLACK_ON_WHITE
+} from '../src/qr-render.mjs'
+import { cleanTestEnv, mkTempDir, runWithPty } from './helpers.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -1638,4 +1647,415 @@ test('active & journaled restore stage protection (codex 2 / claude 1): sweep re
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('QR invite stream contract matrix (real PTY + injected streams), flags, --json freeze, non-fatal error, and secret leak scan', async () => {
+  const tmp = mkTempDir('p2p-cli-qr-')
+  try {
+    const stateDir = path.join(tmp, 'state')
+    createOrReadKey(stateDir)
+    const seedSecret = fs.readFileSync(path.join(stateDir, 'server.seed'), 'utf8').trim()
+
+    const makeMemStream = (isTTY, columns = undefined) => {
+      let buf = ''
+      return {
+        isTTY,
+        columns,
+        write (chunk) { buf += String(chunk); return true },
+        text () { return buf }
+      }
+    }
+
+    // 1. Flag validation & conflicts exit 2 BEFORE minting any invite
+    const badInvocations = [
+      ['--state', stateDir, 'invite', '--qr=bogus'],
+      ['--state', stateDir, 'invite', '--qr='],
+      ['--state', stateDir, 'invite', '--qr', '--no-qr'],
+      ['--state', stateDir, 'invite', '--qr=ascii', '--no-qr'],
+      ['--state', stateDir, 'invite', '--qr=auto', '--no-qr'],
+      ['--state', stateDir, 'invite', '--qr-columns=19'],
+      ['--state', stateDir, 'invite', '--qr-columns=1001'],
+      ['--state', stateDir, 'invite', '--qr-columns=abc'],
+      ['--state', stateDir, 'invite', '--qr-columns'],
+      ['--state', stateDir, 'invite', '--qr-too-narrow=0'],
+      ['--state', stateDir, 'invite', '--qr-too-narrow=20'],
+      ['--state', stateDir, 'invite', '--qr-too-narrow=abc'],
+      ['--state', stateDir, 'invite', '--qr-columns=80', '--qr-too-narrow=15'],
+      ['--state', stateDir, 'invite', '--qr-only'],
+      ['--state', stateDir, 'invite', '--qr-file', '/tmp/nope.png'],
+      // QR flags outside `invite` MUST be rejected with UsageError (exit 2)
+      ['--state', stateDir, 'list', '--qr'],
+      ['--state', stateDir, '--qr', 'key'],
+      ['--state', stateDir, 'status', '--no-qr'],
+      ['--state', stateDir, 'key', '--qr-columns=80'],
+      ['--state', stateDir, 'key', '--qr-too-narrow=15'],
+      ['--state', stateDir, 'list', '--qr-no-color'],
+      ['--qr', 'version'],
+      ['--qr']
+    ]
+    for (const argv of badInvocations) {
+      const rBad = runCli(argv)
+      assert.equal(rBad.status, 2, `expected exit 2 for ${argv.join(' ')}, got ${rBad.status}: ${rBad.stderr}`)
+    }
+    assert.equal(fs.existsSync(path.join(stateDir, 'invites')), false, 'invalid QR flags must fail BEFORE creating any invite')
+
+    // 2. parseArgv & bin/hermes-p2p scanner handle pre-subcommand and post-subcommand single-token QR flags
+    assert.equal(parseArgv(['--qr=ascii', 'invite']).cmd, 'invite')
+    assert.equal(parseArgv(['--qr=ascii', 'invite']).cmdFlags.qr, 'ascii')
+    assert.equal(parseArgv(['--qr', 'invite']).cmd, 'invite')
+    assert.equal(parseArgv(['--qr', 'invite']).cmdFlags.qr, 'unicode')
+    assert.equal(parseArgv(['--no-qr', 'invite']).cmd, 'invite')
+    assert.equal(parseArgv(['invite', '--qr', '--ttl', '5m']).cmdFlags.ttl, '5m')
+    assert.equal(parseArgv(['invite', '--qr', '--ttl', '5m']).cmdFlags.qr, 'unicode')
+
+    // 3. Real PTY: BOTH stdout & stderr TTY -> auto prints Unicode QR + caption on stderr, exact `code\n` on stdout
+    const rPtyBoth = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'pty-both'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      stdoutTty: true,
+      stderrTty: true,
+      cols: 100
+    })
+    assert.equal(rPtyBoth.status, 0, rPtyBoth.stderr)
+    assert.match(rPtyBoth.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    const ptyCode = rPtyBoth.stdout.trim()
+    const ptyDec = decodeInvite(ptyCode)
+    assert.ok(rPtyBoth.stderr.includes(QR_SGR_BLACK_ON_WHITE), 'both-TTY auto must render coloured QR on stderr')
+    assert.ok(rPtyBoth.stderr.includes('\u2588') || rPtyBoth.stderr.includes('\u2580'), 'both-TTY UTF-8 auto must render Unicode half-blocks')
+    assert.ok(rPtyBoth.stderr.includes(QR_CAPTION), 'both-TTY QR must include security caption')
+    // No plaintext secret or raw invite code in stderr even when QR is shown!
+    for (const secret of [ptyCode, ptyDec.tB64u, ptyDec.authB64u, ptyDec.listenerSeedHex, seedSecret]) {
+      assert.equal(rPtyBoth.stderr.includes(secret), false, 'stderr must NEVER contain plaintext invite secret')
+    }
+
+    // 4. Real PTY: stdout piped + stderr TTY (simulating `CODE=$(hermes-p2p invite)`) -> NO QR on stderr, exact `code\n` on stdout!
+    const rCapture = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'stdout-pipe'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      stdoutTty: false,
+      stderrTty: true,
+      cols: 100
+    })
+    assert.equal(rCapture.status, 0, rCapture.stderr)
+    assert.match(rCapture.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.equal(rCapture.stderr.includes(QR_SGR_BLACK_ON_WHITE), false, 'stdout capture must NOT splash QR onto stderr TTY')
+    assert.equal(rCapture.stderr.includes(QR_CAPTION), false)
+
+    // 5. Real shell `CODE=$(...)` capture gets ONLY the code (zero QR, zero metadata)
+    const rShellCapture = spawnSync('/bin/sh', [
+      '-eu', '-c',
+      'CODE="$("$1" --state "$2" invite --label shell-cap --qr=ascii)"; printf "CAPTURED=%s\\n" "$CODE"',
+      '_', BIN_CLI, stateDir
+    ], { encoding: 'utf8', env: cleanTestEnv({ COLUMNS: '160' }) })
+    assert.equal(rShellCapture.status, 0, rShellCapture.stderr)
+    assert.match(rShellCapture.stdout, /^CAPTURED=hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.ok(rShellCapture.stderr.includes('##'), 'forced --qr=ascii renders ASCII QR on stderr while stdout stays clean')
+
+    // 6. Real PTY: --no-qr suppresses QR even when both stdout & stderr are TTYs
+    const rPtyNoQr = runWithPty(BIN_CLI, ['--no-qr', '--state', stateDir, 'invite', '--label', 'pty-noqr'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      stdoutTty: true,
+      stderrTty: true,
+      cols: 100
+    })
+    assert.equal(rPtyNoQr.status, 0, rPtyNoQr.stderr)
+    assert.match(rPtyNoQr.stdout, /^hermes-p2p-v1:/)
+    assert.equal(rPtyNoQr.stderr.includes(QR_SGR_BLACK_ON_WHITE), false)
+    assert.equal(rPtyNoQr.stderr.includes(QR_CAPTION), false)
+
+    // 7. Real PTY + NO_COLOR=1 in auto mode -> suppressed with exact note
+    const rPtyNoColor = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'pty-nocolor'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8', NO_COLOR: '1' }),
+      stdoutTty: true,
+      stderrTty: true,
+      cols: 100
+    })
+    assert.equal(rPtyNoColor.status, 0, rPtyNoColor.stderr)
+    assert.ok(rPtyNoColor.stderr.includes(QR_NO_COLOR_AUTO_NOTE))
+    assert.equal(rPtyNoColor.stderr.includes('\x1b'), false)
+
+    // 7b. Real PTY + empty NO_COLOR='' -> per no-color.org, empty NO_COLOR does NOT suppress colour!
+    const rPtyEmptyNoColor = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'pty-empty-nocolor'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8', NO_COLOR: '' }),
+      stdoutTty: true,
+      stderrTty: true,
+      cols: 100
+    })
+    assert.equal(rPtyEmptyNoColor.status, 0, rPtyEmptyNoColor.stderr)
+    assert.equal(rPtyEmptyNoColor.stderr.includes(QR_NO_COLOR_AUTO_NOTE), false)
+    assert.ok(rPtyEmptyNoColor.stderr.includes(QR_SGR_BLACK_ON_WHITE))
+    assert.ok(rPtyEmptyNoColor.stderr.includes(QR_CAPTION))
+
+    // 8. Forced --qr=ascii before subcommand (`bin/hermes-p2p --qr=ascii invite`) with NO_COLOR=1 -> uncoloured ASCII + polarity note + pure ASCII caption
+    const rForcedAscii = runCli(['--qr=ascii', '--state', stateDir, 'invite', '--label', 'forced-ascii'], {
+      NO_COLOR: '1',
+      COLUMNS: '160'
+    })
+    assert.equal(rForcedAscii.status, 0, rForcedAscii.stderr)
+    assert.match(rForcedAscii.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.equal(rForcedAscii.stderr.includes('\x1b'), false, 'forced NO_COLOR QR must contain zero ANSI escapes')
+    assert.ok(rForcedAscii.stderr.includes('##'))
+    assert.ok(rForcedAscii.stderr.includes(QR_NO_COLOR_FORCED_NOTE))
+    assert.ok(rForcedAscii.stderr.includes(QR_CAPTION_ASCII))
+    assert.equal(/^[\x00-\x7f]*$/.test(rForcedAscii.stderr), true, 'ASCII-mode stderr output must be pure 7-bit ASCII')
+
+    // 8b. Width comes from stderr only: stdout TTY (60 cols) + stderr pipe + --qr=ascii must NOT suppress at 60 cols!
+    const rStdoutOnlyNarrow = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'stderr-only-width', '--qr=ascii'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      stdoutTty: true,
+      stderrTty: false,
+      cols: 60
+    })
+    assert.equal(rStdoutOnlyNarrow.status, 0, rStdoutOnlyNarrow.stderr)
+    assert.ok(rStdoutOnlyNarrow.stderr.includes('##'), 'piped stderr must not inherit narrow stdout TTY width')
+    assert.equal(rStdoutOnlyNarrow.stderr.includes('too narrow'), false)
+
+    // 9. --json schema is completely unchanged (frozen: NO link field, NO QR art even on TTY or with --qr=ascii)
+    const rJsonTty = runWithPty(BIN_CLI, ['--state', stateDir, 'invite', '--label', 'json-tty', '--json', '--qr=ascii'], {
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      stdoutTty: true,
+      stderrTty: true,
+      cols: 160
+    })
+    assert.equal(rJsonTty.status, 0, rJsonTty.stderr)
+    assert.equal(rJsonTty.stderr, '', '--json must emit nothing to stderr')
+    const jsonDoc = JSON.parse(rJsonTty.stdout)
+    assert.deepEqual(
+      Object.keys(jsonDoc).sort(),
+      ['bootstrap', 'code', 'created_at', 'expires_at', 'id', 'label', 'name_hint', 'schema_version', 'ttl_secs', 'warnings']
+    )
+    assert.equal('link' in jsonDoc, false, '--json schema is frozen and must NOT add a link field')
+
+    // 10. Narrow width (--qr-columns=40 and --qr-too-narrow=15) -> NO QR + exact real width note, exit 0, code printed
+    const rNarrow = runCli(['--state', stateDir, 'invite', '--label', 'narrow', '--qr=unicode', '--qr-columns=40'])
+    assert.equal(rNarrow.status, 0, rNarrow.stderr)
+    assert.match(rNarrow.stdout, /^hermes-p2p-v1:/)
+    assert.match(rNarrow.stderr, /40 cols.*too narrow/i)
+    assert.equal(rNarrow.stderr.includes('\u2588'), false)
+
+    const rVeryNarrow = runCli(['--state', stateDir, 'invite', '--label', 'narrow15', '--qr=unicode', '--qr-too-narrow=15'])
+    assert.equal(rVeryNarrow.status, 0, rVeryNarrow.stderr)
+    assert.match(rVeryNarrow.stdout, /^hermes-p2p-v1:/)
+    assert.match(rVeryNarrow.stderr, /15 cols.*too narrow/i)
+    assert.equal(rVeryNarrow.stderr.includes('20 cols'), false)
+
+    // 11. Injected throwing QR encoder -> invite STILL succeeds (exit 0, code printed, note on stderr)
+    const outFail = makeMemStream(true, 120)
+    const errFail = makeMemStream(true, 120)
+    const rcFail = await cliMain(['--state', stateDir, 'invite', '--label', 'qr-err-nonfatal'], {
+      stdout: outFail,
+      stderr: errFail,
+      env: cleanTestEnv({ TERM: 'xterm-256color', LANG: 'en_US.UTF-8' }),
+      encodeQrFn: () => { throw new Error('simulated QR failure') }
+    })
+    assert.equal(rcFail, 0)
+    assert.match(outFail.text(), /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
+    assert.match(errFail.text(), /could not render QR/i)
+
+    // 12. Help text documents --qr and --no-qr
+    const rHelp = runCli(['--help'])
+    assert.equal(rHelp.status, 0)
+    assert.match(rHelp.stdout, /--qr\[=auto\|unicode\|ascii\]/)
+    assert.match(rHelp.stdout, /--no-qr/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('D6 VPS root re-exec forwards bounded QR argv flags without widening cleanEnv (explicit user flags win)', () => {
+  const tmp = mkTempDir('p2p-vps-qr-reexec-')
+  try {
+    const cfgDir = path.join(tmp, 'etc')
+    const stateDir = path.join(tmp, 'state')
+    fs.mkdirSync(cfgDir, { mode: 0o755 })
+    createOrReadKey(stateDir)
+    fs.writeFileSync(
+      path.join(cfgDir, 'qrinst.env'),
+      `INSTANCE=qrinst\nMODE=systemd\nKEYHOLDER_USER=hermes-p2p-qrinst\nSTATE_DIR=${stateDir}\n`,
+      { mode: 0o644 }
+    )
+
+    const captureFile = path.join(tmp, 'captured.json')
+    const stubRunuser = path.join(tmp, 'stub-runuser')
+    fs.writeFileSync(stubRunuser, `#!/usr/bin/env node
+import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
+const args = process.argv.slice(2)
+const dashIdx = args.indexOf('--')
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  argv: args,
+  childArgv: args.slice(dashIdx + 3),
+  envKeys: Object.keys(process.env).sort(),
+  env: process.env
+}, null, 2))
+const r = spawnSync(args[dashIdx + 1], args.slice(dashIdx + 2), { stdio: 'inherit', env: process.env })
+process.exit(r.status ?? 1)
+`, { mode: 0o700 })
+    fs.chmodSync(stubRunuser, 0o700)
+
+    const runRootPty = (cliArgs, extraEnv, ptyOpts) => {
+      const env = cleanTestEnv({
+        HERMES_P2P_TEST_FORCE_ROOT: '1',
+        HERMES_P2P_RUNUSER_BIN: stubRunuser,
+        ...extraEnv
+      })
+      const r = runWithPty(BIN_CLI, ['--instance', 'qrinst', '--config-dir', cfgDir, ...cliArgs], {
+        env,
+        ...ptyOpts
+      })
+      const cap = JSON.parse(fs.readFileSync(captureFile, 'utf8'))
+      return { r, cap }
+    }
+
+    // 1. Both TTY + UTF-8 -> forwards --qr=unicode + --qr-columns=94; cleanEnv NEVER gets TERM/NO_COLOR/COLUMNS/LC_ALL!
+    const t1 = runRootPty(['invite', '--label', 'root-tty'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      COLUMNS: '77'
+    }, { stdoutTty: true, stderrTty: true, cols: 94 })
+    assert.equal(t1.r.status, 0, t1.r.stderr)
+    assert.ok(t1.cap.childArgv.includes('--qr=unicode'), `expected --qr=unicode in ${JSON.stringify(t1.cap.childArgv)}`)
+    assert.ok(t1.cap.childArgv.includes('--qr-columns=94'), `expected --qr-columns=94 in ${JSON.stringify(t1.cap.childArgv)}`)
+    assert.equal('TERM' in t1.cap.env, false, 'cleanEnv must NOT widen to include TERM')
+    assert.equal('NO_COLOR' in t1.cap.env, false, 'cleanEnv must NOT widen to include NO_COLOR')
+    assert.equal('COLUMNS' in t1.cap.env, false, 'cleanEnv must NOT widen to include COLUMNS')
+    assert.equal('LC_ALL' in t1.cap.env, false, 'cleanEnv must NOT widen to include LC_ALL')
+    assert.ok(t1.r.stderr.includes(QR_SGR_BLACK_ON_WHITE))
+    assert.ok(t1.r.stderr.includes(QR_CAPTION))
+
+    // 2. Both TTY + NO_COLOR=1 -> forwards --qr-no-color, prints NO_COLOR suppression note, NO_COLOR not in cleanEnv
+    const t2 = runRootPty(['invite', '--label', 'root-nocolor'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      NO_COLOR: '1'
+    }, { stdoutTty: true, stderrTty: true, cols: 100 })
+    assert.equal(t2.r.status, 0, t2.r.stderr)
+    assert.ok(t2.cap.childArgv.includes('--qr-no-color'))
+    assert.equal('NO_COLOR' in t2.cap.env, false)
+    assert.ok(t2.r.stderr.includes(QR_NO_COLOR_AUTO_NOTE))
+
+    // 3. Stdout piped + stderr TTY -> forwards --no-qr (no QR splashed!)
+    const t3 = runRootPty(['invite', '--label', 'root-pipe'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: false, stderrTty: true, cols: 100 })
+    assert.equal(t3.r.status, 0, t3.r.stderr)
+    assert.ok(t3.cap.childArgv.includes('--no-qr'))
+    assert.equal(t3.r.stderr.includes(QR_CAPTION), false)
+
+    // 4. Both TTY + TERM=dumb -> forwards --qr=ascii + --qr-columns=140
+    const t4 = runRootPty(['invite', '--label', 'root-dumb'], {
+      TERM: 'dumb',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: true, stderrTty: true, cols: 140 })
+    assert.equal(t4.r.status, 0, t4.r.stderr)
+    assert.ok(t4.cap.childArgv.includes('--qr=ascii'))
+    assert.ok(t4.r.stderr.includes('##'))
+
+    // 5. Explicit user --no-qr ALWAYS wins on TTY; explicit --qr=ascii before subcommand ALWAYS wins on non-TTY
+    const t5 = runRootPty(['invite', '--no-qr', '--label', 'root-explicit-noqr'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: true, stderrTty: true, cols: 100 })
+    assert.equal(t5.r.status, 0, t5.r.stderr)
+    assert.equal(t5.cap.childArgv.some(a => a.startsWith('--qr=')), false)
+    assert.equal(t5.r.stderr.includes(QR_CAPTION), false)
+
+    const t6 = runRootPty(['--qr=ascii', 'invite', '--label', 'root-explicit-ascii'], {
+      COLUMNS: '150',
+      NO_COLOR: '1'
+    }, { stdoutTty: false, stderrTty: false })
+    assert.equal(t6.r.status, 0, t6.r.stderr)
+    assert.ok(t6.cap.childArgv.includes('--qr=ascii'))
+    assert.ok(t6.cap.childArgv.includes('--qr-columns=150'))
+    assert.ok(t6.cap.childArgv.includes('--qr-no-color'))
+    assert.equal(t6.r.stderr.includes('\x1b'), false)
+    assert.ok(t6.r.stderr.includes('##'))
+    assert.ok(t6.r.stderr.includes(QR_CAPTION_ASCII))
+
+    // 6. Option values shaped like QR flags stay intact (never rewritten or mistaken for flags)
+    const t7 = runRootPty(['invite', '--label', '--qr=auto', '--name-hint', '--no-qr'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: true, stderrTty: true, cols: 100 })
+    assert.equal(t7.r.status, 0, t7.r.stderr)
+    assert.equal(parseArgv(t7.cap.childArgv).cmdFlags.label, '--qr=auto')
+    assert.equal(parseArgv(t7.cap.childArgv).cmdFlags['name-hint'], '--no-qr')
+    assert.ok(t7.r.stderr.includes(QR_CAPTION))
+
+    const t7Pipe = runRootPty(['invite', '--label', '--qr=auto'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: false, stderrTty: false })
+    assert.equal(t7Pipe.r.status, 0, t7Pipe.r.stderr)
+    assert.equal(parseArgv(t7Pipe.cap.childArgv).cmdFlags.label, '--qr=auto')
+
+    // 7. Repeated --qr flags (--qr=ascii --qr=auto) follow last-flag-wins identically to direct CLI
+    const t8 = runRootPty(['invite', '--qr=ascii', '--qr=auto', '--label', 'repeat-pipe'], {
+      NO_COLOR: '1'
+    }, { stdoutTty: false, stderrTty: false })
+    assert.equal(t8.r.status, 0, t8.r.stderr)
+    assert.equal(t8.r.stderr.includes(QR_NO_COLOR_AUTO_NOTE), false)
+    assert.equal(t8.r.stderr.includes('##'), false)
+
+    // 8. Narrow 15-col TTY forwards --qr-too-narrow=15 and reports real width (15 cols, not 20 cols)
+    const t9 = runRootPty(['invite', '--label', 'root-narrow-15'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8'
+    }, { stdoutTty: true, stderrTty: true, cols: 15 })
+    assert.equal(t9.r.status, 0, t9.r.stderr)
+    assert.ok(t9.cap.childArgv.includes('--qr-too-narrow=15'))
+    assert.match(t9.r.stderr, /15 cols.*too narrow/i)
+    assert.equal(t9.r.stderr.includes('20 cols'), false)
+
+    // 9. Empty NO_COLOR='' on TTY renders coloured QR (per no-color.org)
+    const t10 = runRootPty(['invite', '--label', 'root-empty-nocolor'], {
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      NO_COLOR: ''
+    }, { stdoutTty: true, stderrTty: true, cols: 100 })
+    assert.equal(t10.r.status, 0, t10.r.stderr)
+    assert.ok(t10.cap.childArgv.includes('--qr=unicode'))
+    assert.equal(t10.cap.childArgv.includes('--qr-no-color'), false)
+    assert.ok(t10.r.stderr.includes(QR_SGR_BLACK_ON_WHITE))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('forwarding & subcommand scanner value-flag lists stay in sync with parseArgv', () => {
+  const cliAll = [...CLI_VALUE_FLAGS].sort()
+  const inviteExpected = [...INVITE_VALUE_FLAGS].sort()
+  assert.deepEqual(
+    [...QR_FORWARD_VALUE_FLAGS].sort(),
+    inviteExpected,
+    'src/qr-render.mjs QR_FORWARD_VALUE_FLAGS must match INVITE_VALUE_FLAGS from parseArgv'
+  )
+
+  const extractCaseFlags = (src, fnName) => {
+    const fnRe = new RegExp(`^${fnName}\\(\\) \\{[\\s\\S]*?^\\}`, 'm')
+    const fnMatch = fnRe.exec(src)
+    assert.ok(fnMatch, `function ${fnName} not found`)
+    const lineMatch = /^\s*(--instance\|[^\n)]+)\)/m.exec(fnMatch[0])
+    assert.ok(lineMatch, `value-flag case arm not found in ${fnName}`)
+    return lineMatch[1].split('|').sort()
+  }
+
+  const binSrc = fs.readFileSync(BIN_CLI, 'utf8')
+  const installSrc = fs.readFileSync(path.join(REPO, 'install.sh'), 'utf8')
+
+  assert.deepEqual(
+    extractCaseFlags(binSrc, 'find_subcmd'),
+    cliAll,
+    'bin/hermes-p2p find_subcmd value flags must match parseArgv CLI_VALUE_FLAGS'
+  )
+  assert.deepEqual(
+    extractCaseFlags(installSrc, 'find_subcmd'),
+    cliAll,
+    'install.sh find_subcmd value flags must match parseArgv CLI_VALUE_FLAGS'
+  )
+  assert.deepEqual(
+    extractCaseFlags(installSrc, 'is_invite_value_flag'),
+    inviteExpected,
+    'install.sh is_invite_value_flag must match INVITE_VALUE_FLAGS from parseArgv'
+  )
 })

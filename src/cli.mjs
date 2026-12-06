@@ -43,6 +43,15 @@ import {
   validateInstanceName,
   writeArchiveFileSafe
 } from './state.mjs'
+import { encodePairingLink } from './pairing-link.mjs'
+import {
+  buildForwardedQrArgs,
+  detectTerminalColumns,
+  formatInviteQr,
+  isNoColor,
+  parseQrColumns,
+  parseQrTooNarrow
+} from './qr-render.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -90,7 +99,9 @@ Global options:
 Commands:
   key                                      Print (or create once) the server P2P public key
   invite [--label L] [--ttl 10m] [--bootstrap LIST] [--name-hint NAME]
-                                           Create a single-use pairing invite (code on stdout only)
+         [--qr[=auto|unicode|ascii] | --no-qr]
+                                           Create a single-use pairing invite (code on stdout,
+                                           optional QR on stderr when stdout & stderr are TTYs)
   invite-revoke <id> [--wait SECS]         Revoke a pending invite (or its redeemed device)
   pair <64-hex-pubkey> [label]             Pair a device public key manually
   unpair <64-hex-pubkey|label> [--wait S]  Unpair and revoke a paired device
@@ -173,7 +184,17 @@ function formatExpiredInvites (invExpired) {
   })
 }
 
-function parseArgv (argv) {
+export const CLI_VALUE_FLAGS = new Set([
+  '--instance', '-i', '--state', '--config-dir',
+  '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version',
+  '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image',
+  '--gateway-uid', '--gateway-gid'
+])
+
+// Value-taking flags applicable to `invite` forwarding (excludes `--version`, which is boolean outside `upgrade`).
+export const INVITE_VALUE_FLAGS = new Set([...CLI_VALUE_FLAGS].filter(f => f !== '--version'))
+
+export function parseArgv (argv) {
   const opts = {
     instance: null,
     state: null,
@@ -185,14 +206,11 @@ function parseArgv (argv) {
     cmdArgs: []
   }
 
-  const VALUE_FLAGS = new Set([
-    '--instance', '-i', '--state', '--config-dir',
-    '--label', '--ttl', '--bootstrap', '--name-hint', '--wait', '--timeout', '--version',
-    '--confirm-instance', '--tarball', '--sha256sums', '--root', '--prefix', '--image',
-    '--gateway-uid', '--gateway-gid'
-  ])
+  const VALUE_FLAGS = CLI_VALUE_FLAGS
   const cmdFlags = {}
   const positionals = []
+  let seenQr = false
+  let seenNoQr = false
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -214,6 +232,48 @@ function parseArgv (argv) {
     }
     if (a === '--json') {
       opts.asJson = true
+      continue
+    }
+    if (a === '--qr') {
+      seenQr = true
+      cmdFlags.qr = 'unicode'
+      continue
+    }
+    if (a.startsWith('--qr=')) {
+      const val = a.slice('--qr='.length)
+      if (val !== 'auto' && val !== 'unicode' && val !== 'ascii') {
+        throw new UsageError(`invalid --qr value ${JSON.stringify(val)} (expected auto, unicode, or ascii)`)
+      }
+      seenQr = true
+      cmdFlags.qr = val
+      continue
+    }
+    if (a === '--no-qr') {
+      seenNoQr = true
+      cmdFlags['no-qr'] = true
+      continue
+    }
+    // Internal host-forwarding flags (D6): --qr-columns=20..1000, --qr-too-narrow=1..19, --qr-no-color.
+    if (a.startsWith('--qr-columns=')) {
+      const rawCols = a.slice('--qr-columns='.length)
+      const cols = parseQrColumns(rawCols)
+      if (cols === null) {
+        throw new UsageError(`invalid --qr-columns value ${JSON.stringify(rawCols)} (expected integer 20-1000)`)
+      }
+      cmdFlags['qr-columns'] = cols
+      continue
+    }
+    if (a.startsWith('--qr-too-narrow=')) {
+      const rawCols = a.slice('--qr-too-narrow='.length)
+      const cols = parseQrTooNarrow(rawCols)
+      if (cols === null) {
+        throw new UsageError(`invalid --qr-too-narrow value ${JSON.stringify(rawCols)} (expected integer 1-19)`)
+      }
+      cmdFlags['qr-too-narrow'] = cols
+      continue
+    }
+    if (a === '--qr-no-color') {
+      cmdFlags['qr-no-color'] = true
       continue
     }
     if (a === '--instance' || a === '-i') {
@@ -270,6 +330,26 @@ function parseArgv (argv) {
     } else {
       positionals.push(a)
     }
+  }
+
+  if (seenQr && seenNoQr) {
+    throw new UsageError('cannot combine --qr and --no-qr')
+  }
+  if (cmdFlags['qr-columns'] !== undefined && cmdFlags['qr-too-narrow'] !== undefined) {
+    throw new UsageError('cannot combine --qr-columns and --qr-too-narrow')
+  }
+
+  const usedQrFlag = seenQr
+    ? '--qr'
+    : (seenNoQr
+        ? '--no-qr'
+        : (cmdFlags['qr-columns'] !== undefined
+            ? '--qr-columns'
+            : (cmdFlags['qr-too-narrow'] !== undefined
+                ? '--qr-too-narrow'
+                : (cmdFlags['qr-no-color'] ? '--qr-no-color' : null))))
+  if (usedQrFlag && opts.cmd !== 'invite') {
+    throw new UsageError(`${usedQrFlag} is only supported with the invite command`)
   }
 
   opts.cmdFlags = cmdFlags
@@ -788,12 +868,16 @@ function runHostLifecycleScript (subcmd, opts, _ctx, rawArgv = []) {
   return r.status ?? 1
 }
 
-export async function main (argv = process.argv.slice(2)) {
+export async function main (argv = process.argv.slice(2), io = {}) {
+  const stdoutStream = io.stdout || process.stdout
+  const stderrStream = io.stderr || process.stderr
+  const env = io.env || process.env
+
   let opts
   try {
     opts = parseArgv(argv)
   } catch (e) {
-    console.error(`hermes-p2p: ${e.message}`)
+    stderrStream.write(`hermes-p2p: ${e.message}\n`)
     return 2
   }
 
@@ -851,17 +935,26 @@ export async function main (argv = process.argv.slice(2)) {
       }
     }
     try {
+      const reexecArgs = opts.cmd === 'invite'
+        ? buildForwardedQrArgs(argv, {
+            isStdoutTty: Boolean(stdoutStream.isTTY),
+            isStderrTty: Boolean(stderrStream.isTTY),
+            stderrStream,
+            env,
+            valueFlags: INVITE_VALUE_FLAGS
+          })
+        : argv
       const reexec = maybeReexecAsKeyHolder({
         euid: 0,
         instanceName: instName,
         configDir: opts.configDir,
         scriptPath: fileURLToPath(import.meta.url),
-        rawArgs: argv,
+        rawArgs: reexecArgs,
         requireRootConfig
       })
       if (reexec.reexeced) return reexec.status
     } catch (e) {
-      console.error(`hermes-p2p: privilege drop refused: ${e.message}`)
+      stderrStream.write(`hermes-p2p: privilege drop refused: ${e.message}\n`)
       return 1
     }
   }
@@ -941,7 +1034,7 @@ export async function main (argv = process.argv.slice(2)) {
 
       case 'invite': {
         if (opts.cmdArgs.length > 0) {
-          throw new UsageError('usage: hermes-p2p invite [--label L] [--ttl 10m] [--bootstrap LIST] [--name-hint NAME]')
+          throw new UsageError('usage: hermes-p2p invite [--label L] [--ttl 10m] [--bootstrap LIST] [--name-hint NAME] [--qr[=auto|unicode|ascii] | --no-qr]')
         }
         let bootList = null
         if (ctx.bootstrapRaw && ctx.bootstrapRaw.trim()) {
@@ -978,19 +1071,48 @@ export async function main (argv = process.argv.slice(2)) {
         }
 
         if (opts.asJson) {
-          console.log(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res, warnings }, null, 2))
+          stdoutStream.write(JSON.stringify({ schema_version: SCHEMA_VERSION, ...res, warnings }, null, 2) + '\n')
           return 0
         }
 
-        // D3: Invite code goes to stdout ONLY; all metadata/warnings go to stderr.
-        for (const w of warnings) console.error(`WARNING: ${w}`)
+        // D3/D5: Invite code goes to stdout ONLY; all metadata, warnings, and optional QR go to stderr.
+        for (const w of warnings) stderrStream.write(`WARNING: ${w}\n`)
         const expIso = new Date(res.expires_at * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
         const instFlag = ctx.explicitInstance ? `--instance ${ctx.instanceName} ` : ''
-        console.error(`Invite created: id=${res.id} label=${res.label} expires=${expIso} (in ${formatTtlHuman(res.ttl_secs)})`)
-        console.error('Security: an unused code is a live bearer capability until it expires or is revoked;')
-        console.error('a redeemed code grants persistent owner access until unpaired.')
-        console.error(`Revoke: hermes-p2p ${instFlag}invite-revoke ${res.id}`)
-        console.log(res.code)
+        stderrStream.write(`Invite created: id=${res.id} label=${res.label} expires=${expIso} (in ${formatTtlHuman(res.ttl_secs)})\n`)
+        stderrStream.write('Security: an unused code is a live bearer capability until it expires or is revoked;\n')
+        stderrStream.write('a redeemed code grants persistent owner access until unpaired.\n')
+        stderrStream.write(`Revoke: hermes-p2p ${instFlag}invite-revoke ${res.id}\n`)
+
+        // D5: QR encode/render failures never fail invite creation (exit 0, code printed to stdout).
+        try {
+          const qrMode = opts.cmdFlags['no-qr'] ? 'off' : (opts.cmdFlags.qr || 'auto')
+          const qrCols = opts.cmdFlags['qr-columns'] !== undefined
+            ? opts.cmdFlags['qr-columns']
+            : (opts.cmdFlags['qr-too-narrow'] !== undefined
+                ? opts.cmdFlags['qr-too-narrow']
+                : detectTerminalColumns({ stderrStream, env }))
+          const qrNoColor = Boolean(opts.cmdFlags['qr-no-color']) || isNoColor(env)
+          const hostAutoNoColor = Boolean(opts.cmdFlags['qr-no-color']) && qrMode === 'auto'
+          const link = encodePairingLink(res.code)
+          const qrRes = formatInviteQr(link, {
+            mode: qrMode,
+            isStdoutTty: Boolean(stdoutStream.isTTY),
+            isStderrTty: Boolean(stderrStream.isTTY),
+            columns: qrCols,
+            noColor: qrNoColor,
+            hostAutoNoColor,
+            env,
+            ...(io.encodeQrFn ? { encodeFn: io.encodeQrFn } : {})
+          })
+          if (qrRes.output) {
+            stderrStream.write(qrRes.output)
+          }
+        } catch {
+          try { stderrStream.write('Note: could not render QR code; use the invite code.\n') } catch {}
+        }
+
+        stdoutStream.write(`${res.code}\n`)
         return 0
       }
 

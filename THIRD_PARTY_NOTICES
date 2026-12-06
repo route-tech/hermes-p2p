@@ -76,3 +76,10 @@ inside node_modules/<package>/LICENSE (or LICENSE.md). Because noise-curve-ed@2.
 declares "license": "ISC" in package.json without an upstream LICENSE file, its
 ISC license notice is shipped at licenses/noise-curve-ed-ISC.txt in both release
 tarballs and container images.
+
+3. Vendored Source Components
+   - Project Nayuki QR-Code-generator (MIT License) — src/qrcodegen.mjs
+     - Upstream: https://github.com/nayuki/QR-Code-generator (commit 9a217d443937f60cc56c1458c39a211d7f2d3af5)
+     - Upstream file SHA-256 (typescript-javascript/qrcodegen.ts): 239c01a99206650266402e8fe5dd34739e7d4e7190df215412fa0d3e2365afa2
+     - Full MIT license notice is shipped at licenses/qrcodegen-MIT.txt in both
+       release tarballs and container images.

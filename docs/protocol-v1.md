@@ -1,6 +1,6 @@
 # Protocol Specification (v1 — Frozen)
 
-This document is the normative v1 specification for `hermes-p2p`: transport, peer admission, HTTP/WebSocket proxying, ticket broker IPC, and Invite Protocol v1 (Appendix A). Wire formats, environment variables, and schemas documented here are frozen for `1.x`.
+This document is the normative v1 specification for `hermes-p2p`: transport, peer admission, HTTP/WebSocket proxying, ticket broker IPC, Invite Protocol v1 (Appendix A), and the Pairing Link & QR Envelope (Section 5). Wire formats, environment variables, and schemas documented here are frozen for `1.x`.
 
 ---
 
@@ -108,3 +108,57 @@ Payload object:
    - Success: `{"ok":true,"label":"<label>"}\n`
    - Failure: `{"ok":false,"error":"bad_request|invalid|expired|used|revoked|busy"}\n`
    Failed attempts never burn the invite.
+
+---
+
+## 5. Pairing Link & QR Envelope (v1 — Normative)
+
+Canonical cross-language test vectors live in [`test/p2p-pairing-link-vectors.json`](../test/p2p-pairing-link-vectors.json) (SHA-256 `9871d43d643f0f2b8b034c636d994df6dec82f2cbc751abc71d83adad029ad39`).
+
+### Canonical Writer Format
+Writers emit the exact lowercase URI with an empty path and the Invite Protocol v1 code verbatim (its alphabet `A-Za-z0-9-_.:` is legal in a URI query without percent-encoding):
+
+```text
+hermes-p2p://pair?code=<invite>
+```
+
+There is no link-level version parameter: the inner invite carries its own version (`hermes-p2p-v1:`), and an incompatible future link envelope MUST use a new host.
+
+### Grammar & Reader Normalization
+Two normative entry points exist:
+- **General pairing input parser** (in-app scanner, paste, image import): accepts a `hermes-p2p://pair` link (`from_link: true`) OR a raw `hermes-p2p-v1:` invite code (`from_link: false`).
+- **Link-only parser** (OS custom-scheme deep-link handlers): accepts only a `hermes-p2p://pair` link (`from_link: true`); raw `hermes-p2p-v1:` codes are rejected as `not_hermes`.
+
+### Error Classes & Normative Precedence
+All parser errors map to one of five closed error classes. Error messages MUST be fixed strings and MUST NEVER echo the input or invite secret:
+
+| Error Class | Meaning |
+|---|---|
+| `not_hermes` | Empty input, non-`hermes-p2p:` scheme (and not a `hermes-p2p-v1:` raw code in the general parser), or raw code passed to the link-only parser. |
+| `too_long` | Input exceeds the pre-parse cap of **16,384 UTF-8 bytes** (16 KiB) after trimming outer ASCII whitespace. |
+| `malformed_link` | Any syntax violation on a `hermes-p2p:` URI: non-ASCII, control characters, embedded whitespace, `#fragment` (including empty `#`), opaque form (`hermes-p2p:pair`) or missing `//`, userinfo (`@`), port (`:`), invalid host syntax, extra path beyond empty or single `/`, missing/empty/valueless/duplicate `code`, percent-encoded `code` key (`%63ode`), empty query segment or key, literal `+`, malformed `%` escape, or percent-encoded non-ASCII/control/whitespace inside `code`. |
+| `unsupported_link` | An otherwise syntactically well-formed `hermes-p2p://<host>[/]?...&code=<printable-ascii>` URI whose ASCII-lowercased host is valid hostname syntax other than `pair` (clients advise updating the app). |
+| `invite:<class>` | Inner Invite Protocol v1 failure where `<class>` is the Appendix A error class (`bad_prefix`, `bad_format`, `bad_checksum`, `bad_encoding`, `bad_json`, `duplicate_key`, `unsupported_version`, `bad_field`, `too_long`). |
+
+Strict evaluation order (total precedence: `not_hermes` / `too_long` → `malformed_link` → `unsupported_link` → `invite:<class>`):
+1. **Outer trim:** Strip leading and trailing ASCII whitespace (`0x09`–`0x0D`, `0x20`, i.e., `[ \t\r\n\v\f]`; non-ASCII whitespace such as `U+00A0` NBSP, `U+3000`, and `U+FEFF` BOM MUST NOT be trimmed). If empty → `not_hermes`.
+2. **Pre-parse cap:** If UTF-8 byte length of the trimmed string exceeds `16384` → `too_long`.
+3. **Dispatch:**
+   - If the trimmed string starts with ASCII case-insensitive `hermes-p2p:` → continue to step 4 (link parsing).
+   - Else if using the general input parser AND the trimmed string starts with exact lowercase `hermes-p2p-v1:` → validate directly with Invite Protocol v1 (step 8) with `from_link = false` and `canonical_code` equal to the ASCII-whitespace-stripped invite code.
+   - Else → `not_hermes`.
+4. **Character set & fragment (`malformed_link`):** Every byte in the trimmed link MUST be printable non-space ASCII (`0x21`–`0x7E`, rejecting non-ASCII, controls, `0x7F` DEL, and embedded whitespace), and `#` MUST NOT appear anywhere (even a trailing empty `#`) → else `malformed_link`.
+5. **Authority & path (`malformed_link`):** After the 11-byte `hermes-p2p:` scheme, `//` is mandatory (opaque `hermes-p2p:pair` and single-slash forms → `malformed_link`). Split at the first `?` into `authority_and_path` and optional `query`, then split `authority_and_path` at the first `/` into `authority` and `path`. `authority` MUST be 1–253 ASCII bytes without `@` (userinfo) or `:` (port), composed of `.`-separated labels of 1–63 bytes each matching `^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$` (rejecting underscores, leading/trailing hyphens, empty labels, and IPv6 bracket literals), and `path` MUST be empty `""` or `"/"` (rejecting `"//"` and any subpath) → else `malformed_link`.
+6. **Query syntax & `code` parameter (`malformed_link` — runs BEFORE host dispatch):** `query` MUST be present and non-empty (`malformed_link`). Split on `&`; every segment MUST be non-empty (rejecting leading `&`, `&&`, and trailing `&`) and split at its first `=` into a non-empty `raw_key` and optional `raw_val`. Both `raw_key` and `raw_val` MUST reject literal `+` and malformed `%` escapes (anything not followed by two ASCII hex digits `[0-9A-Fa-f]`). Percent-decode `raw_key` once as raw bytes:
+   - If `raw_key === "code"` (exact lowercase literal): `raw_val` MUST be present and non-empty, and `code` MUST appear at most once (duplicates → `malformed_link`). Percent-decode `raw_val` **exactly once** (`%3A`/`%3a`, `%2B`/`%2b`, etc. accepted); every decoded byte MUST be printable non-space ASCII (`0x21`–`0x7E`, rejecting percent-encoded non-ASCII, controls, `0x7F` DEL, and whitespace).
+   - Otherwise: if the decoded key bytes equal ASCII `code` (e.g., `%63ode`, whether alone, valueless, or alongside a literal `code`) → `malformed_link`. All other syntactically valid unknown parameters (including uppercase `CODE`, empty values, `=` inside values, and arbitrary raw byte `%XX` escapes such as `%FF` or `%00` without UTF-8 validation) are **ignored** (clients MUST NOT act on them).
+   - Exactly one literal `code` parameter MUST have been parsed → else `malformed_link`.
+7. **Host dispatch (`unsupported_link`):** ASCII-lowercase `authority`. Only after steps 4–6 succeed: if the host is not `pair` → `unsupported_link` (runs BEFORE inner invite validation so future envelopes on new hosts report `unsupported_link` rather than `invite:*`).
+8. **Inner invite validation (`invite:<class>`):** Pass the single-decoded `code` (or trimmed raw invite) to the normative Invite Protocol v1 parser (Appendix A: 4096-byte cap, checksum, strict JSON, schema). Any Appendix A error `<class>` maps to `invite:<class>`.
+
+### QR Code Envelope & Capacity
+- **Payload:** The QR symbol encodes the canonical link `hermes-p2p://pair?code=<invite>` in **Byte mode** (UTF-8 / ASCII bytes).
+- **Encoding policy:** Choose the smallest QR Code Model 2 version (1–40) that fits the link at Error Correction Level **L**, then boost error correction (`M`, `Q`, `H`) within that same version when spare capacity allows (`boostEcl`).
+- **Quiet zone:** Standard **4-module** light quiet zone on all four sides.
+- **Capacity bound:** QR Code Model 2 Version 40 ECC-L holds at most **2,953 bytes** in Byte mode (`23`-byte link prefix + up to `2,930`-byte invite code). Because Invite Protocol v1 allows codes up to `4,096` bytes (e.g., long custom bootstrap lists), valid invites whose pairing link exceeds `2,953` bytes cannot be encoded as a single QR symbol; writers MUST print a note and fall back to the text invite code rather than failing invite creation or emitting an animated/multi-part QR.
+- **Security note:** Custom URL schemes (`hermes-p2p://`) are not cryptographically bound to a single app on mobile/desktop operating systems; any locally installed app can register the same scheme. Pairing links carry a live single-use bearer credential, so clients MUST never auto-redeem on link open, and operators should prefer scanning via the in-app scanner rather than the OS camera app (see [`SECURITY.md`](../SECURITY.md)).
