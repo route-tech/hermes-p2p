@@ -5,15 +5,25 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-12-06
+
+### Changed
+- VPS tarball bundles Node 26.14.0 (was 26.12.1), the same release as the pinned Docker base image.
+- Minimum supported Node is now 22 (`engines: >=22`); Node 20 (end-of-life 2026-04-30) is dropped from the relay compatibility matrix.
+
+### Added
+- CI `lint:node-pins` job: fails when the tarball `NODE_VERSION`, the Node inside the digest-pinned `NODE_IMAGE`, the Dockerfile `NODE_IMAGE` default, or the tarball builder default disagree.
+
+### Fixed
+- GitHub release workflow smoke-tests each platform of the pushed multi-arch digest (removes the local image between platforms).
+
+## [1.0.0-rc.1] - 2026-12-05
+
 ### Added
 - Normative pairing link v1 specification (`hermes-p2p://pair?code=<invite>`) in `docs/protocol-v1.md`, single-source Node encoder/parser (`src/pairing-link.mjs`, zero network imports), and canonical cross-language test vectors (`test/p2p-pairing-link-vectors.json`).
 - Vendored Project Nayuki QR-Code-generator (`src/qrcodegen.mjs`, MIT license at `licenses/qrcodegen-MIT.txt`, updated `THIRD_PARTY_NOTICES`) with zero new npm dependencies.
 - Terminal and PNG/PGM QR renderer (`src/qr-render.mjs`) using Byte mode, smallest version at ECC-L with `boostEcl`, 4-module quiet zone, bright-white (`30;107`, with `30;47` fallback for limited-color terminals) SGR Unicode half-blocks and ASCII fallback (with ASCII-only captions/notes), `NO_COLOR` (non-empty per no-color.org)/`TERM=dumb`/narrow-width/capacity handling, non-fatal fallback guarantees, and committed PNG test fixtures under `test/qr-fixtures/`.
 - CLI `invite` QR flags (`--qr[=auto|unicode|ascii]`, `--no-qr`, internal `--qr-columns=N`, `--qr-too-narrow=N`, and `--qr-no-color`; rejected outside `invite` with exit 2), both-TTY auto detection keeping `stdout` strictly `code\n` and `--json` frozen, subcommand scanner updates across `bin/hermes-p2p`, `install.sh`, and `src/cli.mjs`, and bounded host-to-keyholder argv presentation forwarding for VPS `runuser` re-exec and Docker host shims (running and stopped paths, never `docker exec -t`, no widened env allowlists).
-
-## [1.0.0-rc.1] - 2026-12-05
-
-### Added
 - Standalone repository layout (`src/`, `bin/hermes-p2p`, `deploy/docker/`, `deploy/systemd/`, `install.sh`, `Dockerfile`, `docs/`, `licenses/`, `scripts/node-release-keys/`).
 - Mechanical port of `server.mjs`, `ticket-relay.mjs`, `invite.mjs`, `probe.mjs`, `client.mjs`, and the loopback `hyperdht/testnet` self-test suite with frozen wire protocol, exact `73701dd` runtime control flow, invite v1 format, env vars, state layout, and `status.json` schema v1.
 - Canonical golden invite vectors (`test/p2p-invite-vectors.json`, SHA-256 `86d579a9b80e53f45044371e75d48ca54b94db979078ed8abbae18cb1781c6a1`).

@@ -10,7 +10,7 @@ stages:
   - release
 
 variables:
-  NODE_VERSION: "26.12.1"
+  NODE_VERSION: "26.14.0"
   SHELLCHECK_IMAGE: "koalaman/shellcheck-alpine:v0.10.0@sha256:5921d946dac740cbeec2fb1c898747b6105e585130cc7f0602eec9a10f7ddb63"
   DEBIAN_TRIXIE_IMAGE: "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
   NODE_IMAGE: "node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
@@ -96,13 +96,25 @@ test:node26:
       node test/selftest.mjs
       EOF
 
+lint:node-pins:
+  stage: lint
+  image: $NODE_IMAGE
+  script:
+    - |
+      # One Node release for everything we ship: the tarball's NODE_VERSION must equal the
+      # Node inside the digest-pinned image, and the Dockerfile/tarball defaults must match CI.
+      img_node="$(node -p process.versions.node)"
+      [ "$img_node" = "$NODE_VERSION" ] || { echo "NODE_VERSION=$NODE_VERSION but NODE_IMAGE ships Node $img_node: bump both together" >&2; exit 1; }
+      grep -qxF "ARG NODE_IMAGE=$NODE_IMAGE" Dockerfile || { echo "Dockerfile ARG NODE_IMAGE differs from CI NODE_IMAGE" >&2; exit 1; }
+      grep -qxF "NODE_VERSION=\"$NODE_VERSION\"" scripts/build-tarball.sh || { echo "scripts/build-tarball.sh default NODE_VERSION differs from CI NODE_VERSION" >&2; exit 1; }
+      echo "node pins consistent: $NODE_VERSION"
+
 test:relay-matrix:
   stage: test
   image: $RELAY_NODE_IMAGE
   parallel:
     matrix:
       - RELAY_NODE_IMAGE:
-          - "node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0"
           - "node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
           - "node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f"
           - "node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"

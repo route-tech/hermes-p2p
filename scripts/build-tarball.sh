@@ -3,12 +3,12 @@
 #
 # Usage:
 #   scripts/build-tarball.sh --version 1.0.0-rc.1 --arch amd64 \
-#     [--node-version 26.12.1] [--out-dir dist] [--install-sh path/to/install.sh]
+#     [--node-version 26.14.0] [--out-dir dist] [--install-sh path/to/install.sh]
 set -eu
 
 VERSION=""
 ARCH=""
-NODE_VERSION="26.12.1"
+NODE_VERSION="26.14.0"
 OUT_DIR="dist"
 INSTALL_SH_SRC=""
 

@@ -702,7 +702,7 @@ test('real scripts/build-tarball.sh artifact (including npm .bin symlinks) passe
   const tmp = mkTempDir('p2p-real-tarball-')
   try {
     // 1. Build a local fake Node tarball with the exact official Node layout (bin/node + LICENSE)
-    const nodeVer = '26.12.1'
+    const nodeVer = '26.14.0'
     const nodeBase = `node-v${nodeVer}-linux-x64`
     const fakeNodeStage = path.join(tmp, 'node-src', nodeBase)
     fs.mkdirSync(path.join(fakeNodeStage, 'bin'), { recursive: true })

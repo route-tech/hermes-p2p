@@ -13,7 +13,7 @@
 | `p2p-sidecar/client.mjs` | `src/client.mjs` | Mechanical port (unchanged). |
 | `p2p-sidecar/selftest.mjs` | `test/selftest.mjs` | Mechanical port; script/import paths updated for `src/` + `test/`; isolated test environment; stabilized linger close timeout on burst test. |
 | `p2p-sidecar/test/p2p-invite-vectors.json` | `test/p2p-invite-vectors.json` | Copied byte-identically (SHA-256 `86d579a9b80e53f45044371e75d48ca54b94db979078ed8abbae18cb1781c6a1`); canonical copy now lives here. |
-| `p2p-sidecar/package.json` | `package.json` | Renamed to `hermes-p2p`, `version` `1.0.0-rc.1`, `private: false`, `license: MIT`, `bin`, `engines: { node: ">=20" }`, exact pins preserved (`hyperdht@6.37.0`, `b4a@1.9.0`). |
+| `p2p-sidecar/package.json` | `package.json` | Renamed to `hermes-p2p`, `version` `1.0.0-rc.1`, `private: false`, `license: MIT`, `bin`, `engines: { node: ">=22" }`, exact pins preserved (`hyperdht@6.37.0`, `b4a@1.9.0`). |
 | `p2p-sidecar/package-lock.json` | `package-lock.json` | Copied lockfile with updated root package metadata only; all 57 resolved dependency pins and integrity hashes preserved. |
 | Original CLI/state module | `src/state.mjs`, `src/cli.mjs`, `bin/hermes-p2p` | Re-implemented in Node.js with parity verified against golden transcripts (and live differential tests when a reference checkout is provided). |
 | Original doctor checks | `src/doctor.mjs` | Re-implemented in Node.js split across host, key-holder, and relay-reported groups with merged exit code and JSON output. |
