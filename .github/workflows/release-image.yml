@@ -99,9 +99,12 @@ jobs:
           REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
         run: |
           for plat in linux/amd64 linux/arm64; do
-            docker run --rm --platform "$plat" --network none --read-only --cap-drop ALL \
+            # The local store holds one platform per digest: drop it before pulling the next.
+            docker image rm -f "$REF" >/dev/null 2>&1 || true
+            docker run --rm --pull always --platform "$plat" --network none --read-only --cap-drop ALL \
               --security-opt no-new-privileges "$REF" --smoke-test
           done
+          docker image rm -f "$REF" >/dev/null 2>&1 || true
           docker run --rm --network none --entrypoint /bin/cat "$REF" /usr/local/share/hermes-p2p/version
           docker run --rm --network none --entrypoint /bin/cat "$REF" /opt/hermes-p2p/src/ticket-relay.mjs > /dev/null
 
