@@ -962,7 +962,7 @@ test('VPS hardening: symlink chains/loops/dangling/hardlinks rejected under GNU 
       const cases = [
         { name: 'rel-chain', dir: chain1, wantErr: /UNSAFE_SYMLINK_ESCAPE/ },
         { name: 'crit-chain', dir: chain2, wantErr: /CRITICAL_SYMLINK|UNSAFE_SYMLINK_ESCAPE/ },
-        { name: 'noncrit-chain', dir: chain3, wantErr: /UNSAFE_SYMLINK_ESCAPE/ },
+        { name: 'noncrit-chain', dir: chain3, wantErr: /UNSAFE_SYMLINK_ESCAPE|DANGLING_SYMLINK/ }, // either class may fire first: tar entry order follows readdir order, which differs between filesystems
         { name: 'cycle', dir: cycle, wantErr: /SYMLINK_LOOP/ },
         { name: 'dangling', dir: dangling, wantErr: /DANGLING_SYMLINK/ },
         { name: 'hardlink', dir: hardlink, wantErr: /UNSAFE_TYPE|UNSAFE_HARDLINK/ }

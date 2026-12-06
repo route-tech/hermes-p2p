@@ -84,7 +84,7 @@ test:node26:
   stage: test
   image: $NODE_IMAGE
   script:
-    - apt-get update && apt-get install -y --no-install-recommends python3 python3-yaml
+    - apt-get update && apt-get install -y --no-install-recommends python3 python3-yaml xz-utils
     - npm ci --ignore-scripts
     - chown -R node:node .
     - |
