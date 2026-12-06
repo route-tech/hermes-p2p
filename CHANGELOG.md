@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to `hermes-p2p` will be documented in this file.
+Versioning follows [Semantic Versioning](https://semver.org/).
+
+## [1.0.0-rc.1] - 2026-12-05
+
+### Added
+- Standalone repository layout (`src/`, `bin/hermes-p2p`, `deploy/docker/`, `deploy/systemd/`, `install.sh`, `Dockerfile`, `docs/`, `licenses/`, `scripts/node-release-keys/`).
+- Mechanical port of `server.mjs`, `ticket-relay.mjs`, `invite.mjs`, `probe.mjs`, `client.mjs`, and the loopback `hyperdht/testnet` self-test suite with frozen wire protocol, exact `73701dd` runtime control flow, invite v1 format, env vars, state layout, and `status.json` schema v1.
+- Canonical golden invite vectors (`test/p2p-invite-vectors.json`, SHA-256 `86d579a9b80e53f45044371e75d48ca54b94db979078ed8abbae18cb1781c6a1`).
+- Validated `--socket-mode 0600|0660` option and `umask(0o177)` socket creation on `src/ticket-relay.mjs`, plus allow-listed log/`status.json` diagnostic sanitization (without altering `server.mjs` runtime control flow).
+- Zero-addon Node.js CLI (`bin/hermes-p2p`, `src/cli.mjs`) and safe filesystem layer (`src/state.mjs`) with Ed25519 via `node:crypto`, `flock(2)`-by-fd locking on `.allow.lock`, central Hermes-home exclusion, trusted ancestry validation, `redeemed/` `nlink==2` crash recovery, `runuser` exec-only privilege drop, production test-hook lockdown, streaming `backup`/`restore` with crash-safe identity replacement and revocation preservation, and versioned `--json` output.
+- Committed golden parity transcripts (`test/reference/transcripts.json`, including real CLI `list --json`, `status --json`, and `invite-revoke`) and bidirectional live differential + `flock(2)` interlock test suite (`test/parity.test.mjs`).
+- Split `doctor` diagnostics (`src/doctor.mjs`) merging host, gateway-user, key-holder (including ancestor/child/mountRoot `/proc/self/mountinfo` isolation and local duplicate-seed scans), and relay-reported checks into a single exit code and JSON document on both VPS and Docker.
+- Isolated Docker Compose stack (`src/init-docker.mjs`, multi-arch `Dockerfile`, `deploy/docker/compose.p2p.yml`), Docker installer branch with verified UID detection, `RepoDigest` pinning, `docker run --network none` seed generation, and host shim (`reconcile`, `upgrade`, `uninstall`, streaming `backup`/`restore`, merged `doctor`).
+- Hardened Linux VPS systemd template units (`hermes-p2p@.service`, `hermes-p2p-ticketer@.service`), quote-aware stock unit and `/proc` discovery with bounded `AF_UNIX` connectivity probe, per-instance user/IPC group provisioning, tmpfiles, ELF/glibc preflight, SHA-256 + `--no-same-owner` + `root:root` + non-root `--smoke-test` staging gate, and host-side `upgrade`, `rollback`, `reconcile`, and `uninstall` via installed `libexec/install.sh`.
+- Digest-pinned GitLab CI pipeline (`.gitlab-ci.yml`), POSIX `awk` single-source placeholder substitution + D18 pre-push guard (`scripts/release-vars.sh`), tarball builder with vendored `nodejs/release-keys` GPG verification and bundled licenses (`scripts/build-tarball.sh`), and Python AST upstream route-drift checker (`scripts/check-route-drift.py`, `scripts/check-route-drift.mjs`).
