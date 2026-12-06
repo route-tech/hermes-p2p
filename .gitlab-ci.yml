@@ -195,7 +195,7 @@ build:image:
       alias: docker
   script:
     - docker run --privileged --rm "$BINFMT_IMAGE" --install arm64
-    - docker buildx create --use --name p2p-builder
+    - docker context create p2p-ctx && docker buildx create --use --name p2p-builder p2p-ctx
     - |
       docker buildx build \
         --platform linux/amd64,linux/arm64 \
@@ -571,7 +571,7 @@ release:prepare:
       docker run --privileged --rm "$BINFMT_IMAGE" --install arm64
       # Push multi-arch image ONLY by immutable digest first (NO public tags moved yet!)
       printf '%s\n' "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-      docker buildx create --use --name release-builder
+      docker context create release-ctx && docker buildx create --use --name release-builder release-ctx
       docker buildx build \
         --platform linux/amd64,linux/arm64 \
         --build-arg "APP_VERSION=${VER}" \

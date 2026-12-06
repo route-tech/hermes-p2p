@@ -544,8 +544,23 @@ test('doctor: reports exit-78 restore journal refusal on systemd & Docker, and e
     assert.equal(res.error, 'ETIMEDOUT')
     const gpid = Number(fs.readFileSync(childPidFile, 'utf8').trim())
     assert.ok(Number.isInteger(gpid) && gpid > 1)
-    let alive = true
-    try { process.kill(gpid, 0) } catch (e) { if (e.code === 'ESRCH') alive = false }
+    // SIGKILL delivery is asynchronous, and in containers whose PID 1 does not reap
+    // orphans the killed grandchild lingers as a zombie: poll briefly and count a
+    // zombie (state Z/X in /proc/<pid>/stat) as dead.
+    const isAlive = (pid) => {
+      try { process.kill(pid, 0) } catch (e) { if (e.code === 'ESRCH') return false; throw e }
+      try {
+        const st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+        const state = st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3)
+        if (state === 'Z' || state === 'X') return false
+      } catch { return false }
+      return true
+    }
+    let alive = isAlive(gpid)
+    for (let i = 0; alive && i < 40; i++) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+      alive = isAlive(gpid)
+    }
     assert.equal(alive, false, `grandchild pid ${gpid} must be SIGKILLed when setsid process group times out`)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
