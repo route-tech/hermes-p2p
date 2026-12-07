@@ -2768,6 +2768,7 @@ dhtInstance = dht
 
 function createDhtServer () {
   return dht.createServer({
+    // Server-side SocketRoutes entries live as long as the underlying UDX socket (bounded by paired allowlist; server never dials out).
     reusableSocket: true,
     firewall (remotePublicKey) {
       const peerHex = b4a.toString(remotePublicKey, 'hex').toLowerCase()
@@ -3043,6 +3044,8 @@ function scheduleAnnounceCheck () {
       writeStatus()
       return
     }
+    // dht-rpc doesn't emit nat-update when firewalled flips without a host/port change.
+    syncStatusNatIfChanged()
     if (tries >= 20) {
       clearInterval(announcePollTimer)
       announcePollTimer = null

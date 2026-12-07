@@ -2135,8 +2135,10 @@ export function classifyDhtNat (dht) {
   }
   const firewalled = dht.firewalled !== false
   const host = typeof dht.host === 'string' && dht.host.length > 0 ? dht.host : null
-  const port = typeof dht.port === 'number' && Number.isInteger(dht.port) && dht.port >= 0 ? dht.port : 0
-  const randomized = dht.randomized === true || (host !== null && port === 0)
+  const port = typeof dht.port === 'number' && Number.isInteger(dht.port) && dht.port >= 0 && dht.port <= 65535
+    ? dht.port
+    : null
+  const randomized = dht.randomized === true || (dht.randomized === undefined && host !== null && port === 0)
 
   if (randomized) {
     return { firewalled, nat_type: 'random' }
@@ -2149,7 +2151,7 @@ export function classifyDhtNat (dht) {
   if (samplerSize !== null && samplerSize < 2) {
     return { firewalled: true, nat_type: 'unknown' }
   }
-  if (host !== null && port > 0) {
+  if (host !== null && port !== null && port > 0) {
     return { firewalled: true, nat_type: 'consistent' }
   }
   return { firewalled: true, nat_type: 'unknown' }

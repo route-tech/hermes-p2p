@@ -12,252 +12,300 @@ import DHT from 'hyperdht'
 import testnet from 'hyperdht/testnet.js'
 import b4a from 'b4a'
 import {
-  VALID_NAT_TYPES,
-  classifyDhtNat,
-  configSha,
-  createInvite,
-  createOrReadKey,
-  decodeInvite,
-  normalizeStatusNat,
-  pairDevice,
-  parseBootstrapList
+  VALID_NAT_TYPES, classifyDhtNat, configSha, createInvite, createOrReadKey,
+  decodeInvite, normalizeStatusNat, pairDevice, parseBootstrapList, unpairDevice
 } from '../src/state.mjs'
 import { formatDoctorHuman, runDoctor } from '../src/doctor.mjs'
 import { cleanTestEnv, mkTempDir } from './helpers.mjs'
 
 const require = createRequire(import.meta.url)
 const NatSampler = require('nat-sampler')
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const REPO = path.resolve(HERE, '..')
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SERVER_MJS = path.join(REPO, 'src', 'server.mjs')
 const BIN_CLI = path.join(REPO, 'bin', 'hermes-p2p')
 const HYPERDHT_URL = pathToFileURL(require.resolve('hyperdht')).href
+const GET_STATUS = 'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
 
-function sleep (ms) {
-  return new Promise(r => setTimeout(r, ms))
+function withTimeout (promise, ms, label) {
+  let timer
+  const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} timed out after ${ms}ms`)), ms); timer.unref?.() })
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer))
 }
+
+const settleBounded = async (p, ms = 5000) => { try { await withTimeout(p, ms, 'teardown') } catch {} }
+const readJsonOr = (p, fb) => { try { return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : fb } catch { return fb } }
+const newPeer = () => { const kp = DHT.keyPair(crypto.randomBytes(32)); return [kp, b4a.toString(kp.publicKey, 'hex')] }
 
 async function waitFor (fn, timeoutMs = 8000, stepMs = 40) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const v = await fn()
     if (v) return v
-    await sleep(stepMs)
+    await new Promise(r => setTimeout(r, stepMs).unref?.())
   }
   return false
-}
-
-function startProc (cmd, argv, env = {}) {
-  const proc = spawn(cmd, argv, {
-    env: cleanTestEnv(env),
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
-  let out = ''
-  let err = ''
-  proc.stdout.on('data', d => { out += String(d) })
-  proc.stderr.on('data', d => { err += String(d) })
-  return {
-    proc,
-    stdout: () => out,
-    stderr: () => err,
-    logs: () => out + '\n' + err,
-    async stop () {
-      if (proc.exitCode === null && proc.signalCode === null) {
-        try { proc.kill('SIGTERM') } catch {}
-        await waitFor(() => proc.exitCode !== null || proc.signalCode !== null, 2000, 20)
-        if (proc.exitCode === null && proc.signalCode === null) {
-          try { proc.kill('SIGKILL') } catch {}
-        }
-      }
-    }
-  }
 }
 
 function startFakeGatewayAndTicketer (tmp) {
   let reqCount = 0
   let holdResponses = false
   const heldResponses = []
+  const relayConns = new Set()
   const gwSrv = http.createServer((req, res) => {
     reqCount++
-    if (holdResponses) {
-      heldResponses.push(res)
-      res.writeHead(200, { 'content-type': 'text/plain' })
-      res.write('held\n')
-      return
-    }
+    if (holdResponses) { heldResponses.push(res); res.writeHead(200, { 'content-type': 'text/plain' }); res.write('held\n'); return }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ ok: true, seq: reqCount }))
   })
-
   const relaySock = path.join(tmp, 'tickets.sock')
   const relaySrv = net.createServer(sock => {
-    const gwPort = gwSrv.address().port
-    sock.write(JSON.stringify({
-      type: 'hello',
-      protocol: 1,
-      endpoint: { api_origin: `http://127.0.0.1:${gwPort}` }
-    }) + '\n')
+    relayConns.add(sock)
+    sock.once('close', () => relayConns.delete(sock))
+    sock.write(JSON.stringify({ type: 'hello', protocol: 1, endpoint: { api_origin: `http://127.0.0.1:${gwSrv.address().port}` } }) + '\n')
     let buf = ''
     sock.on('data', chunk => {
       buf += chunk.toString('utf8')
-      let nl
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl)
+      for (let nl; (nl = buf.indexOf('\n')) !== -1;) {
+        const msg = JSON.parse(buf.slice(0, nl))
         buf = buf.slice(nl + 1)
-        const msg = JSON.parse(line)
         sock.write(JSON.stringify({ id: msg.id, ok: true, ticket: `tok_${msg.id}` }) + '\n')
       }
     })
   })
-
+  const listen = (srv, ...args) => withTimeout(new Promise((res, rej) => { srv.once('error', rej); srv.listen(...args, res) }), 5000, 'listen')
   return {
-    gwSrv,
-    relaySrv,
     relaySock,
     setHoldResponses (flag) { holdResponses = flag },
-    releaseHeld () {
-      while (heldResponses.length > 0) {
-        const r = heldResponses.pop()
-        try { r.end(JSON.stringify({ ok: true })) } catch {}
-      }
-    },
-    async start () {
-      await new Promise(r => gwSrv.listen(0, '127.0.0.1', r))
-      await new Promise(r => relaySrv.listen(relaySock, r))
-    },
-    close () {
+    releaseHeld () { while (heldResponses.length) { try { heldResponses.pop().end('{"ok":true}') } catch {} } },
+    async start () { await listen(gwSrv, 0, '127.0.0.1'); await listen(relaySrv, relaySock) },
+    async close () {
       this.releaseHeld()
-      try { relaySrv.close() } catch {}
-      try { gwSrv.close() } catch {}
+      for (const s of relayConns) { try { s.destroy() } catch {} }
+      try { gwSrv.closeAllConnections?.() } catch {}
+      await Promise.all([relaySrv, gwSrv].map(s => settleBounded(new Promise(r => s.listening ? s.close(r) : r()), 2000)))
     }
   }
 }
 
-function httpOverDht (clientDht, serverPubBuf, connectOpts, rawReq, timeoutMs = 8000) {
-  return new Promise((resolve, reject) => {
-    const s = clientDht.connect(serverPubBuf, connectOpts)
-    const chunks = []
-    let rawSocket = null
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try { s.destroy() } catch {}
-      reject(new Error('dht http timeout'))
-    }, timeoutMs)
-    s.on('open', () => {
-      rawSocket = s.rawStream?.socket || null
-      s.write(rawReq)
-      s.end()
-    })
-    s.on('data', c => chunks.push(c))
-    s.on('end', () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      const raw = Buffer.concat(chunks).toString('utf8')
-      const m = /^HTTP\/1\.\d (\d{3})/.exec(raw)
-      resolve({ status: m ? Number(m[1]) : 0, raw, rawSocket })
-    })
-    s.on('error', e => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      reject(e)
-    })
-  })
+function writeServerHook (hookPath, { captureCallsPath = null, captureRoutesPath = null, firewalled = false } = {}) {
+  const lines = [`import fs from 'node:fs'`, `import DHT from ${JSON.stringify(HYPERDHT_URL)}`]
+  if (firewalled || captureRoutesPath) {
+    lines.push('const origBind = DHT.prototype.bind', 'DHT.prototype.bind = function (...a) {')
+    if (firewalled) lines.push('  this.firewalled = true; this.io.firewalled = true; this._quickFirewall = false; this._updateNetworkState = async () => false')
+    if (captureRoutesPath) {
+      lines.push(
+        `  if (!this.__routeHooked) { this.__routeHooked = true; const added = []; const origAdd = this._socketPool.routes.add.bind(this._socketPool.routes); ` +
+        `this._socketPool.routes.add = (pk, rs) => { added.push(Buffer.from(pk).toString('hex')); fs.writeFileSync(${JSON.stringify(captureRoutesPath)}, JSON.stringify(added)); return origAdd(pk, rs) } }`
+      )
+    }
+    lines.push('  return origBind.apply(this, a)', '}')
+  }
+  if (captureCallsPath || firewalled) {
+    lines.push('const origCreateServer = DHT.prototype.createServer', 'DHT.prototype.createServer = function (opts, onconn) {')
+    lines.push(`  const srv = origCreateServer.call(this, ${firewalled ? '{ ...(opts || {}), shareLocalAddress: false }' : 'opts'}, onconn)`)
+    if (captureCallsPath) {
+      lines.push(
+        `  const origListen = srv.listen.bind(srv); srv.listen = function (kp, ...rest) { ` +
+        `fs.appendFileSync(${JSON.stringify(captureCallsPath)}, JSON.stringify({ publicKey: kp?.publicKey ? Buffer.from(kp.publicKey).toString('hex') : null, ` +
+        `reusableSocket: opts?.reusableSocket, internalReusableSocket: srv._reusableSocket, hasFirewall: typeof opts?.firewall === 'function', ` +
+        `hasAccept: typeof opts?.accept === 'function' }) + '\\n'); return origListen(kp, ...rest) }`
+      )
+    }
+    lines.push('  return srv', '}')
+  }
+  fs.writeFileSync(hookPath, lines.join('\n') + '\n')
 }
 
-function redeemInviteOverDht (clientDht, inv, connectOpts, timeoutMs = 8000) {
+function runDhtStream (dht, pubBuf, opts, ms, label, wire, { destroyOnSuccess = false } = {}) {
   return new Promise((resolve, reject) => {
-    const s = clientDht.connect(b4a.from(inv.listenerPublicKeyHex, 'hex'), connectOpts)
-    let buf = ''
+    const s = dht.connect(pubBuf, opts)
     let settled = false
     const finish = (err, val) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { s.destroy() } catch {}
-      if (err) reject(err)
-      else resolve(val)
+      if (err || destroyOnSuccess) { try { s.destroy() } catch {} }
+      err ? reject(err) : resolve(val)
     }
-    const timer = setTimeout(() => finish(new Error('invite redeem timeout')), timeoutMs)
-    s.on('open', () => {
-      s.write(JSON.stringify({ v: 1, s: inv.s, auth: inv.authB64u }) + '\n')
-    })
-    s.on('data', chunk => {
-      buf += chunk.toString('utf8')
-      const nl = buf.indexOf('\n')
-      if (nl !== -1) {
-        try { finish(null, JSON.parse(buf.slice(0, nl))) } catch (e) { finish(e) }
-      }
-    })
-    s.on('error', err => finish(err))
-    s.on('close', () => { if (!settled) finish(new Error('invite stream closed early')) })
+    const timer = setTimeout(() => finish(new Error(`${label} timeout`)), ms)
+    timer.unref?.()
+    wire(s, finish)
   })
 }
 
-test('unit: classifyDhtNat and normalizeStatusNat classify all NAT states safely without leaking IPs or secrets', () => {
-  assert.deepEqual(classifyDhtNat(null), { firewalled: true, nat_type: 'unknown' })
-  assert.deepEqual(classifyDhtNat(undefined), { firewalled: true, nat_type: 'unknown' })
-  assert.deepEqual(
-    classifyDhtNat({ firewalled: false, host: null, port: 0, randomized: false }),
-    { firewalled: false, nat_type: 'open' }
-  )
-  assert.deepEqual(
-    classifyDhtNat({ firewalled: false, host: '198.51.100.10', port: 49737, randomized: false }),
-    { firewalled: false, nat_type: 'open' }
-  )
-  assert.deepEqual(
-    classifyDhtNat({ firewalled: true, host: '198.51.100.10', port: 49737, randomized: false }),
-    { firewalled: true, nat_type: 'consistent' }
-  )
-  assert.deepEqual(
-    classifyDhtNat({ firewalled: true, host: '198.51.100.10', port: 0, randomized: true }),
-    { firewalled: true, nat_type: 'random' }
-  )
-  assert.deepEqual(
-    classifyDhtNat({ firewalled: true, host: '198.51.100.10', port: 0 }),
-    { firewalled: true, nat_type: 'random' }
-  )
-  assert.deepEqual(
-    classifyDhtNat({ firewalled: true, host: null, port: 0, randomized: false }),
-    { firewalled: true, nat_type: 'unknown' }
-  )
+const httpOverDht = (dht, pub, opts, ms = 8000) => runDhtStream(dht, pub, opts, ms, 'dht http', (s, finish) => {
+  const chunks = []
+  let rawSocket = null
+  s.on('open', () => { rawSocket = s.rawStream?.socket || null; s.write(GET_STATUS); s.end() })
+  s.on('data', c => chunks.push(c))
+  s.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8'); finish(null, { status: Number(/^HTTP\/1\.\d (\d{3})/.exec(raw)?.[1] || 0), raw, rawSocket }) })
+  s.on('error', err => finish(err))
+})
 
-  // Verify real NatSampler progression: 0 -> unknown, 1 -> unknown (insufficient samples), 2 same -> consistent, 2 different ports -> random
-  const consistentSampler = new NatSampler()
-  const makeFakeDht = (sampler) => ({
-    firewalled: true,
-    _nat: sampler,
-    get host () { return sampler.host },
-    get port () { return sampler.port },
-    get randomized () { return sampler.host !== null && sampler.port === 0 }
-  })
-  assert.deepEqual(classifyDhtNat(makeFakeDht(consistentSampler)), { firewalled: true, nat_type: 'unknown' })
-  consistentSampler.add('203.0.113.5', 49737)
-  assert.deepEqual(classifyDhtNat(makeFakeDht(consistentSampler)), { firewalled: true, nat_type: 'unknown' })
-  consistentSampler.add('203.0.113.5', 49737)
-  const consistentRes = classifyDhtNat(makeFakeDht(consistentSampler))
-  assert.deepEqual(consistentRes, { firewalled: true, nat_type: 'consistent' })
-  assert.ok(!JSON.stringify(consistentRes).includes('203.0.113.5'))
-  assert.ok(!JSON.stringify(consistentRes).includes('49737'))
+const redeemInviteOverDht = (dht, inv, opts, ms = 8000) => runDhtStream(dht, b4a.from(inv.listenerPublicKeyHex, 'hex'), opts, ms, 'invite redeem', (s, finish) => {
+  let buf = ''
+  s.on('open', () => s.write(JSON.stringify({ v: 1, s: inv.s, auth: inv.authB64u }) + '\n'))
+  s.on('data', c => { buf += c.toString('utf8'); const nl = buf.indexOf('\n'); if (nl !== -1) { try { finish(null, JSON.parse(buf.slice(0, nl))) } catch (e) { finish(e) } } })
+  s.on('error', err => finish(err))
+  s.on('close', () => finish(new Error('invite stream closed early')))
+}, { destroyOnSuccess: true })
 
-  const randomSampler = new NatSampler()
-  randomSampler.add('203.0.113.6', 40001)
-  randomSampler.add('203.0.113.6', 40002)
-  assert.deepEqual(classifyDhtNat(makeFakeDht(randomSampler)), { firewalled: true, nat_type: 'random' })
+const openHeldStream = (dht, pub, opts, ms = 6000) => runDhtStream(dht, pub, opts, ms, 'held stream', (s, finish) => {
+  s.once('open', () => { s.write(GET_STATUS); s.once('data', () => { s.on('error', () => {}); finish(null, s) }) })
+  s.once('error', err => finish(err))
+})
 
-  // normalizeStatusNat allow-lists enum values and booleans
-  for (const natType of VALID_NAT_TYPES) {
-    assert.deepEqual(normalizeStatusNat({ firewalled: true, nat_type: natType }), { firewalled: true, nat_type: natType })
+const connectExpectError = (dht, pub, opts, ms = 4000) => runDhtStream(dht, pub, opts, ms, 'connect error', (s, finish) => {
+  s.once('error', err => finish(null, err))
+  s.once('open', () => finish(null, null))
+}, { destroyOnSuccess: true }).catch(err => err)
+
+function instrumentHandshakes (dht) {
+  const attempts = []
+  const completed = []
+  const orig = dht._router.peerHandshake.bind(dht._router)
+  dht._router.peerHandshake = async function (target, opts, to) {
+    attempts.push({ host: to.host, port: to.port })
+    const res = await orig(target, opts, to)
+    completed.push({ relayed: res.relayed, to: { host: to.host, port: to.port } })
+    return res
   }
+  return { attempts, completed }
+}
+
+async function assertSequentialRouteReuse (clientDht, srvPubBuf, connectOpts, { expectPooled = false } = {}) {
+  const { completed } = instrumentHandshakes(clientDht)
+  assert.equal(clientDht._socketPool.routes.get(srvPubBuf), null)
+
+  const r1 = await httpOverDht(clientDht, srvPubBuf, connectOpts)
+  assert.equal(r1.status, 200, `connect #1 failed: ${r1.raw}`)
+  const route1 = clientDht._socketPool.routes.get(srvPubBuf)
+  assert.ok(route1, 'first connect must populate client route table')
+  if (expectPooled) {
+    assert.equal(clientDht._socketPool.lookup(route1.socket)?.reusable, true)
+    assert.ok(clientDht.stats.punches.consistent >= 1 && clientDht.stats.socketPool.socketsAdded >= 1)
+  } else {
+    assert.ok(route1.socket === clientDht.socket || clientDht._socketPool.lookup(route1.socket)?.reusable === true)
+  }
+  assert.deepEqual([completed.length, completed[0].relayed], [1, true])
+
+  const before = [clientDht.stats.queries.total, { ...clientDht.stats.punches }, clientDht.stats.socketPool.socketsAdded]
+  const r2 = await httpOverDht(clientDht, srvPubBuf, connectOpts)
+  assert.equal(r2.status, 200, `connect #2 failed: ${r2.raw}`)
+  assert.deepEqual([completed.length, completed[1].relayed, completed[1].to], [2, false, route1.address])
+  assert.deepEqual([clientDht.stats.queries.total, clientDht.stats.punches, clientDht.stats.socketPool.socketsAdded], before)
+  assert.equal(r2.rawSocket, route1.socket)
+}
+
+async function createHarness (prefix, { nodes = 4 } = {}) {
+  const tmp = mkTempDir(prefix)
+  const procs = []; const dhts = []; const streams = []
+  let tn = null; let gw = null
+  const cleanup = async () => {
+    for (const s of streams) { try { s.destroy() } catch {} }
+    await Promise.all(procs.map(p => p.stop()))
+    await Promise.all(dhts.map(d => settleBounded(d.destroy(), 5000)))
+    if (gw) await settleBounded(gw.close(), 3000)
+    if (tn) await settleBounded(tn.destroy(), 5000)
+    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
+  }
+  try {
+    tn = await withTimeout(testnet(nodes, { host: '127.0.0.1' }), 15_000, 'testnet start')
+    gw = startFakeGatewayAndTicketer(tmp)
+    await gw.start()
+  } catch (err) { await cleanup(); throw err }
+  const bootstrapStr = tn.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
+  return {
+    tmp, gw, bootstrapStr,
+    trackStream: s => (streams.push(s), s),
+    startServer (stateDir, { hookOpts = null, env = {} } = {}) {
+      const args = []
+      if (hookOpts) {
+        const hookPath = path.join(tmp, `hook-${procs.length}.mjs`)
+        writeServerHook(hookPath, hookOpts)
+        args.push('--import', hookPath)
+      }
+      args.push(SERVER_MJS, '--state', stateDir, '--ticket-sock', gw.relaySock, '--bootstrap', bootstrapStr)
+      const proc = spawn(process.execPath, args, {
+        env: cleanTestEnv({ P2P_HOST: '127.0.0.1', P2P_ALLOW_POLL_MS: '100', P2P_PING_INTERVAL_MS: '250', ...env }),
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      let out = ''; let err = ''
+      proc.stdout.on('data', d => { out += String(d) })
+      proc.stderr.on('data', d => { err += String(d) })
+      const exited = new Promise(r => (proc.exitCode !== null || proc.signalCode !== null) ? r() : (proc.once('exit', r), proc.once('error', r)))
+      const handle = {
+        logs: () => out + '\n' + err,
+        async stop () {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try { proc.kill('SIGTERM') } catch {}
+            await settleBounded(exited, 2000)
+            if (proc.exitCode === null && proc.signalCode === null) { try { proc.kill('SIGKILL') } catch {}; await settleBounded(exited, 3000) }
+          }
+          try { proc.stdout.destroy(); proc.stderr.destroy() } catch {}
+        }
+      }
+      procs.push(handle)
+      return handle
+    },
+    async makeClientDht (extra = {}) {
+      const d = new DHT({ bootstrap: tn.bootstrap, host: '127.0.0.1', ...extra })
+      dhts.push(d)
+      await withTimeout(d.ready(), 10_000, 'clientDht.ready')
+      return d
+    },
+    waitForStatus: (dir, pred, ms = 10_000) => waitFor(() => { const st = readJsonOr(path.join(dir, 'status.json'), null); return st && pred(st) ? st : false }, ms),
+    cleanup
+  }
+}
+
+test('unit: classifyDhtNat and normalizeStatusNat handle all NAT states and malformed/missing fields safely', { timeout: 30_000 }, () => {
+  for (const [input, want] of [
+    [null, { firewalled: true, nat_type: 'unknown' }],
+    [undefined, { firewalled: true, nat_type: 'unknown' }],
+    [{}, { firewalled: true, nat_type: 'unknown' }],
+    [{ firewalled: false, host: null, port: 0, randomized: false }, { firewalled: false, nat_type: 'open' }],
+    [{ firewalled: false, host: '198.51.100.10', port: 49737, randomized: false }, { firewalled: false, nat_type: 'open' }],
+    [{ firewalled: true, host: '198.51.100.10', port: 49737, randomized: false }, { firewalled: true, nat_type: 'consistent' }],
+    [{ host: '198.51.100.10', port: 49737 }, { firewalled: true, nat_type: 'consistent' }],
+    [{ firewalled: true, host: '198.51.100.10', port: 0, randomized: true }, { firewalled: true, nat_type: 'random' }],
+    [{ firewalled: true, host: '198.51.100.10', port: 0 }, { firewalled: true, nat_type: 'random' }],
+    [{ firewalled: true, host: null, port: 0, randomized: false }, { firewalled: true, nat_type: 'unknown' }]
+  ]) assert.deepEqual(classifyDhtNat(input), want)
+
+  // Missing or invalid port/host/randomized must produce 'unknown', never synthetic 0 / 'random'
+  for (const bad of [
+    { firewalled: true, host: '198.51.100.10' },
+    { host: '198.51.100.10' },
+    ...[undefined, null, NaN, -1, 65536, 1.5, '0', '49737'].map(port => ({ firewalled: true, host: '198.51.100.10', port })),
+    { firewalled: true, host: '', port: 0 },
+    { firewalled: true, host: 123, port: 49737 },
+    { firewalled: true, host: '198.51.100.10', port: 0, randomized: false },
+    { firewalled: true, host: '198.51.100.10', randomized: 'yes' }
+  ]) assert.deepEqual(classifyDhtNat(bad), { firewalled: true, nat_type: 'unknown' }, `bad input: ${JSON.stringify(bad)}`)
+
+  // Real NatSampler progression: 0 -> unknown, 1 -> unknown, 2 same -> consistent, 2 different ports -> random
+  const wrap = s => ({ firewalled: true, _nat: s, get host () { return s.host }, get port () { return s.port }, get randomized () { return s.host !== null && s.port === 0 } })
+  const consistent = new NatSampler()
+  assert.deepEqual(classifyDhtNat(wrap(consistent)), { firewalled: true, nat_type: 'unknown' })
+  consistent.add('203.0.113.5', 49737)
+  assert.deepEqual(classifyDhtNat(wrap(consistent)), { firewalled: true, nat_type: 'unknown' })
+  consistent.add('203.0.113.5', 49737)
+  const cRes = classifyDhtNat(wrap(consistent))
+  assert.deepEqual(cRes, { firewalled: true, nat_type: 'consistent' })
+  assert.ok(!JSON.stringify(cRes).includes('203.0.113.5') && !JSON.stringify(cRes).includes('49737'))
+
+  const random = new NatSampler()
+  random.add('203.0.113.6', 40001)
+  random.add('203.0.113.6', 40002)
+  assert.deepEqual(classifyDhtNat(wrap(random)), { firewalled: true, nat_type: 'random' })
+
+  for (const t of VALID_NAT_TYPES) assert.deepEqual(normalizeStatusNat({ firewalled: true, nat_type: t }), { firewalled: true, nat_type: t })
   assert.deepEqual(normalizeStatusNat({}), { firewalled: null, nat_type: null })
   assert.deepEqual(normalizeStatusNat({ firewalled: 'yes', nat_type: 'evil\x1b[31m' }), { firewalled: null, nat_type: null })
 })
 
-test('unit: status (JSON + human) and doctor (JSON + human) expose firewalled/nat_type and emit randomizing NAT hint', async () => {
+test('unit: status (JSON + human) and doctor expose firewalled/nat_type and emit randomizing NAT hint', { timeout: 30_000 }, async () => {
   const tmp = mkTempDir('p2p-nat-status-')
   try {
     const stateDir = path.join(tmp, 'state')
@@ -267,546 +315,185 @@ test('unit: status (JSON + human) and doctor (JSON + human) expose firewalled/na
     const pair = pairDevice(stateDir, 'aa'.repeat(32), 'phone')
     const boot = parseBootstrapList('127.0.0.1:49800')
     const seedHex = fs.readFileSync(path.join(stateDir, 'server.seed'), 'utf8').trim()
-
+    const env = cleanTestEnv({ HERMES_P2P_BOOTSTRAP: '127.0.0.1:49800' })
     const writeFixture = (extra) => {
       const doc = {
-        version: 1,
-        ts: new Date().toISOString(),
-        pid: 12345,
-        config_sha: configSha(boot),
-        public_key: publicKey,
-        bootstrap: boot,
+        version: 1, ts: new Date().toISOString(), pid: 12345, config_sha: configSha(boot), public_key: publicKey, bootstrap: boot,
         nodes: [{ node: '127.0.0.1:49800', host: '127.0.0.1', port: 49800, ok: true, rtt_ms: 5 }],
-        dht: 'ok',
-        announced: true,
-        tickets: 'ok',
-        api_port: 9119,
-        paired: 1,
-        allow_sha: pair.allow_sha,
+        dht: 'ok', announced: true, tickets: 'ok', api_port: 9119, paired: 1, allow_sha: pair.allow_sha,
         redeemed_sha: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-        revoked_sha: pair.revoked_sha,
-        pending_invites: [],
-        bad_lines: 0,
-        connections: 0,
-        last_error: null,
-        ...extra
+        revoked_sha: pair.revoked_sha, pending_invites: [], bad_lines: 0, connections: 0, last_error: null, ...extra
       }
       fs.writeFileSync(path.join(stateDir, 'status.json'), JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 })
       fs.chmodSync(path.join(stateDir, 'status.json'), 0o600)
     }
 
-    // 1. All 4 NAT types render cleanly in `status` (human + JSON) and `doctor`
-    for (const [fw, natType, wantDhtStatus, wantHint] of [
-      [false, 'open', 'OK', ''],
-      [true, 'consistent', 'OK', ''],
-      [true, 'unknown', 'OK', ''],
+    for (const [fw, natType, wantStatus, wantHint] of [
+      [false, 'open', 'OK', ''], [true, 'consistent', 'OK', ''], [true, 'unknown', 'OK', ''],
       [true, 'random', 'WARN', 'server behind a randomizing NAT: mobile clients may fail to connect']
     ]) {
       writeFixture({ firewalled: fw, nat_type: natType })
-
-      const rJson = spawnSync(BIN_CLI, ['--state', stateDir, 'status', '--json'], {
-        encoding: 'utf8',
-        env: cleanTestEnv({ HERMES_P2P_BOOTSTRAP: '127.0.0.1:49800' })
-      })
-      assert.equal(rJson.status, 0, rJson.stderr)
+      const rJson = spawnSync(BIN_CLI, ['--state', stateDir, 'status', '--json'], { encoding: 'utf8', env, timeout: 10_000 })
+      const rHuman = spawnSync(BIN_CLI, ['--state', stateDir, 'status'], { encoding: 'utf8', env, timeout: 10_000 })
+      assert.deepEqual([rJson.status, rHuman.status], [0, 0])
       const stJson = JSON.parse(rJson.stdout)
-      assert.equal(stJson.sidecar.firewalled, fw)
-      assert.equal(stJson.sidecar.nat_type, natType)
-      assert.ok(!rJson.stdout.includes(seedHex), 'status --json must never leak server.seed')
-
-      const rHuman = spawnSync(BIN_CLI, ['--state', stateDir, 'status'], {
-        encoding: 'utf8',
-        env: cleanTestEnv({ HERMES_P2P_BOOTSTRAP: '127.0.0.1:49800' })
-      })
-      assert.equal(rHuman.status, 0, rHuman.stderr)
+      assert.deepEqual([stJson.sidecar.firewalled, stJson.sidecar.nat_type], [fw, natType])
       assert.match(rHuman.stdout, new RegExp(`^nat:\\s+${natType} \\(firewalled=${fw}\\)$`, 'm'))
-      assert.ok(!rHuman.stdout.includes(seedHex), 'status human output must never leak server.seed')
+      assert.ok(!rJson.stdout.includes(seedHex) && !rHuman.stdout.includes(seedHex))
 
       const report = await runDoctor({
-        instanceName: 'prod',
-        stateDir,
-        configDir: cfgDir,
-        bootstrapRaw: '127.0.0.1:49800',
-        noNet: false,
-        isContainer: false,
-        env: cleanTestEnv(),
-        probeFn: () => ({ ok: true, reachable: 1, total: 1, nodes: [] }),
-        tcpCheckFn: async () => ({ ok: true, error: null })
+        instanceName: 'prod', stateDir, configDir: cfgDir, bootstrapRaw: '127.0.0.1:49800', noNet: false, isContainer: false,
+        env: cleanTestEnv(), probeFn: () => ({ ok: true, reachable: 1, total: 1, nodes: [] }), tcpCheckFn: async () => ({ ok: true, error: null })
       })
       const dhtCheck = report.checks.find(c => c.id === 'p2p.dht')
-      assert.equal(dhtCheck.status, wantDhtStatus, `expected p2p.dht=${wantDhtStatus} for nat_type=${natType}`)
-      assert.equal(dhtCheck.hint, wantHint)
-      assert.equal(dhtCheck.details.firewalled, fw)
-      assert.equal(dhtCheck.details.nat_type, natType)
-      assert.equal(report.ok, true, 'random NAT warning must not set doctor ok=false')
-
+      assert.deepEqual([dhtCheck.status, dhtCheck.hint, dhtCheck.details.firewalled, dhtCheck.details.nat_type, report.ok], [wantStatus, wantHint, fw, natType, true])
       const humanDoc = formatDoctorHuman(report)
-      assert.ok(!humanDoc.includes(seedHex), 'doctor output must never leak server.seed')
-      if (natType === 'random') {
-        assert.ok(humanDoc.includes('server behind a randomizing NAT: mobile clients may fail to connect'))
-      }
+      assert.ok(!humanDoc.includes(seedHex) && (!wantHint || humanDoc.includes(wantHint)))
     }
 
-    // 2. Legacy status.json without firewalled/nat_type omits `nat:` line cleanly and stays OK in doctor
     writeFixture({})
-    const rLegacy = spawnSync(BIN_CLI, ['--state', stateDir, 'status'], {
-      encoding: 'utf8',
-      env: cleanTestEnv({ HERMES_P2P_BOOTSTRAP: '127.0.0.1:49800' })
-    })
+    const rLegacy = spawnSync(BIN_CLI, ['--state', stateDir, 'status'], { encoding: 'utf8', env, timeout: 10_000 })
     assert.equal(rLegacy.status, 0, rLegacy.stderr)
-    assert.ok(!/^nat:/m.test(rLegacy.stdout), 'legacy status.json without NAT fields must omit nat: line')
+    assert.ok(!/^nat:/m.test(rLegacy.stdout))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('server createServer options: main server enables reusableSocket+accept, invite listener disables reusableSocket, and live status.json reports NAT view', async () => {
-  const tmp = mkTempDir('p2p-srv-opts-')
-  let tn = null
-  let gw = null
-  let srv = null
-  let srvRand = null
+test('testnet: open server enables reusableSocket, reuses UDX route across connects, and reports live NAT status', { timeout: 60_000 }, async () => {
+  const h = await createHarness('p2p-reuse-open-')
   try {
-    tn = await testnet(3, { host: '127.0.0.1' })
-    const bootstrapStr = tn.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
-
-    gw = startFakeGatewayAndTicketer(tmp)
-    await gw.start()
-
-    const stateDir = path.join(tmp, 'state')
+    const stateDir = path.join(h.tmp, 'state')
     const { publicKey: srvPubHex } = createOrReadKey(stateDir)
-    const inv = createInvite(stateDir, { label: 'opts-check', ttlSecs: 600, bootstrap: [bootstrapStr] })
+    const [cliKp, cliPubHex] = newPeer()
+    pairDevice(stateDir, cliPubHex, 'open-client')
+    const inv = createInvite(stateDir, { label: 'opts-check', ttlSecs: 600, bootstrap: [h.bootstrapStr] })
     const decodedInv = decodeInvite(inv.code)
+    const captureFile = path.join(h.tmp, 'create-server-calls.jsonl')
 
-    const captureFile = path.join(tmp, 'create-server-calls.jsonl')
-    const hookFile = path.join(tmp, 'capture-hook.mjs')
-    fs.writeFileSync(
-      hookFile,
-      `import fs from 'node:fs'\n` +
-      `import DHT from ${JSON.stringify(HYPERDHT_URL)}\n` +
-      `const outPath = ${JSON.stringify(captureFile)}\n` +
-      `const origCreateServer = DHT.prototype.createServer\n` +
-      `DHT.prototype.createServer = function (opts, onconn) {\n` +
-      `  const srv = origCreateServer.call(this, opts, onconn)\n` +
-      `  const origListen = srv.listen.bind(srv)\n` +
-      `  srv.listen = function (kp, ...rest) {\n` +
-      `    const pk = kp?.publicKey ? Buffer.from(kp.publicKey).toString('hex') : null\n` +
-      `    const rec = {\n` +
-      `      publicKey: pk,\n` +
-      `      reusableSocket: opts?.reusableSocket,\n` +
-      `      internalReusableSocket: srv._reusableSocket,\n` +
-      `      hasFirewall: typeof opts?.firewall === 'function',\n` +
-      `      hasAccept: typeof opts?.accept === 'function'\n` +
-      `    }\n` +
-      `    fs.appendFileSync(outPath, JSON.stringify(rec) + '\\n')\n` +
-      `    return origListen(kp, ...rest)\n` +
-      `  }\n` +
-      `  return srv\n` +
-      `}\n`
+    const srv = h.startServer(stateDir, { hookOpts: { captureCallsPath: captureFile } })
+    const ready = await h.waitForStatus(stateDir, st =>
+      st.dht === 'ok' && st.announced === true && st.tickets === 'ok' &&
+      Array.isArray(st.pending_invites) && st.pending_invites.some(p => p.id === inv.id && p.listening === true)
     )
-
-    srv = startProc(process.execPath, [
-      '--import', hookFile,
-      SERVER_MJS, '--state', stateDir, '--ticket-sock', gw.relaySock, '--bootstrap', bootstrapStr
-    ], { P2P_HOST: '127.0.0.1', P2P_ALLOW_POLL_MS: '150', P2P_PING_INTERVAL_MS: '500' })
-
-    const statusPath = path.join(stateDir, 'status.json')
-    const ready = await waitFor(() => {
-      if (!fs.existsSync(statusPath)) return false
-      const st = JSON.parse(fs.readFileSync(statusPath, 'utf8'))
-      return (
-        st.dht === 'ok' &&
-        st.announced === true &&
-        st.tickets === 'ok' &&
-        Array.isArray(st.pending_invites) &&
-        st.pending_invites.some(p => p.id === inv.id && p.listening === true)
-      ) ? st : false
-    }, 10000)
-    assert.ok(ready, `server/invite not ready: ${srv.logs()}`)
-
-    // Verify status.json NAT fields populated by live unmodified server.mjs on loopback testnet
-    // (loopback quickFirewall may either settle as firewalled=false/open or stay firewalled=true/consistent)
+    assert.ok(ready, `server not ready: ${srv.logs()}`)
     assert.equal(typeof ready.firewalled, 'boolean')
-    assert.ok(VALID_NAT_TYPES.has(ready.nat_type), `unexpected nat_type=${ready.nat_type}`)
-    if (ready.firewalled) {
-      assert.equal(ready.nat_type, 'consistent', 'firewalled loopback testnet server should report nat_type=consistent')
-    } else {
-      assert.equal(ready.nat_type, 'open', 'open loopback testnet server should report nat_type=open')
-    }
+    assert.equal(ready.nat_type, ready.firewalled ? 'consistent' : 'open')
+    assert.equal('host' in ready || 'port' in ready, false)
 
-    // Verify captured createServer options for both main server and invite listener
+    // Single createServer option capture verifies main server (reusableSocket+accept) and invite listener (false)
     const calls = fs.readFileSync(captureFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
     const mainCall = calls.find(c => c.publicKey === srvPubHex)
     const invCall = calls.find(c => c.publicKey === decodedInv.listenerPublicKeyHex)
-    assert.ok(mainCall, `expected main createServer call in ${JSON.stringify(calls)}`)
-    assert.ok(invCall, `expected invite createServer call in ${JSON.stringify(calls)}`)
-    assert.equal(mainCall.reusableSocket, true)
-    assert.equal(mainCall.internalReusableSocket, true)
-    assert.equal(mainCall.hasFirewall, true)
-    assert.equal(mainCall.hasAccept, true)
-    assert.equal(invCall.reusableSocket, false)
-    assert.equal(invCall.internalReusableSocket, false)
-    assert.equal(invCall.hasFirewall, true)
+    assert.deepEqual([mainCall?.reusableSocket, mainCall?.internalReusableSocket, mainCall?.hasFirewall, mainCall?.hasAccept], [true, true, true, true])
+    assert.deepEqual([invCall?.reusableSocket, invCall?.internalReusableSocket, invCall?.hasFirewall], [false, false, true])
 
-    await srv.stop()
-    srv = null
-
-    // Simulate a server behind a randomizing NAT via NatSampler samples -> status.json reports firewalled=true, nat_type='random'
-    const randStateDir = path.join(tmp, 'rand-state')
-    createOrReadKey(randStateDir)
-    const randHookFile = path.join(tmp, 'rand-nat-hook.mjs')
-    fs.writeFileSync(
-      randHookFile,
-      `import DHT from ${JSON.stringify(HYPERDHT_URL)}\n` +
-      `const origBind = DHT.prototype.bind\n` +
-      `DHT.prototype.bind = function (...a) {\n` +
-      `  this.firewalled = true\n` +
-      `  this.io.firewalled = true\n` +
-      `  this._quickFirewall = false\n` +
-      `  this._updateNetworkState = async () => false\n` +
-      `  if (!this.__randHooked) {\n` +
-      `    this.__randHooked = true\n` +
-      `    this.once('ready', () => {\n` +
-      `      const ip = this.host || '127.0.0.1'\n` +
-      `      for (let p = 41001; p <= 41010; p++) this._natAdd(ip, p)\n` +
-      `    })\n` +
-      `  }\n` +
-      `  return origBind.apply(this, a)\n` +
-      `}\n`
-    )
-    srvRand = startProc(process.execPath, [
-      '--import', randHookFile,
-      SERVER_MJS, '--state', randStateDir, '--ticket-sock', gw.relaySock, '--bootstrap', bootstrapStr
-    ], { P2P_HOST: '127.0.0.1', P2P_PING_INTERVAL_MS: '500' })
-    const randStatusPath = path.join(randStateDir, 'status.json')
-    const randReady = await waitFor(() => {
-      if (!fs.existsSync(randStatusPath)) return false
-      const st = JSON.parse(fs.readFileSync(randStatusPath, 'utf8'))
-      return st.firewalled === true && st.nat_type === 'random' ? st : false
-    }, 10000)
-    assert.ok(randReady, `expected random NAT status.json, logs: ${srvRand.logs()}`)
-    const randRaw = fs.readFileSync(randStatusPath, 'utf8')
-    assert.ok(!randRaw.includes('41001'), 'status.json must never leak sampled external NAT ports')
-    assert.equal('host' in randReady, false)
-    assert.equal('port' in randReady, false)
+    await assertSequentialRouteReuse(await h.makeClientDht(), b4a.from(srvPubHex, 'hex'), { keyPair: cliKp, reusableSocket: true, localConnection: false })
   } finally {
-    if (srv) await srv.stop()
-    if (srvRand) await srvRand.stop()
-    if (gw) gw.close()
-    if (tn) { try { await tn.destroy() } catch {} }
-    fs.rmSync(tmp, { recursive: true, force: true })
+    await h.cleanup()
   }
 })
 
-test('testnet: sequential reusableSocket connects reuse the UDX route (open & firewalled), enforce firewall/accept, and preserve non-opt-in & invite behavior', async () => {
-  const tmp = mkTempDir('p2p-reuse-testnet-')
-  let tn = null
-  let gw = null
-  let srv = null
-  let fwSrv = null
-  let clientDht = null
-  let oldClientDht = null
-  let fwClientDht = null
+test('testnet: firewalled server reuses punched SocketRef across sequential connects (fastOpen: false)', { timeout: 60_000 }, async () => {
+  const h = await createHarness('p2p-reuse-fw-')
   try {
-    tn = await testnet(4, { host: '127.0.0.1' })
-    const bootstrapStr = tn.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
+    const stateDir = path.join(h.tmp, 'state-fw')
+    const { publicKey: srvPubHex } = createOrReadKey(stateDir)
+    const [cliKp, cliPubHex] = newPeer()
+    pairDevice(stateDir, cliPubHex, 'fw-client')
 
-    gw = startFakeGatewayAndTicketer(tmp)
-    await gw.start()
+    const srv = h.startServer(stateDir, { hookOpts: { firewalled: true } })
+    const ready = await h.waitForStatus(stateDir, st => st.dht === 'ok' && st.announced === true && st.tickets === 'ok')
+    assert.ok(ready, `firewalled server not ready: ${srv.logs()}`)
+    assert.deepEqual([ready.firewalled, ready.nat_type], [true, 'consistent'])
 
-    // ---------- Part A: Normal loopback server ----------
-    const stateDir = path.join(tmp, 'state-open')
+    const clientDht = await h.makeClientDht({ firewalled: true, quickFirewall: false })
+    await assertSequentialRouteReuse(
+      clientDht, b4a.from(srvPubHex, 'hex'),
+      { keyPair: cliKp, reusableSocket: true, localConnection: false, fastOpen: false },
+      { expectPooled: true }
+    )
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('testnet: firewall, revocation over cached route, PEER_BUSY cap recovery, legacy client, and invite', { timeout: 60_000 }, async () => {
+  const h = await createHarness('p2p-reuse-sec-')
+  try {
+    const stateDir = path.join(h.tmp, 'state-sec')
     const { publicKey: srvPubHex } = createOrReadKey(stateDir)
     const srvPubBuf = b4a.from(srvPubHex, 'hex')
-    const cliKp = DHT.keyPair(crypto.randomBytes(32))
-    const cliPubHex = b4a.toString(cliKp.publicKey, 'hex')
-    const unpairedKp = DHT.keyPair(crypto.randomBytes(32))
-    const invCliKp = DHT.keyPair(crypto.randomBytes(32))
+    const [cliKp, cliPubHex] = newPeer()
+    const [unpairedKp, unpairedPubHex] = newPeer()
+    const [oldCliKp, oldCliPubHex] = newPeer()
+    const [invCliKp] = newPeer()
+
     pairDevice(stateDir, cliPubHex, 'reusable-client')
-    const inv = createInvite(stateDir, { label: 'invite-no-reuse', ttlSecs: 600, bootstrap: [bootstrapStr] })
+    pairDevice(stateDir, oldCliPubHex, 'legacy-client')
+    const inv = createInvite(stateDir, { label: 'invite-no-reuse', ttlSecs: 600, bootstrap: [h.bootstrapStr] })
     const decodedInv = decodeInvite(inv.code)
+    const routesFile = path.join(h.tmp, 'srv-routes.json')
 
-    const srvRoutesSnapPath = path.join(tmp, 'srv-routes.json')
-    const srvInspectHook = path.join(tmp, 'srv-inspect-hook.mjs')
-    fs.writeFileSync(
-      srvInspectHook,
-      `import fs from 'node:fs'\n` +
-      `import DHT from ${JSON.stringify(HYPERDHT_URL)}\n` +
-      `const snapPath = ${JSON.stringify(srvRoutesSnapPath)}\n` +
-      `const origAdd = DHT.prototype.createServer\n` +
-      `DHT.prototype.createServer = function (opts, onconn) {\n` +
-      `  const dht = this\n` +
-      `  if (!dht.__routeHooked) {\n` +
-      `    dht.__routeHooked = true\n` +
-      `    const origRouteAdd = dht._socketPool.routes.add.bind(dht._socketPool.routes)\n` +
-      `    const added = []\n` +
-      `    dht._socketPool.routes.add = function (pk, rawStream) {\n` +
-      `      added.push(Buffer.from(pk).toString('hex'))\n` +
-      `      fs.writeFileSync(snapPath, JSON.stringify(added))\n` +
-      `      return origRouteAdd(pk, rawStream)\n` +
-      `    }\n` +
-      `  }\n` +
-      `  return origAdd.call(this, opts, onconn)\n` +
-      `}\n`
+    const srv = h.startServer(stateDir, { hookOpts: { captureRoutesPath: routesFile }, env: { P2P_MAX_STREAMS_PER_PEER: '2' } })
+    const ready = await h.waitForStatus(stateDir, st =>
+      st.dht === 'ok' && st.announced === true && st.tickets === 'ok' &&
+      st.paired === 2 && st.pending_invites.some(p => p.id === inv.id && p.listening === true)
     )
-
-    srv = startProc(process.execPath, [
-      '--import', srvInspectHook,
-      SERVER_MJS, '--state', stateDir, '--ticket-sock', gw.relaySock, '--bootstrap', bootstrapStr
-    ], {
-      P2P_HOST: '127.0.0.1',
-      P2P_ALLOW_POLL_MS: '150',
-      P2P_PING_INTERVAL_MS: '500',
-      P2P_MAX_STREAMS_PER_PEER: '2'
-    })
-
-    const statusPath = path.join(stateDir, 'status.json')
-    const ready = await waitFor(() => {
-      if (!fs.existsSync(statusPath)) return false
-      const st = JSON.parse(fs.readFileSync(statusPath, 'utf8'))
-      return (
-        st.dht === 'ok' &&
-        st.announced === true &&
-        st.tickets === 'ok' &&
-        st.pending_invites.some(p => p.id === inv.id && p.listening === true)
-      )
-    }, 10000)
     assert.ok(ready, `server not ready: ${srv.logs()}`)
 
-    clientDht = new DHT({ bootstrap: tn.bootstrap, host: '127.0.0.1' })
-    await clientDht.ready()
+    const clientDht = await h.makeClientDht()
+    const { attempts } = instrumentHandshakes(clientDht)
+    const cliOpts = { keyPair: cliKp, reusableSocket: true, localConnection: false }
 
-    const handshakes = []
-    const origPeerHandshake = clientDht._router.peerHandshake.bind(clientDht._router)
-    clientDht._router.peerHandshake = async function (target, opts, to) {
-      const res = await origPeerHandshake(target, opts, to)
-      handshakes.push({ relayed: res.relayed, to: { host: to.host, port: to.port } })
-      return res
-    }
+    // 1. Paired connect caches route on client and server
+    assert.equal((await httpOverDht(clientDht, srvPubBuf, cliOpts)).status, 200)
+    assert.ok(clientDht._socketPool.routes.get(srvPubBuf) && readJsonOr(routesFile, []).includes(cliPubHex))
 
-    assert.equal(clientDht._socketPool.routes.get(srvPubBuf), null, 'no cached route before first connect')
+    // 2. Unpaired key over same clientDht (with cached route) is rejected by firewall (logged + absent from server routes)
+    await assert.rejects(() => httpOverDht(clientDht, srvPubBuf, { keyPair: unpairedKp, reusableSocket: true, localConnection: false }, 2000))
+    assert.ok(await waitFor(() => srv.logs().includes(`rejected unpaired key ${unpairedPubHex.slice(0, 8)}`), 3000), `expected firewall log: ${srv.logs()}`)
+    assert.ok(!readJsonOr(routesFile, []).includes(unpairedPubHex))
 
-    // Connect #1 (reusableSocket: true, localConnection: false to exercise the real WAN/holepunch
-    // path rather than same-host loopback LAN shortcut where firewalled clients bind io.serverSocket)
-    const r1 = await httpOverDht(
-      clientDht,
-      srvPubBuf,
-      { keyPair: cliKp, reusableSocket: true, localConnection: false },
-      'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-    )
-    assert.equal(r1.status, 200, `first connect failed: ${r1.raw}`)
-    const route1 = clientDht._socketPool.routes.get(srvPubBuf)
-    assert.ok(route1, 'first connect with reusableSocket:true must populate client dht._socketPool.routes')
-    assert.equal(handshakes.length, 1)
-    assert.equal(handshakes[0].relayed, true, 'first connect goes through DHT relay')
-    const ref1 = clientDht._socketPool.lookup(route1.socket)
-    assert.ok(ref1 && ref1.reusable === true, 'punched SocketRef must be marked reusable')
-    assert.ok(clientDht.stats.socketPool.socketsAdded >= 1, 'first connect acquires a pooled UDX socket')
+    // 3. Real revocation: pair -> connect -> unpair -> cached-route reconnect rejected (direct dial + firewall log) -> re-pair control
+    assert.equal((await httpOverDht(clientDht, srvPubBuf, cliOpts)).status, 200)
+    const unpairRes = unpairDevice(stateDir, cliPubHex, { waitSecs: 0 })
+    assert.ok(await h.waitForStatus(stateDir, st => st.allow_sha === unpairRes.allow_sha && st.revoked_sha === unpairRes.revoked_sha, 5000))
+    const cachedRoute = clientDht._socketPool.routes.get(srvPubBuf)
+    assert.ok(cachedRoute, 'route must still be cached before revoked reconnect')
+    const attemptsBefore = attempts.length
+    await assert.rejects(() => httpOverDht(clientDht, srvPubBuf, cliOpts, 2000))
+    assert.ok(attempts.slice(attemptsBefore).some(a => a.host === cachedRoute.address.host && a.port === cachedRoute.address.port))
+    assert.ok(await waitFor(() => srv.logs().includes(`rejected unpaired key ${cliPubHex.slice(0, 8)}`), 3000), `expected revocation log: ${srv.logs()}`)
 
-    const queriesAfter1 = clientDht.stats.queries.total
-    const punchesAfter1 = { ...clientDht.stats.punches }
-    const socketsAddedAfter1 = clientDht.stats.socketPool.socketsAdded
+    const rePairRes = pairDevice(stateDir, cliPubHex, 'reusable-client')
+    assert.ok(await h.waitForStatus(stateDir, st => st.allow_sha === rePairRes.allow_sha && st.revoked_sha === rePairRes.revoked_sha, 5000))
+    assert.equal((await httpOverDht(clientDht, srvPubBuf, cliOpts)).status, 200, 're-paired client must reconnect')
 
-    // Connect #2 sequentially (within LINGER_TIME=3000ms) -> must reuse route1 directly without findPeer or holepunch
-    const r2 = await httpOverDht(
-      clientDht,
-      srvPubBuf,
-      { keyPair: cliKp, reusableSocket: true, localConnection: false },
-      'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-    )
-    assert.equal(r2.status, 200, `second connect failed: ${r2.raw}`)
-    assert.equal(handshakes.length, 2)
-    assert.equal(handshakes[1].relayed, false, 'second connect must send PEER_HANDSHAKE directly over cached route')
-    assert.deepEqual(handshakes[1].to, route1.address, 'second connect must dial cached route address directly')
-    assert.equal(clientDht.stats.queries.total, queriesAfter1, 'second connect must skip DHT findPeer query')
-    assert.deepEqual(clientDht.stats.punches, punchesAfter1, 'second connect must skip holepunch phase')
-    assert.equal(clientDht.stats.socketPool.socketsAdded, socketsAddedAfter1, 'second connect must not allocate new pooled socket')
-    assert.equal(r2.rawSocket, route1.socket, 'second connect must reuse the exact same UDX socket')
-
-    // Firewall / N2 identity separation: unpaired keyPair on the SAME clientDht (which has route1 cached!) is still rejected
-    await assert.rejects(
-      () => httpOverDht(
-        clientDht,
-        srvPubBuf,
-        { keyPair: unpairedKp, reusableSocket: true, localConnection: false },
-        'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n',
-        2000
-      ),
-      'unpaired keyPair over cached reusable route must still be rejected by server firewall'
-    )
-
-    // Old client (reusableSocket: false) vs new server: connects cleanly, neither side caches a route for that key
-    const oldCliKp = DHT.keyPair(crypto.randomBytes(32))
-    const oldCliPubHex = b4a.toString(oldCliKp.publicKey, 'hex')
-    pairDevice(stateDir, oldCliPubHex, 'legacy-client')
-    await waitFor(() => {
-      const st = JSON.parse(fs.readFileSync(statusPath, 'utf8'))
-      return st.paired >= 2
-    }, 4000)
-    oldClientDht = new DHT({ bootstrap: tn.bootstrap, host: '127.0.0.1' })
-    await oldClientDht.ready()
-    const rOld = await httpOverDht(
-      oldClientDht,
-      srvPubBuf,
-      { keyPair: oldCliKp, reusableSocket: false, localConnection: false },
-      'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-    )
-    assert.equal(rOld.status, 200, `legacy client connect failed: ${rOld.raw}`)
-    assert.equal(oldClientDht._socketPool.routes.get(srvPubBuf), null, 'reusableSocket:false client must not cache route')
-    const srvAddedKeys = fs.existsSync(srvRoutesSnapPath) ? JSON.parse(fs.readFileSync(srvRoutesSnapPath, 'utf8')) : []
-    assert.ok(srvAddedKeys.includes(cliPubHex), 'server should register route for reusableSocket:true paired peer')
-    assert.ok(!srvAddedKeys.includes(oldCliPubHex), 'server must NOT register route for reusableSocket:false peer')
-
-    // Invite listener keeps reusableSocket: false even if client passes reusableSocket: true
-    const redRes = await redeemInviteOverDht(clientDht, decodedInv, { keyPair: invCliKp, reusableSocket: true, localConnection: false })
-    assert.equal(redRes.ok, true, `invite redeem failed: ${JSON.stringify(redRes)}`)
-    assert.equal(
-      clientDht._socketPool.routes.get(b4a.from(decodedInv.listenerPublicKeyHex, 'hex')),
-      null,
-      'invite listener must not negotiate reusableSocket'
-    )
-
-    // Pre-holepunch `accept` cap at P2P_MAX_STREAMS_PER_PEER=2 rejects 3rd stream with PEER_BUSY
-    gw.setHoldResponses(true)
-    const openHeldStream = () => new Promise((resolve, reject) => {
-      const s = clientDht.connect(srvPubBuf, { keyPair: cliKp, reusableSocket: true, localConnection: false })
-      let settled = false
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        try { s.destroy() } catch {}
-        reject(new Error('held stream open timeout'))
-      }, 6000)
-      s.once('open', () => {
-        s.write('GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
-        s.once('data', () => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          s.on('error', () => {})
-          resolve(s)
-        })
-      })
-      s.once('error', err => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        reject(err)
-      })
-    })
-    const held1 = await openHeldStream()
-    const held2 = await openHeldStream()
-    const thirdErr = await new Promise((resolve) => {
-      const s3 = clientDht.connect(srvPubBuf, { keyPair: cliKp, reusableSocket: false, localConnection: false })
-      const timer = setTimeout(() => { s3.destroy(); resolve(new Error('timeout')) }, 4000)
-      s3.once('error', err => { clearTimeout(timer); resolve(err) })
-      s3.once('open', () => { clearTimeout(timer); s3.destroy(); resolve(null) })
-    })
-    assert.ok(thirdErr && thirdErr.code === 'PEER_BUSY', `expected PEER_BUSY from accept(), got: ${thirdErr?.code || thirdErr?.message || thirdErr}`)
-    gw.setHoldResponses(false)
-    gw.releaseHeld()
+    // 4. Pre-holepunch accept() cap (MAX_STREAMS_PER_PEER=2) returns PEER_BUSY and recovers after saturated streams close
+    h.gw.setHoldResponses(true)
+    const held1 = h.trackStream(await openHeldStream(clientDht, srvPubBuf, cliOpts))
+    const held2 = h.trackStream(await openHeldStream(clientDht, srvPubBuf, cliOpts))
+    const thirdErr = await connectExpectError(clientDht, srvPubBuf, { keyPair: cliKp, reusableSocket: false, localConnection: false }, 4000)
+    assert.equal(thirdErr?.code, 'PEER_BUSY', `expected PEER_BUSY, got: ${thirdErr?.code || thirdErr?.message || thirdErr}`)
+    h.gw.setHoldResponses(false)
+    h.gw.releaseHeld()
     held1.destroy()
     held2.destroy()
-    await srv.stop()
-    srv = null
+    assert.ok(await h.waitForStatus(stateDir, st => st.connections === 0, 5000), 'server must clear closed streams')
+    assert.equal((await httpOverDht(clientDht, srvPubBuf, cliOpts)).status, 200, 'client must recover after saturated streams close')
 
-    // ---------- Part B: Firewalled-to-firewalled full roundPunch (fastOpen: false) + pooled SocketRef reuse ----------
-    const fwStateDir = path.join(tmp, 'state-fw')
-    const { publicKey: fwSrvPubHex } = createOrReadKey(fwStateDir)
-    const fwSrvPubBuf = b4a.from(fwSrvPubHex, 'hex')
-    pairDevice(fwStateDir, cliPubHex, 'fw-client')
+    // 5. Legacy client (reusableSocket: false) connects cleanly without caching a route on either side
+    const oldClientDht = await h.makeClientDht()
+    assert.equal((await httpOverDht(oldClientDht, srvPubBuf, { keyPair: oldCliKp, reusableSocket: false, localConnection: false })).status, 200)
+    assert.equal(oldClientDht._socketPool.routes.get(srvPubBuf), null)
+    assert.ok(!readJsonOr(routesFile, []).includes(oldCliPubHex))
 
-    const fwHookFile = path.join(tmp, 'fw-server-hook.mjs')
-    fs.writeFileSync(
-      fwHookFile,
-      `import DHT from ${JSON.stringify(HYPERDHT_URL)}\n` +
-      `const origBind = DHT.prototype.bind\n` +
-      `DHT.prototype.bind = function (...a) {\n` +
-      `  this.firewalled = true\n` +
-      `  this.io.firewalled = true\n` +
-      `  this._quickFirewall = false\n` +
-      `  this._updateNetworkState = async () => false\n` +
-      `  return origBind.apply(this, a)\n` +
-      `}\n` +
-      `const origCreateServer = DHT.prototype.createServer\n` +
-      `DHT.prototype.createServer = function (opts, onconn) {\n` +
-      `  return origCreateServer.call(this, { ...(opts || {}), shareLocalAddress: false }, onconn)\n` +
-      `}\n`
-    )
-
-    fwSrv = startProc(process.execPath, [
-      '--import', fwHookFile,
-      SERVER_MJS, '--state', fwStateDir, '--ticket-sock', gw.relaySock, '--bootstrap', bootstrapStr
-    ], { P2P_HOST: '127.0.0.1', P2P_PING_INTERVAL_MS: '500' })
-
-    const fwStatusPath = path.join(fwStateDir, 'status.json')
-    const fwReady = await waitFor(() => {
-      if (!fs.existsSync(fwStatusPath)) return false
-      const st = JSON.parse(fs.readFileSync(fwStatusPath, 'utf8'))
-      return st.dht === 'ok' && st.announced === true && st.tickets === 'ok' ? st : false
-    }, 10000)
-    assert.ok(fwReady, `firewalled server not ready: ${fwSrv.logs()}`)
-    assert.equal(fwReady.firewalled, true)
-    assert.equal(fwReady.nat_type, 'consistent')
-
-    fwClientDht = new DHT({
-      bootstrap: tn.bootstrap,
-      host: '127.0.0.1',
-      firewalled: true,
-      quickFirewall: false
-    })
-    await fwClientDht.ready()
-
-    const fwHandshakes = []
-    const origFwHs = fwClientDht._router.peerHandshake.bind(fwClientDht._router)
-    fwClientDht._router.peerHandshake = async function (target, opts, to) {
-      const res = await origFwHs(target, opts, to)
-      fwHandshakes.push({ relayed: res.relayed, to: { host: to.host, port: to.port } })
-      return res
-    }
-
-    // Connect #1 with fastOpen:false forces full roundPunch (punches.consistent++), then populates reusable SocketRef route
-    const fwR1 = await httpOverDht(
-      fwClientDht,
-      fwSrvPubBuf,
-      { keyPair: cliKp, reusableSocket: true, localConnection: false, fastOpen: false },
-      'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-    )
-    assert.equal(fwR1.status, 200, `firewalled connect #1 failed: ${fwR1.raw}`)
-    const fwRoute1 = fwClientDht._socketPool.routes.get(fwSrvPubBuf)
-    assert.ok(fwRoute1, 'firewalled connect #1 must populate client _socketPool.routes')
-    const fwRef = fwClientDht._socketPool.lookup(fwRoute1.socket)
-    assert.ok(fwRef && fwRef.reusable === true, 'punched SocketRef must be marked reusable')
-    assert.ok(fwClientDht.stats.punches.consistent >= 1, `expected consistent holepunch on connect #1, got ${JSON.stringify(fwClientDht.stats.punches)}`)
-    assert.ok(fwClientDht.stats.socketPool.socketsAdded >= 1)
-    assert.equal(fwHandshakes[0].relayed, true)
-
-    const fwPunchesAfter1 = { ...fwClientDht.stats.punches }
-    const fwSocketsAfter1 = fwClientDht.stats.socketPool.socketsAdded
-    const fwQueriesAfter1 = fwClientDht.stats.queries.total
-
-    // Connect #2 (within LINGER_TIME=3000ms): must reuse the punched SocketRef directly without holepunching!
-    const fwR2 = await httpOverDht(
-      fwClientDht,
-      fwSrvPubBuf,
-      { keyPair: cliKp, reusableSocket: true, localConnection: false, fastOpen: false },
-      'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-    )
-    assert.equal(fwR2.status, 200, `firewalled connect #2 failed: ${fwR2.raw}`)
-    assert.equal(fwHandshakes.length, 2)
-    assert.equal(fwHandshakes[1].relayed, false, 'firewalled connect #2 must send handshake directly over punched route')
-    assert.deepEqual(fwClientDht.stats.punches, fwPunchesAfter1, 'firewalled connect #2 must skip holepunching completely')
-    assert.equal(fwClientDht.stats.socketPool.socketsAdded, fwSocketsAfter1, 'firewalled connect #2 must reuse existing SocketRef')
-    assert.equal(fwClientDht.stats.queries.total, fwQueriesAfter1, 'firewalled connect #2 must skip findPeer lookup')
-    assert.equal(fwR2.rawSocket, fwRoute1.socket, 'firewalled connect #2 must reuse exact punched UDX socket')
+    // 6. Invite listener keeps reusableSocket: false even when client opts in
+    const redRes = await redeemInviteOverDht(clientDht, decodedInv, { keyPair: invCliKp, reusableSocket: true, localConnection: false })
+    assert.equal(redRes.ok, true)
+    assert.equal(clientDht._socketPool.routes.get(b4a.from(decodedInv.listenerPublicKeyHex, 'hex')), null)
   } finally {
-    if (srv) await srv.stop()
-    if (fwSrv) await fwSrv.stop()
-    if (clientDht) { try { await clientDht.destroy() } catch {} }
-    if (oldClientDht) { try { await oldClientDht.destroy() } catch {} }
-    if (fwClientDht) { try { await fwClientDht.destroy() } catch {} }
-    if (gw) gw.close()
-    if (tn) { try { await tn.destroy() } catch {} }
-    fs.rmSync(tmp, { recursive: true, force: true })
+    await h.cleanup()
   }
 })

@@ -9,7 +9,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - Enabled HyperDHT `reusableSocket: true` on the main relay server (`src/server.mjs`) so clients opting into `reusableSocket` can reuse an already-punched UDX route across subsequent streams without re-triggering the per-DHT random-punch throttle (while keeping per-connection Noise handshakes, firewall allowlist checks, and stream limits intact; non-opting-in clients and single-use open-firewall invite listeners keep `reusableSocket: false`).
-- Added a pre-holepunch `accept` check on the main relay server (`src/server.mjs`) to fail fast with `PEER_BUSY` (`ERROR.TRY_LATER`) when a paired peer has already reached `MAX_STREAMS_PER_PEER` active authenticated streams, preventing saturated clients from consuming holepunch slots.
+- Added a pre-holepunch `accept` check on the main relay server (`src/server.mjs`): a client (including legacy non-`reusableSocket` clients) at the `MAX_STREAMS_PER_PEER` active authenticated stream cap now gets `PEER_BUSY` (`ERROR.TRY_LATER`) before the holepunch instead of opening a stream that is destroyed post-holepunch, preventing saturated clients from consuming holepunch slots (clients should treat `PEER_BUSY` as retryable).
 
 ## [1.0.0-rc.3] - 2026-12-07
 ### Added
