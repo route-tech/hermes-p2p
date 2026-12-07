@@ -303,8 +303,10 @@ e2e:docker-stock-hermes:
       docker volume create e2e-hermes-home
       docker run -d --name e2e-hermes --network p2p-e2e-net -v e2e-hermes-home:/var/lib/hermes -e HERMES_HOME=/var/lib/hermes "$UPSTREAM_HERMES_IMAGE_DIGEST" gateway run
       # Bind HyperDHT testnet using the container's REAL non-loopback IPv4 (never 0.0.0.0, which leaves empty routing tables!)
+      # Use 10 nodes (hyperdht/testnet.js default): node 0 stays ephemeral when bootstrap=[], and cross-IP holepunching's
+      # Nat analyzer requires >=3 persistent routing-table samples (_minSamples=4); size=3 only yields 2 persistent nodes.
       docker run -d --name e2e-testnet --network p2p-e2e-net --entrypoint /usr/local/bin/node hermes-p2p:ci \
-        -e "import('node:os').then(async ({default:os})=>{const m=await import('hyperdht/testnet.js');let ip='';for(const ifs of Object.values(os.networkInterfaces())){for(const f of (ifs||[])){if(f.family==='IPv4'&&!f.internal){ip=f.address;break}}if(ip)break}if(!ip)throw new Error('no container IPv4');const t=await m.default(3,{host:ip});console.log(t.bootstrap.map(b=>b.host+':'+b.port).join(','));setInterval(()=>{},60000)})"
+        -e "import('node:os').then(async ({default:os})=>{const m=await import('hyperdht/testnet.js');let ip='';for(const ifs of Object.values(os.networkInterfaces())){for(const f of (ifs||[])){if(f.family==='IPv4'&&!f.internal){ip=f.address;break}}if(ip)break}if(!ip)throw new Error('no container IPv4');const t=await m.default(10,{host:ip});console.log(t.bootstrap.map(b=>b.host+':'+b.port).join(','));setInterval(()=>{},60000)})"
       TESTNET_BOOT=""
       i=0
       while [ "$i" -lt 30 ]; do
@@ -466,7 +468,7 @@ e2e:docker-stock-hermes:
       docker volume create e2e-hermes-host-home
       docker run -d --name e2e-hermes-host --network host -v e2e-hermes-host-home:/var/lib/hermes -e HERMES_HOME=/var/lib/hermes "$UPSTREAM_HERMES_IMAGE_DIGEST" gateway run
       docker run -d --name e2e-testnet-host --network host --entrypoint /usr/local/bin/node hermes-p2p:ci \
-        -e "import('hyperdht/testnet.js').then(async m=>{const t=await m.default(3,{host:'127.0.0.1'});console.log(t.bootstrap.map(b=>b.host+':'+b.port).join(','));setInterval(()=>{},60000)})"
+        -e "import('hyperdht/testnet.js').then(async m=>{const t=await m.default(10,{host:'127.0.0.1'});console.log(t.bootstrap.map(b=>b.host+':'+b.port).join(','));setInterval(()=>{},60000)})"
       HOST_TESTNET_BOOT=""
       i=0
       while [ "$i" -lt 30 ]; do
@@ -544,7 +546,37 @@ e2e:docker-stock-hermes:
         | jq -e '.ok == true and .rest_status == 200 and .ws_status == 101 and .ws_roundtrip == true'
       printf 'bridge_old_id=%s\nbridge_new_id=%s\nbridge_reconciled=true\nhost_old_id=%s\nhost_new_id=%s\nhost_reconciled=true\nhost_egress_drop_verified=true\nws_frame_roundtrip=true\nbackup_restore_pid1=true\n' \
         "$OLD_ID" "$NEW_ID" "$HOST_OLD_ID" "$HOST_NEW_ID" > artifacts/docker-facts.txt
+  after_script:
+    - |
+      if [ "${CI_JOB_STATUS:-failed}" != "success" ]; then
+        mkdir -p artifacts
+        docker ps -a > artifacts/docker-ps.txt 2>&1 || true
+        dump_ctr_logs() {
+          _cid="$1"
+          _out="$2"
+          if [ -n "$_cid" ] && docker inspect "$_cid" >/dev/null 2>&1; then
+            docker logs "$_cid" > "$_out" 2>&1 || true
+          fi
+        }
+        dump_instance_diag() {
+          _inst="$1"
+          _hermes_ctr="$2"
+          _testnet_ctr="$3"
+          _p2p_cid="$(docker ps -aq --filter "label=com.hermes-p2p.instance=${_inst}" --filter "label=com.hermes-p2p.role=keyholder" 2>/dev/null | head -n 1 || true)"
+          _tick_cid="$(docker ps -aq --filter "label=com.hermes-p2p.instance=${_inst}" --filter "label=com.hermes-p2p.role=ticketer" 2>/dev/null | head -n 1 || true)"
+          dump_ctr_logs "$_p2p_cid" "artifacts/logs-${_inst}-p2p.log"
+          dump_ctr_logs "$_tick_cid" "artifacts/logs-${_inst}-ticketer.log"
+          dump_ctr_logs "$_testnet_ctr" "artifacts/logs-${_inst}-testnet.log"
+          dump_ctr_logs "$_hermes_ctr" "artifacts/logs-${_inst}-hermes.log"
+          if [ -x /usr/local/bin/hermes-p2p ] && [ -d "/opt/hermes-p2p/docker/${_inst}" ]; then
+            /usr/local/bin/hermes-p2p --instance "$_inst" status --json > "artifacts/status-${_inst}-failure.json" 2>&1 || true
+          fi
+        }
+        dump_instance_diag e2e e2e-hermes e2e-testnet
+        dump_instance_diag e2e-host e2e-hermes-host e2e-testnet-host
+      fi
   artifacts:
+    when: always
     paths:
       - artifacts/
 

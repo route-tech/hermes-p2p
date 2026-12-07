@@ -2949,6 +2949,28 @@ let pingInFlight = false
 let lastReachable = 0
 let wasDegraded = false
 let lastDegradedLogAt = 0
+let lastDhtFirewalled = Boolean(dht.firewalled)
+let openRefreshNeeded = false
+
+// If quickFirewall transitions the node from firewalled -> open after an initial listen
+// announced from the ephemeral clientSocket, schedule an announcer refresh so relays
+// re-bind to the open serverSocket promptly instead of waiting for the 5-minute cycle.
+dht.on('nat-update', () => {
+  const nowFirewalled = Boolean(dht.firewalled)
+  const becameOpen = lastDhtFirewalled && !nowFirewalled
+  lastDhtFirewalled = nowFirewalled
+  if (!becameOpen || shuttingDown) return
+  if (listenCompleted) {
+    try { server.refresh() } catch {}
+  } else if (listenInFlight) {
+    openRefreshNeeded = true
+  }
+  for (const entry of inviteListeners.values()) {
+    if (entry.listenCompleted && !entry.closing && !entry.closed && !entry.revoked && !entry.redeemed) {
+      try { entry.server.refresh() } catch {}
+    }
+  }
+})
 
 function serverHasRelays () {
   const ann = server?._announcer
@@ -3089,6 +3111,7 @@ function resetServerAndRetry (attemptServer, reason) {
 function attemptListen () {
   if (shuttingDown || listenCompleted || listenInFlight || listenClosing) return
   listenInFlight = true
+  openRefreshNeeded = false
   const attemptServer = server
   let timedOut = false
 
@@ -3108,6 +3131,10 @@ function attemptListen () {
     listenInFlight = false
     listenCompleted = true
     listenBackoffMs = LISTEN_MIN_BACKOFF_MS
+    if (openRefreshNeeded) {
+      openRefreshNeeded = false
+      try { server.refresh() } catch {}
+    }
     log('DHT server listening')
     if (lastReachable > 0 && serverHasRelays()) {
       status.dht = 'ok'

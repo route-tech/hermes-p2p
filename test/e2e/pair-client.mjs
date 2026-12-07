@@ -44,14 +44,203 @@ function withTimeout (promise, ms, label) {
   ]).finally(() => clearTimeout(timer))
 }
 
-function redeemInviteOnce (dht, inv, keyPair, timeoutMs = 15000) {
+const FIREWALL_NAMES = {
+  0: 'UNKNOWN',
+  1: 'OPEN',
+  2: 'CONSISTENT',
+  3: 'RANDOM'
+}
+
+function fmtFirewall (fw) {
+  if (fw === null || fw === undefined) return null
+  return FIREWALL_NAMES[fw] || `CODE_${fw}`
+}
+
+function fmtAddr (addr) {
+  if (!addr || !addr.host) return null
+  return addr.port ? `${addr.host}:${addr.port}` : String(addr.host)
+}
+
+function snapshotDhtState (dht, bootstrap) {
+  if (!dht) return null
+  let serverAddr = null
+  let clientAddr = null
+  let remoteAddr = null
+  let localAddr = null
+  try { serverAddr = fmtAddr(dht.io?.serverSocket?.address?.()) } catch {}
+  try { clientAddr = fmtAddr(dht.io?.clientSocket?.address?.()) } catch {}
+  try { remoteAddr = fmtAddr(dht.remoteAddress?.()) } catch {}
+  try { localAddr = fmtAddr(dht.localAddress?.()) } catch {}
+  return {
+    bootstrap: (bootstrap || []).map(fmtAddr),
+    firewalled: Boolean(dht.firewalled),
+    ephemeral: Boolean(dht.ephemeral),
+    local_firewall: remoteAddr ? 'OPEN' : (dht.firewalled ? 'FIREWALLED' : 'OPEN_UNBOUND'),
+    dht_nodes: dht.nodes?.length ?? 0,
+    nat_host: dht.host || null,
+    nat_port: dht.port || 0,
+    remote_address: remoteAddr,
+    local_address: localAddr,
+    server_socket: serverAddr,
+    client_socket: clientAddr,
+    punches: dht.stats?.punches ? { ...dht.stats.punches } : null,
+    requests: dht.stats?.requests ? { ...dht.stats.requests } : null
+  }
+}
+
+function createPhaseTracker (dht) {
+  const state = {
+    phase: 'init',
+    startedAt: Date.now(),
+    relaysTried: [],
+    handshakes: [],
+    holepunchRounds: [],
+    holepunchDecision: null,
+    stream: null
+  }
+
+  const reset = (phase) => {
+    state.phase = phase
+    state.startedAt = Date.now()
+    state.relaysTried = []
+    state.handshakes = []
+    state.holepunchRounds = []
+    state.holepunchDecision = null
+    state.stream = null
+  }
+
+  const recordHolepunchDecision = (remoteFirewall, localFirewall, remoteAddresses, localAddresses) => {
+    state.holepunchDecision = {
+      remote_firewall: fmtFirewall(remoteFirewall),
+      local_firewall: fmtFirewall(localFirewall),
+      remote_addresses: Array.isArray(remoteAddresses) ? remoteAddresses.map(fmtAddr).filter(Boolean) : [],
+      local_addresses: Array.isArray(localAddresses) ? localAddresses.map(fmtAddr).filter(Boolean) : []
+    }
+  }
+
+  const attachSocket = (sock) => {
+    const s = {
+      connected: false,
+      opened_ms: null,
+      local_address: null,
+      remote_address: null,
+      packets_tx: 0,
+      packets_rx: 0,
+      retransmits: 0,
+      rto_count: 0,
+      inflight: 0
+    }
+    state.stream = s
+    const captureRaw = () => {
+      const raw = sock?.rawStream
+      if (!raw) return
+      s.connected = Boolean(raw.connected)
+      const loc = raw.localHost && raw.localPort ? `${raw.localHost}:${raw.localPort}` : null
+      const rem = raw.remoteHost && raw.remotePort ? `${raw.remoteHost}:${raw.remotePort}` : null
+      if (loc) s.local_address = loc
+      if (rem) s.remote_address = rem
+      if (typeof raw.packetsTransmitted === 'number') s.packets_tx = raw.packetsTransmitted
+      if (typeof raw.packetsReceived === 'number') s.packets_rx = raw.packetsReceived
+      if (typeof raw.retransmits === 'number') s.retransmits = raw.retransmits
+      if (typeof raw.rtoCount === 'number') s.rto_count = raw.rtoCount
+      if (typeof raw.inflight === 'number') s.inflight = raw.inflight
+    }
+    sock.on('open', () => {
+      s.opened_ms = Date.now() - state.startedAt
+      captureRaw()
+    })
+    sock.on('error', () => { captureRaw() })
+    sock.on('close', () => { captureRaw() })
+    return { captureRaw }
+  }
+
+  if (dht?._router) {
+    const router = dht._router
+    if (typeof router.peerHandshake === 'function') {
+      const origHandshake = router.peerHandshake.bind(router)
+      router.peerHandshake = async function (target, opts, to) {
+        const relayStr = fmtAddr(to)
+        if (relayStr && !state.relaysTried.includes(relayStr)) {
+          state.relaysTried.push(relayStr)
+        }
+        try {
+          const res = await origHandshake(target, opts, to)
+          state.handshakes.push({
+            relay: relayStr,
+            relayed: Boolean(res?.relayed),
+            server_address: fmtAddr(res?.serverAddress),
+            client_address: fmtAddr(res?.clientAddress)
+          })
+          return res
+        } catch (err) {
+          state.handshakes.push({
+            relay: relayStr,
+            error: err?.code || err?.message || String(err)
+          })
+          throw err
+        }
+      }
+    }
+    if (typeof router.peerHolepunch === 'function') {
+      const origHolepunch = router.peerHolepunch.bind(router)
+      router.peerHolepunch = async function (target, opts, to) {
+        const entry = {
+          relay: fmtAddr(to),
+          peer_address: fmtAddr(opts?.peerAddress)
+        }
+        try {
+          const res = await origHolepunch(target, opts, to)
+          entry.reply_peer_address = fmtAddr(res?.peerAddress)
+          entry.seen_local = fmtAddr(res?.to)
+          state.holepunchRounds.push(entry)
+          return res
+        } catch (err) {
+          entry.error = err?.code || err?.message || String(err)
+          state.holepunchRounds.push(entry)
+          throw err
+        }
+      }
+    }
+  }
+
+  return {
+    reset,
+    attachSocket,
+    recordHolepunchDecision,
+    connectOpts (keyPair) {
+      return {
+        keyPair,
+        holepunch (remoteFirewall, localFirewall, remoteAddresses, localAddresses) {
+          recordHolepunchDecision(remoteFirewall, localFirewall, remoteAddresses, localAddresses)
+          return true
+        }
+      }
+    },
+    snapshot (bootstrap) {
+      return {
+        phase: state.phase,
+        elapsed_ms: Date.now() - state.startedAt,
+        dht: snapshotDhtState(dht, bootstrap),
+        relays_tried: state.relaysTried,
+        handshakes: state.handshakes,
+        holepunch_rounds: state.holepunchRounds,
+        holepunch_decision: state.holepunchDecision,
+        stream: state.stream
+      }
+    }
+  }
+}
+
+function redeemInviteOnce (dht, inv, keyPair, timeoutMs = 15000, tracker = null) {
   return withTimeout(new Promise((resolve, reject) => {
-    const sock = dht.connect(inv.listenerPublicKey, { keyPair })
+    const sock = dht.connect(inv.listenerPublicKey, tracker ? tracker.connectOpts(keyPair) : { keyPair })
+    const sockTrack = tracker ? tracker.attachSocket(sock) : null
     let buf = ''
     let done = false
     const finish = (err, val) => {
       if (done) return
       done = true
+      if (sockTrack) sockTrack.captureRaw()
       try { sock.destroy() } catch {}
       if (err) reject(err)
       else resolve(val)
@@ -76,14 +265,16 @@ function redeemInviteOnce (dht, inv, keyPair, timeoutMs = 15000) {
   }), timeoutMs, 'invite redemption')
 }
 
-function httpGetStatus (dht, serverPubKeyBuf, keyPair, pathStr = '/api/status', timeoutMs = 15000) {
+function httpGetStatus (dht, serverPubKeyBuf, keyPair, pathStr = '/api/status', timeoutMs = 15000, tracker = null) {
   return withTimeout(new Promise((resolve, reject) => {
-    const sock = dht.connect(serverPubKeyBuf, { keyPair })
+    const sock = dht.connect(serverPubKeyBuf, tracker ? tracker.connectOpts(keyPair) : { keyPair })
+    const sockTrack = tracker ? tracker.attachSocket(sock) : null
     const chunks = []
     let done = false
     const finish = (err, val) => {
       if (done) return
       done = true
+      if (sockTrack) sockTrack.captureRaw()
       try { sock.destroy() } catch {}
       if (err) reject(err)
       else resolve(val)
@@ -174,19 +365,21 @@ function parseHttpHeaders (headerText) {
   return { statusLine, headers }
 }
 
-function wsRoundTripCheck (dht, serverPubKeyBuf, keyPair, pathStr = '/api/ws', timeoutMs = 15000) {
+function wsRoundTripCheck (dht, serverPubKeyBuf, keyPair, pathStr = '/api/ws', timeoutMs = 15000, tracker = null) {
   return withTimeout(new Promise((resolve, reject) => {
     const wsKey = crypto.randomBytes(16).toString('base64')
     const expectedAccept = crypto.createHash('sha1').update(wsKey + WS_MAGIC_GUID).digest('base64')
     const pingId = `e2e-ping-${crypto.randomBytes(12).toString('hex')}`
     const outboundText = JSON.stringify({ jsonrpc: '2.0', id: pingId, method: 'gateway.ping' })
-    const sock = dht.connect(serverPubKeyBuf, { keyPair })
+    const sock = dht.connect(serverPubKeyBuf, tracker ? tracker.connectOpts(keyPair) : { keyPair })
+    const sockTrack = tracker ? tracker.attachSocket(sock) : null
     let rawBuf = Buffer.alloc(0)
     let upgraded = false
     let done = false
     const finish = (err, val) => {
       if (done) return
       done = true
+      if (sockTrack) sockTrack.captureRaw()
       try { sock.destroy() } catch {}
       if (err) reject(err)
       else resolve(val)
@@ -306,10 +499,13 @@ export async function runPairE2e ({
   const hostOpt = process.env.P2P_HOST || (bootstrap.every(b => b.host === '127.0.0.1') ? '127.0.0.1' : '')
   if (hostOpt) dhtOpts.host = hostOpt
   const dht = new DHT(dhtOpts)
+  const tracker = createPhaseTracker(dht)
   try {
+    tracker.reset('DHT ready')
     await withTimeout(dht.ready(), timeoutMs, 'DHT ready')
 
     if (mode === 'pair') {
+      tracker.reset('decode invite')
       if (!inviteCode || !inviteCode.trim()) throw new Error('missing --invite-code / INV_CODE')
       const inv = decodeInvite(inviteCode.trim())
       if (!inv || typeof inv.s !== 'string' || !/^[0-9a-f]{64}$/.test(inv.s)) {
@@ -317,17 +513,20 @@ export async function runPairE2e ({
       }
       const serverPubBuf = Buffer.from(inv.s, 'hex')
 
-      const redRes = await redeemInviteOnce(dht, inv, keyPair, timeoutMs)
+      tracker.reset('invite redemption')
+      const redRes = await redeemInviteOnce(dht, inv, keyPair, timeoutMs, tracker)
       if (!redRes || redRes.ok !== true) {
         throw new Error(`invite redemption failed: ${JSON.stringify(redRes)}`)
       }
 
-      const restRaw = await httpGetStatus(dht, serverPubBuf, keyPair, restPath, timeoutMs)
+      tracker.reset(`REST GET ${restPath}`)
+      const restRaw = await httpGetStatus(dht, serverPubBuf, keyPair, restPath, timeoutMs, tracker)
       if (!/^HTTP\/1\.1 200\b/.test(restRaw)) {
         throw new Error(`REST ${restPath} failed: ${restRaw.slice(0, 200)}`)
       }
 
-      const wsRes = await wsRoundTripCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs)
+      tracker.reset(`WS round-trip ${wsPath}`)
+      const wsRes = await wsRoundTripCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs, tracker)
 
       return {
         ok: true,
@@ -342,16 +541,19 @@ export async function runPairE2e ({
     }
 
     if (mode === 'reconnect') {
+      tracker.reset('parse server key')
       const cleanSrv = String(serverPubKeyHex || '').trim().toLowerCase()
       if (!/^[0-9a-f]{64}$/.test(cleanSrv)) throw new Error('missing or invalid --server-pubkey / SERVER_PUB')
       const serverPubBuf = Buffer.from(cleanSrv, 'hex')
 
-      const restRaw = await httpGetStatus(dht, serverPubBuf, keyPair, restPath, timeoutMs)
+      tracker.reset(`REST GET ${restPath}`)
+      const restRaw = await httpGetStatus(dht, serverPubBuf, keyPair, restPath, timeoutMs, tracker)
       if (!/^HTTP\/1\.1 200\b/.test(restRaw)) {
         throw new Error(`post-reconcile REST ${restPath} failed: ${restRaw.slice(0, 200)}`)
       }
 
-      const wsRes = await wsRoundTripCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs)
+      tracker.reset(`WS round-trip ${wsPath}`)
+      const wsRes = await wsRoundTripCheck(dht, serverPubBuf, keyPair, wsPath, timeoutMs, tracker)
 
       return {
         ok: true,
@@ -366,6 +568,13 @@ export async function runPairE2e ({
     }
 
     throw new Error(`unsupported mode: ${mode} (expected 'pair' or 'reconnect')`)
+  } catch (err) {
+    const diag = tracker.snapshot(bootstrap)
+    if (err && typeof err === 'object') {
+      err.phase = diag.phase
+      err.diagnostics = diag
+    }
+    throw err
   } finally {
     await dht.destroy()
   }
@@ -394,7 +603,12 @@ if (isEntrypoint) {
       process.exit(0)
     })
     .catch(err => {
-      console.error('pair-client E2E FAILED:', err?.message || String(err))
+      const phase = err?.phase || 'startup'
+      const codePrefix = err?.code ? `${err.code}: ` : ''
+      console.error(`pair-client E2E FAILED [phase=${phase}]: ${codePrefix}${err?.message || String(err)}`)
+      if (err?.diagnostics) {
+        console.error(`pair-client DHT diagnostics: ${JSON.stringify(err.diagnostics)}`)
+      }
       process.exit(1)
     })
 }
