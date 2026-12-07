@@ -9,7 +9,6 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import DHT from 'hyperdht'
-import testnet from 'hyperdht/testnet.js'
 import b4a from 'b4a'
 import {
   VALID_NAT_TYPES, classifyDhtNat, configSha, createInvite, createOrReadKey,
@@ -282,21 +281,36 @@ async function assertSequentialRouteReuse (clientDht, srvPubBuf, connectOpts, { 
   assert.equal(r2.rawSocket, route1.socket)
 }
 
+// A loopback HyperDHT testnet whose nodes are owned before any await, so a stalled bootstrap can
+// still be torn down (hyperdht/testnet.js only returns its nodes once all of them are ready).
+async function startOwnedTestnet (size, owned) {
+  const bootstrap = []
+  for (let i = 0; i < size; i++) {
+    if (owned.aborted) throw new Error('testnet start aborted')
+    const node = new DHT({ ephemeral: false, firewalled: false, bootstrap: [...bootstrap], host: '127.0.0.1' })
+    owned.push(node)
+    await node.fullyBootstrapped()
+    if (i === 0) bootstrap.push({ host: '127.0.0.1', port: node.address().port })
+  }
+  return { bootstrap }
+}
+
 async function createHarness (prefix, { nodes = 4 } = {}) {
   const tmp = mkTempDir(prefix)
   const procs = []; const dhts = []; const streams = new Set()
-  let tn = null; let gw = null
+  const tnNodes = []; let tn = null; let gw = null
   const cleanup = async () => {
     await Promise.all([...streams].map(s => waitStreamClose(s, { destroy: true, ms: 2000 })))
     streams.clear()
     await Promise.all(procs.map(p => p.stop()))
     await Promise.all(dhts.map(d => settleBounded(d.destroy(), 5000)))
     if (gw) await settleBounded(gw.close(), 3000)
-    if (tn) await settleBounded(tn.destroy(), 5000)
+    tnNodes.aborted = true
+    for (const node of tnNodes.reverse()) await settleBounded(node.destroy(), 5000)
     try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
   }
   try {
-    tn = await withTimeout(testnet(nodes, { host: '127.0.0.1' }), 15_000, 'testnet start')
+    tn = await withTimeout(startOwnedTestnet(nodes, tnNodes), 15_000, 'testnet start')
     gw = startFakeGatewayAndTicketer(tmp)
     await gw.start()
   } catch (err) { await cleanup(); throw err }
