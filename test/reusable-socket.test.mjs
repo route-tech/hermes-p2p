@@ -1,14 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import net from 'node:net'
-import http from 'node:http'
 import path from 'node:path'
-import crypto from 'node:crypto'
-import { spawn, spawnSync } from 'node:child_process'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import DHT from 'hyperdht'
 import b4a from 'b4a'
 import {
   VALID_NAT_TYPES, classifyDhtNat, configSha, createInvite, createOrReadKey,
@@ -16,213 +11,13 @@ import {
 } from '../src/state.mjs'
 import { formatDoctorHuman, runDoctor } from '../src/doctor.mjs'
 import { cleanTestEnv, mkTempDir } from './helpers.mjs'
+import {
+  BIN_CLI, connectExpectError, createHarness, httpOverDht, newPeer, openHeldStream,
+  readJsonOr, runDhtStream, waitFor, waitStreamClose, withRetryRouteDestroyGuard
+} from './helpers/dht-harness.mjs'
 
 const require = createRequire(import.meta.url)
 const NatSampler = require('nat-sampler')
-const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const SERVER_MJS = path.join(REPO, 'src', 'server.mjs')
-const BIN_CLI = path.join(REPO, 'bin', 'hermes-p2p')
-const HYPERDHT_URL = pathToFileURL(require.resolve('hyperdht')).href
-const GET_STATUS = 'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-
-function withTimeout (promise, ms, label) {
-  let timer
-  const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} timed out after ${ms}ms`)), ms); timer.unref?.() })
-  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer))
-}
-
-const settleBounded = async (p, ms = 5000) => { try { await withTimeout(p, ms, 'teardown') } catch {} }
-const readJsonOr = (p, fb) => { try { return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : fb } catch { return fb } }
-const newPeer = () => { const kp = DHT.keyPair(crypto.randomBytes(32)); return [kp, b4a.toString(kp.publicKey, 'hex')] }
-
-async function waitFor (fn, timeoutMs = 8000, stepMs = 40) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const v = await fn()
-    if (v) return v
-    await new Promise(r => setTimeout(r, stepMs).unref?.())
-  }
-  return false
-}
-
-function startFakeGatewayAndTicketer (tmp) {
-  let reqCount = 0
-  let holdResponses = false
-  const heldResponses = []
-  const relayConns = new Set()
-  const gwSrv = http.createServer((req, res) => {
-    reqCount++
-    if (holdResponses) { heldResponses.push(res); res.writeHead(200, { 'content-type': 'text/plain' }); res.write('held\n'); return }
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, seq: reqCount }))
-  })
-  const relaySock = path.join(tmp, 'tickets.sock')
-  const relaySrv = net.createServer(sock => {
-    relayConns.add(sock)
-    sock.once('close', () => relayConns.delete(sock))
-    sock.write(JSON.stringify({ type: 'hello', protocol: 1, endpoint: { api_origin: `http://127.0.0.1:${gwSrv.address().port}` } }) + '\n')
-    let buf = ''
-    sock.on('data', chunk => {
-      buf += chunk.toString('utf8')
-      for (let nl; (nl = buf.indexOf('\n')) !== -1;) {
-        const msg = JSON.parse(buf.slice(0, nl))
-        buf = buf.slice(nl + 1)
-        sock.write(JSON.stringify({ id: msg.id, ok: true, ticket: `tok_${msg.id}` }) + '\n')
-      }
-    })
-  })
-  const listen = (srv, ...args) => withTimeout(new Promise((res, rej) => { srv.once('error', rej); srv.listen(...args, res) }), 5000, 'listen')
-  return {
-    relaySock,
-    setHoldResponses (flag) { holdResponses = flag },
-    releaseHeld () { while (heldResponses.length) { try { heldResponses.pop().end('{"ok":true}') } catch {} } },
-    async start () { await listen(gwSrv, 0, '127.0.0.1'); await listen(relaySrv, relaySock) },
-    async close () {
-      this.releaseHeld()
-      for (const s of relayConns) { try { s.destroy() } catch {} }
-      try { gwSrv.closeAllConnections?.() } catch {}
-      await Promise.all([relaySrv, gwSrv].map(s => settleBounded(new Promise(r => s.listening ? s.close(r) : r()), 2000)))
-    }
-  }
-}
-
-function writeServerHook (hookPath, { captureCallsPath = null, captureRoutesPath = null, firewalled = false } = {}) {
-  const lines = [`import fs from 'node:fs'`, `import DHT from ${JSON.stringify(HYPERDHT_URL)}`]
-  if (firewalled || captureRoutesPath) {
-    lines.push('const origBind = DHT.prototype.bind', 'DHT.prototype.bind = function (...a) {')
-    if (firewalled) lines.push('  this.firewalled = true; this.io.firewalled = true; this._quickFirewall = false; this._updateNetworkState = async () => false')
-    if (captureRoutesPath) {
-      lines.push(
-        `  if (!this.__routeHooked) { this.__routeHooked = true; const added = []; const origAdd = this._socketPool.routes.add.bind(this._socketPool.routes); ` +
-        `this._socketPool.routes.add = (pk, rs) => { added.push(Buffer.from(pk).toString('hex')); fs.writeFileSync(${JSON.stringify(captureRoutesPath)}, JSON.stringify(added)); return origAdd(pk, rs) } }`
-      )
-    }
-    lines.push('  return origBind.apply(this, a)', '}')
-  }
-  if (captureCallsPath || firewalled) {
-    lines.push('const origCreateServer = DHT.prototype.createServer', 'DHT.prototype.createServer = function (opts, onconn) {')
-    lines.push(`  const srv = origCreateServer.call(this, ${firewalled ? '{ ...(opts || {}), shareLocalAddress: false }' : 'opts'}, onconn)`)
-    if (captureCallsPath) {
-      lines.push(
-        `  const origListen = srv.listen.bind(srv); srv.listen = function (kp, ...rest) { ` +
-        `fs.appendFileSync(${JSON.stringify(captureCallsPath)}, JSON.stringify({ publicKey: kp?.publicKey ? Buffer.from(kp.publicKey).toString('hex') : null, ` +
-        `reusableSocket: opts?.reusableSocket, internalReusableSocket: srv._reusableSocket, hasFirewall: typeof opts?.firewall === 'function', ` +
-        `hasAccept: typeof opts?.accept === 'function' }) + '\\n'); return origListen(kp, ...rest) }`
-      )
-    }
-    lines.push('  return srv', '}')
-  }
-  fs.writeFileSync(hookPath, lines.join('\n') + '\n')
-}
-
-// Upstream bug in hyperdht@6.37.0 (node_modules/hyperdht/lib/connect.js:176-178):
-// retryRoute() wraps connectThroughNode() in try/catch for pooled SocketRefs
-// (lines 184-188) but omits try/catch for the non-pooled c.dht.socket branch
-// (line 177, hit whenever either peer bootstrapped as non-firewalled/open).
-// Because connectAndHolepunch() is invoked fire-and-forget at connect.js:128,
-// destroying a firewall-dropped reusableSocket reconnect emits an unavoidable
-// unhandledRejection (DHTError: REQUEST_DESTROYED) from connect.js:122 ->
-// dht-rpc/lib/session.js:42 -> dht-rpc/lib/io.js:497.
-// This guard is scoped strictly to the expected firewall-rejected cached-route
-// connects and forwards every other unhandledRejection to existing listeners.
-function isUpstreamRetryRouteDestroyed (err) {
-  if (!err || err.name !== 'DHTError' || err.code !== 'REQUEST_DESTROYED') return false
-  const stack = typeof err.stack === 'string' ? err.stack : ''
-  return /hyperdht[\\/]lib[\\/]connect\.js/.test(stack) && /dht-rpc[\\/]lib[\\/]session\.js/.test(stack)
-}
-
-async function withRetryRouteDestroyGuard (fn) {
-  const saved = process.rawListeners('unhandledRejection')
-  const firedOnce = new Set()
-  for (const listener of saved) process.removeListener('unhandledRejection', listener)
-  const guard = (reason, promise) => {
-    if (isUpstreamRetryRouteDestroyed(reason)) return
-    if (saved.length === 0) {
-      process.nextTick(() => { throw reason })
-      return
-    }
-    for (const listener of saved) {
-      if (typeof listener.listener === 'function') {
-        if (firedOnce.has(listener)) continue
-        firedOnce.add(listener)
-      }
-      listener.call(process, reason, promise)
-    }
-  }
-  process.on('unhandledRejection', guard)
-  try {
-    return await fn()
-  } finally {
-    // Drain microtasks and one immediate turn after stream 'close' so any
-    // rejection from connect.js:122 settles inside the guarded window.
-    await new Promise(resolve => setImmediate(resolve))
-    process.removeListener('unhandledRejection', guard)
-    for (const listener of saved) {
-      if (typeof listener.listener === 'function') {
-        if (!firedOnce.has(listener)) process.once('unhandledRejection', listener.listener)
-      } else {
-        process.on('unhandledRejection', listener)
-      }
-    }
-  }
-}
-
-async function waitStreamClose (s, { destroy = false, ms = 2000 } = {}) {
-  if (!s) return
-  const noop = () => {}
-  s.on('error', noop)
-  try {
-    if (!s.destroyed) {
-      const closed = new Promise(resolve => { s.once('close', resolve) })
-      if (destroy) {
-        try { s.destroy() } catch {}
-        await settleBounded(closed, ms)
-      } else {
-        // Let gracefully ended streams close naturally first so rawStream does not
-        // emit ECONNRESET and evict a cached SocketRoutes entry.
-        const naturalMs = Math.min(ms, 1000)
-        await settleBounded(closed, naturalMs)
-        if (!s.destroyed) {
-          try { s.destroy() } catch {}
-          await settleBounded(closed, Math.max(250, ms - naturalMs))
-        }
-      }
-    }
-  } finally {
-    s.removeListener('error', noop)
-  }
-}
-
-function runDhtStream (dht, pubBuf, opts, ms, label, wire, { destroyOnSuccess = false, keepOpenOnSuccess = false } = {}) {
-  return new Promise((resolve, reject) => {
-    const s = dht.connect(pubBuf, opts)
-    let settled = false
-    const finish = (err, val) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      const done = () => (err ? reject(err) : resolve(val))
-      if (!err && keepOpenOnSuccess) {
-        done()
-        return
-      }
-      waitStreamClose(s, { destroy: Boolean(err || destroyOnSuccess), ms: 2000 }).finally(done)
-    }
-    const timer = setTimeout(() => finish(new Error(`${label} timeout`)), ms)
-    timer.unref?.()
-    wire(s, finish)
-  })
-}
-
-const httpOverDht = (dht, pub, opts, ms = 8000) => runDhtStream(dht, pub, opts, ms, 'dht http', (s, finish) => {
-  const chunks = []
-  let rawSocket = null
-  s.on('open', () => { rawSocket = s.rawStream?.socket || null; s.write(GET_STATUS); s.end() })
-  s.on('data', c => chunks.push(c))
-  s.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8'); finish(null, { status: Number(/^HTTP\/1\.\d (\d{3})/.exec(raw)?.[1] || 0), raw, rawSocket }) })
-  s.on('error', err => finish(err))
-  s.on('close', () => finish(new Error('dht http stream closed before end')))
-})
 
 const redeemInviteOverDht = (dht, inv, opts, ms = 8000) => runDhtStream(dht, b4a.from(inv.listenerPublicKeyHex, 'hex'), opts, ms, 'invite redeem', (s, finish) => {
   let buf = ''
@@ -231,18 +26,6 @@ const redeemInviteOverDht = (dht, inv, opts, ms = 8000) => runDhtStream(dht, b4a
   s.on('error', err => finish(err))
   s.on('close', () => finish(new Error('invite stream closed early')))
 }, { destroyOnSuccess: true })
-
-const openHeldStream = (dht, pub, opts, ms = 6000) => runDhtStream(dht, pub, opts, ms, 'held stream', (s, finish) => {
-  s.once('open', () => { s.write(GET_STATUS); s.once('data', () => { s.on('error', () => {}); finish(null, s) }) })
-  s.once('error', err => finish(err))
-  s.once('close', () => finish(new Error('held stream closed early')))
-}, { keepOpenOnSuccess: true })
-
-const connectExpectError = (dht, pub, opts, ms = 4000) => runDhtStream(dht, pub, opts, ms, 'connect error', (s, finish) => {
-  s.once('error', err => finish(null, err))
-  s.once('open', () => finish(null, null))
-  s.once('close', () => finish(null, new Error('stream closed without error')))
-}, { destroyOnSuccess: true }).catch(err => err)
 
 function instrumentHandshakes (dht) {
   const attempts = []
@@ -279,90 +62,6 @@ async function assertSequentialRouteReuse (clientDht, srvPubBuf, connectOpts, { 
   assert.deepEqual([completed.length, completed[1].relayed, completed[1].to], [2, false, route1.address])
   assert.deepEqual([clientDht.stats.queries.total, clientDht.stats.punches, clientDht.stats.socketPool.socketsAdded], before)
   assert.equal(r2.rawSocket, route1.socket)
-}
-
-// A loopback HyperDHT testnet whose nodes are owned before any await, so a stalled bootstrap can
-// still be torn down (hyperdht/testnet.js only returns its nodes once all of them are ready).
-async function startOwnedTestnet (size, owned) {
-  const bootstrap = []
-  for (let i = 0; i < size; i++) {
-    if (owned.aborted) throw new Error('testnet start aborted')
-    const node = new DHT({ ephemeral: false, firewalled: false, bootstrap: [...bootstrap], host: '127.0.0.1' })
-    owned.push(node)
-    await node.fullyBootstrapped()
-    if (i === 0) bootstrap.push({ host: '127.0.0.1', port: node.address().port })
-  }
-  return { bootstrap }
-}
-
-async function createHarness (prefix, { nodes = 4 } = {}) {
-  const tmp = mkTempDir(prefix)
-  const procs = []; const dhts = []; const streams = new Set()
-  const tnNodes = []; let tn = null; let gw = null
-  const cleanup = async () => {
-    await Promise.all([...streams].map(s => waitStreamClose(s, { destroy: true, ms: 2000 })))
-    streams.clear()
-    await Promise.all(procs.map(p => p.stop()))
-    await Promise.all(dhts.map(d => settleBounded(d.destroy(), 5000)))
-    if (gw) await settleBounded(gw.close(), 3000)
-    tnNodes.aborted = true
-    for (const node of tnNodes.reverse()) await settleBounded(node.destroy(), 5000)
-    try { fs.rmSync(tmp, { recursive: true, force: true }) } catch {}
-  }
-  try {
-    tn = await withTimeout(startOwnedTestnet(nodes, tnNodes), 15_000, 'testnet start')
-    gw = startFakeGatewayAndTicketer(tmp)
-    await gw.start()
-  } catch (err) { await cleanup(); throw err }
-  const bootstrapStr = tn.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
-  return {
-    tmp, gw, bootstrapStr,
-    trackStream: s => (streams.add(s), s),
-    startServer (stateDir, { hookOpts = null, env = {} } = {}) {
-      const args = []
-      if (hookOpts) {
-        const hookPath = path.join(tmp, `hook-${procs.length}.mjs`)
-        writeServerHook(hookPath, hookOpts)
-        args.push('--import', hookPath)
-      }
-      args.push(SERVER_MJS, '--state', stateDir, '--ticket-sock', gw.relaySock, '--bootstrap', bootstrapStr)
-      const proc = spawn(process.execPath, args, {
-        env: cleanTestEnv({ P2P_HOST: '127.0.0.1', P2P_ALLOW_POLL_MS: '100', P2P_PING_INTERVAL_MS: '250', ...env }),
-        stdio: ['ignore', 'pipe', 'pipe']
-      })
-      let out = ''; let err = ''
-      proc.stdout.on('data', d => { out += String(d) })
-      proc.stderr.on('data', d => { err += String(d) })
-      const exited = new Promise(r => (proc.exitCode !== null || proc.signalCode !== null) ? r() : (proc.once('exit', r), proc.once('error', r)))
-      const handle = {
-        logs: () => out + '\n' + err,
-        async stop () {
-          if (proc.exitCode === null && proc.signalCode === null) {
-            try { proc.kill('SIGTERM') } catch {}
-            await settleBounded(exited, 2000)
-            if (proc.exitCode === null && proc.signalCode === null) { try { proc.kill('SIGKILL') } catch {}; await settleBounded(exited, 3000) }
-          }
-          try { proc.stdout.destroy(); proc.stderr.destroy() } catch {}
-        }
-      }
-      procs.push(handle)
-      return handle
-    },
-    async makeClientDht (extra = {}) {
-      const d = new DHT({ bootstrap: tn.bootstrap, host: '127.0.0.1', ...extra })
-      const origConnect = d.connect.bind(d)
-      d.connect = (...args) => {
-        const s = origConnect(...args)
-        streams.add(s)
-        return s
-      }
-      dhts.push(d)
-      await withTimeout(d.ready(), 10_000, 'clientDht.ready')
-      return d
-    },
-    waitForStatus: (dir, pred, ms = 10_000) => waitFor(() => { const st = readJsonOr(path.join(dir, 'status.json'), null); return st && pred(st) ? st : false }, ms),
-    cleanup
-  }
 }
 
 test('unit: classifyDhtNat and normalizeStatusNat handle all NAT states and malformed/missing fields safely', { timeout: 30_000 }, () => {

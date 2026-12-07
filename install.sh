@@ -2892,7 +2892,7 @@ validate_release_tarball() {
     function is_critical_path(norm,    tail, slash) {
       # Match either directly at archive root or beneath a single top-level directory.
       tail = norm
-      if (tail == "src/server.mjs" || tail == "src/cli.mjs" || tail == "src/state.mjs" ||
+      if (tail == "src/server.mjs" || tail == "src/keepalive.mjs" || tail == "src/cli.mjs" || tail == "src/state.mjs" ||
           tail == "src/doctor.mjs" || tail == "src/ticket-relay.mjs" || tail == "src/invite.mjs" ||
           tail == "src/probe.mjs" || tail == "src/client.mjs" || tail == "bin/hermes-p2p" ||
           tail == "libexec/install.sh" || tail == "node/bin/node" || tail == "package.json") {
@@ -2901,7 +2901,7 @@ validate_release_tarball() {
       slash = index(norm, "/")
       if (slash > 0) {
         tail = substr(norm, slash + 1)
-        if (tail == "src/server.mjs" || tail == "src/cli.mjs" || tail == "src/state.mjs" ||
+        if (tail == "src/server.mjs" || tail == "src/keepalive.mjs" || tail == "src/cli.mjs" || tail == "src/state.mjs" ||
             tail == "src/doctor.mjs" || tail == "src/ticket-relay.mjs" || tail == "src/invite.mjs" ||
             tail == "src/probe.mjs" || tail == "src/client.mjs" || tail == "bin/hermes-p2p" ||
             tail == "libexec/install.sh" || tail == "node/bin/node" || tail == "package.json") {
@@ -3105,7 +3105,7 @@ validate_staged_tree() {
   }
 
   # 3. Critical runtime/executable paths MUST be regular files, never symlinks
-  for _crit in src/server.mjs src/cli.mjs src/state.mjs src/doctor.mjs src/ticket-relay.mjs src/invite.mjs src/probe.mjs src/client.mjs bin/hermes-p2p libexec/install.sh node/bin/node package.json; do
+  for _crit in src/server.mjs src/keepalive.mjs src/cli.mjs src/state.mjs src/doctor.mjs src/ticket-relay.mjs src/invite.mjs src/probe.mjs src/client.mjs bin/hermes-p2p libexec/install.sh node/bin/node package.json; do
     _cp="${_st_dir}/${_crit}"
     if [ -L "$_cp" ]; then
       printf 'CRITICAL_SYMLINK:%s\n' "$_crit" >&2
