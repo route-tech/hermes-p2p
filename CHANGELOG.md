@@ -4,6 +4,8 @@ All notable changes to `hermes-p2p` will be documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.0.0-rc.5] - 2026-12-07
 ### Added
 - Added an optional, relay-local keepalive endpoint (`GET /_hermes-p2p/v1/keepalive`) handled directly by `src/server.mjs` (via `src/keepalive.mjs`) before ticket minting or upstream forwarding so `reusableSocket` clients can keep a punched HyperDHT socket/route and carrier NAT mapping alive across idle gaps without touching the ticketer or upstream Hermes gateway. Responds `200`, `content-type: text/plain`, `cache-control: no-store`, `connection: close`, chunked with an immediate `ok\n` heartbeat and periodic heartbeats every `P2P_KEEPALIVE_INTERVAL_MS` (default `15000` ms, clamped `100`–`min(60000, P2P_HALF_CLOSE_IDLE_MS - 1000)` ms); discards any pipelined requests on the same stream, enforces a per-peer replace cap (`P2P_KEEPALIVE_MAX_PER_PEER`, default `2`, bounded `1`–`2`, gracefully replacing the oldest keepalive without `ECONNRESET`), counts toward `P2P_MAX_STREAMS_PER_PEER`, closes immediately on peer revocation or server shutdown, and is documented as an additive optional v1 extension in `docs/protocol-v1.md` (with `403`/`404`/`405`/`503`/`400` fallback guidance).
 - Exposed active keepalive count as `keepalives` in `status.json`, `hermes-p2p status --json` (`sidecar.keepalives`), and `hermes-p2p status` human output (`keepalives:`), documented in `docs/state-v1.md`.
