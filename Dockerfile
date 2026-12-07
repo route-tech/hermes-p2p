@@ -11,7 +11,7 @@ RUN npm ci --omit=dev --ignore-scripts \
  && npm cache clean --force
 
 FROM ${NODE_IMAGE} AS runtime
-ARG APP_VERSION=1.0.0-rc.3
+ARG APP_VERSION=1.0.0-rc.4
 
 # Verify /usr/bin/flock (util-linux) and Node LICENSE exist, preserve Node's LICENSE,
 # strip npm/corepack from the runtime image (D4, D13), and pre-create mount points with

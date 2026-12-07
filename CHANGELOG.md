@@ -4,6 +4,8 @@ All notable changes to `hermes-p2p` will be documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.0.0-rc.4] - 2026-12-07
 ### Added
 - Exposed the node's NAT view (`firewalled` boolean and `nat_type`: `open`, `consistent`, `random`, or `unknown`) in `status.json`, `hermes-p2p status` (JSON under `sidecar` and human `nat:` line), and `hermes-p2p doctor` (`p2p.dht` details and `WARN` hint `"server behind a randomizing NAT: mobile clients may fail to connect"` when `nat_type` is `random`), documented in `docs/state-v1.md`.
 
