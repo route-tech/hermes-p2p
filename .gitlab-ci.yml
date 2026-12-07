@@ -201,6 +201,8 @@ check:route-drift:
 
 build:image:
   stage: build
+  # Docker-in-Docker needs a privileged runner: keep these on GitLab-hosted runners.
+  tags: [saas-linux-small-amd64]
   image: $DOCKER_CLI_IMAGE
   services:
     - name: $DOCKER_DIND_IMAGE
@@ -270,6 +272,8 @@ smoke:tarball-matrix:
 
 e2e:docker-stock-hermes:
   stage: e2e
+  # Docker-in-Docker needs a privileged runner: keep these on GitLab-hosted runners.
+  tags: [saas-linux-small-amd64]
   image: $DOCKER_CLI_IMAGE
   services:
     - name: $DOCKER_DIND_IMAGE
@@ -597,6 +601,8 @@ e2e:docker-stock-hermes:
 #     --certificate-identity-regexp "^${CI_PROJECT_URL}//\.gitlab-ci\.yml@refs/tags/v.*$"
 release:prepare:
   stage: release
+  # Docker-in-Docker needs a privileged runner: keep these on GitLab-hosted runners.
+  tags: [saas-linux-small-amd64]
   image: $DOCKER_CLI_IMAGE
   services:
     - name: $DOCKER_DIND_IMAGE
@@ -692,6 +698,8 @@ release:tarballs:
 
 release:publish:
   stage: release
+  # Docker-in-Docker needs a privileged runner: keep these on GitLab-hosted runners.
+  tags: [saas-linux-small-amd64]
   image: $DOCKER_CLI_IMAGE
   services:
     - name: $DOCKER_DIND_IMAGE
