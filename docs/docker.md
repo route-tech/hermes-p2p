@@ -16,7 +16,7 @@ Hermes Native ══ Noise/HyperDHT ══▶ hermes-p2p (key holder, RO rootfs,
                                        └──▶ <HERMES_HOME>/gateway.sock (explicit home mount)
 ```
 
-1. **`hermes-p2p-init`** (one-shot, `@@IMAGE@@`, `network_mode: none`, root with narrow capabilities `CHOWN`, `FOWNER`, `DAC_OVERRIDE` only):
+1. **`hermes-p2p-init`** (one-shot, `ghcr.io/route-tech/hermes-p2p@sha256:<digest>`, `network_mode: none`, root with narrow capabilities `CHOWN`, `FOWNER`, `DAC_OVERRIDE` only):
    - Mounts **only** the three package volumes (`state`, `ipc`, `relay`) — never Hermes data.
    - Refuses symlinks or unexpected existing contents.
    - Applies non-recursive owner/mode fixes (`0700` on fresh empty root-owned state volume, `0700` on IPC, `0755` on relay).
@@ -25,7 +25,7 @@ Hermes Native ══ Noise/HyperDHT ══▶ hermes-p2p (key holder, RO rootfs,
    - `network_mode: none` by default (`hermes gateway tickets` uses `AF_UNIX` only).
    - Mounts your Hermes home volume or bind path explicitly at the exact same container path (exact or longest-prefix mount match — **never** `volumes_from` and never falls back to an unrelated writable mount), `relay` as `:ro`, and `ipc` as `rw`. Never mounts `state`.
    - Runs `/usr/local/bin/node /opt/hermes-p2p-relay/ticket-relay.mjs --socket /run/hermes-p2p/tickets.sock --socket-mode 0600 --hermes-bin /opt/hermes/bin/hermes`.
-3. **`hermes-p2p`** (key holder, `@@IMAGE@@`, gateway numeric UID:GID, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs /tmp`):
+3. **`hermes-p2p`** (key holder, `ghcr.io/route-tech/hermes-p2p@sha256:<digest>`, gateway numeric UID:GID, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs /tmp`):
    - Mounts `state:/p2p-state` (`rw`) and `ipc:/run/hermes-p2p` (`ro`). Never mounts Hermes data, never has `env_file`, never sees `docker.sock`.
    - Network mode is `container:<64-hex-ID>` (pinned by container ID, never by name, to prevent capture by a same-named container) or `host` when Hermes uses `network_mode: host`.
 
@@ -38,7 +38,7 @@ sh install.sh --mode docker --container <hermes-container-name>
 ```
 
 What the installer does:
-1. Discovers Hermes gateway containers while excluding `hermes-p2p` managed containers and companion dashboard containers (such as `hermes-dashboard` from upstream's stock `docker-compose.yml`), so `curl ... | sh -s -- --mode docker` selects the `hermes` gateway cleanly even without a TTY.
+1. Discovers Hermes gateway containers while excluding `hermes-p2p` managed containers and companion dashboard containers (such as `hermes-dashboard` from upstream's stock `docker-compose.yml`), so non-interactive `sh install.sh --mode docker` selects the `hermes` gateway cleanly even without a TTY.
 2. Inspects only selected fields of the target container (ID, `RepoDigests`/image ID, network mode, mounts, `HERMES_HOME`, `HERMES_UID`/`HERMES_GID`/`PUID`/`PGID` — never prints unrelated environment variables).
 3. Verifies the **real** gateway UID:GID strictly from verified credentials: `stat` of the live `gateway.sock` (`S_ISSOCK`, non-symlink) via a read-only mount (`--cap-drop ALL --cap-add DAC_READ_SEARCH`) and/or a constrained mountless one-shot in your pinned Hermes image (`--cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER`) executing the image's privilege-drop logic (`usermod`/`groupmod`/`s6-setuidgid`, failing closed on any error) to report `id -u`:`id -g` (cross-checking UID and GID when both are present). Never trusts directory ownership or unverified image metadata; fails closed unless `--gateway-uid` / `--gateway-gid` are supplied explicitly.
 4. Pins `hermes-p2p-ticketer` to the Hermes image's immutable `RepoDigest` (`@sha256:...`), or to its local image ID with an explicit warning when no `RepoDigest` exists.
@@ -59,17 +59,46 @@ sh install.sh --mode docker --container hermes --ticketer-network container
 
 ## Manual Compose Deployment
 
-Copy [`deploy/docker/compose.p2p.yml`](../deploy/docker/compose.p2p.yml) into a dedicated directory (e.g. `/opt/hermes-p2p/docker/default/`), create a local `.env` with the variables documented in its header, and run:
+Download the rendered `compose.p2p.yml` from a GitHub Release (which pins the immutable `ghcr.io/route-tech/hermes-p2p@sha256:...` digest for that release; [`deploy/docker/compose.p2p.yml`](../deploy/docker/compose.p2p.yml) in the repo is the unrendered template) into a dedicated directory (e.g. `/opt/hermes-p2p/docker/default/`). Note that `latest` covers stable releases only — for a pre-release or pinned version, open the [Releases page](https://github.com/route-tech/hermes-p2p/releases) and replace `latest/download` with `download/<tag>`:
 
 ```sh
-docker compose -p hermes-p2p-default -f compose.p2p.yml run --rm --no-deps hermes-p2p-init
-docker run --rm --network none \
-  --user "${HERMES_P2P_UID}:${HERMES_P2P_GID}" \
-  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --mount "type=volume,source=hermes-p2p-default-state,target=/p2p-state,volume-nocopy" \
-  --entrypoint /usr/local/bin/node \
-  @@IMAGE@@ /opt/hermes-p2p/src/cli.mjs --state /p2p-state key
-docker compose -p hermes-p2p-default -f compose.p2p.yml up -d
+(
+  set -eu
+  BASE="https://github.com/route-tech/hermes-p2p/releases/latest/download"
+  curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/compose.p2p.yml"
+  curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS"
+  # Optional keyless Cosign verification of SHA256SUMS (GitHub Actions OIDC):
+  # curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.sigstore.json"
+  # cosign verify-blob \
+  #   --bundle SHA256SUMS.sigstore.json \
+  #   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  #   --certificate-identity-regexp '^https://github\.com/route-tech/hermes-p2p/\.github/workflows/release-image\.yml@refs/tags/v.*$' \
+  #   SHA256SUMS
+  sha256sum -c SHA256SUMS --ignore-missing
+)
+```
+
+Create a local `.env` with the variables documented in `compose.p2p.yml`'s header (including numeric `HERMES_P2P_UID` and `HERMES_P2P_GID` matching your Hermes gateway UID/GID), then load and validate `.env`, initialize the volumes, generate `server.seed`, and start the stack:
+
+```sh
+(
+  set -eu
+  set -a; . ./.env; set +a
+  case "${HERMES_P2P_UID:-}:${HERMES_P2P_GID:-}" in
+    :*|*:|*[!0-9:]*|*:*:*) echo "ERROR: set numeric HERMES_P2P_UID and HERMES_P2P_GID in .env" >&2; exit 1 ;;
+  esac
+  HERMES_P2P_INSTANCE="${HERMES_P2P_INSTANCE:-default}"
+  HERMES_P2P_IMAGE="$(awk '$1 == "image:" && $2 ~ /^ghcr\.io\/route-tech\/hermes-p2p@sha256:[0-9a-f]+$/ { print $2; exit }' compose.p2p.yml)"
+  test -n "${HERMES_P2P_IMAGE}"
+  docker compose -p "hermes-p2p-${HERMES_P2P_INSTANCE}" -f compose.p2p.yml run --rm --no-deps hermes-p2p-init
+  docker run --rm --network none \
+    --user "${HERMES_P2P_UID}:${HERMES_P2P_GID}" \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --mount "type=volume,source=hermes-p2p-${HERMES_P2P_INSTANCE}-state,target=/p2p-state,volume-nocopy" \
+    --entrypoint /usr/local/bin/node \
+    "${HERMES_P2P_IMAGE}" /opt/hermes-p2p/src/cli.mjs --state /p2p-state key
+  docker compose -p "hermes-p2p-${HERMES_P2P_INSTANCE}" -f compose.p2p.yml up -d
+)
 ```
 
 If `HERMES_HOME_MOUNT` is a named Docker volume rather than a host bind mount, uncomment the `hermes_home: external: true` declaration at the bottom of `compose.p2p.yml` and reference `hermes_home:${HERMES_HOME}` under `hermes-p2p-ticketer`.

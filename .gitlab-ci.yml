@@ -548,6 +548,10 @@ e2e:docker-stock-hermes:
     paths:
       - artifacts/
 
+# GitLab-internal release flow:
+#   - Asset layout: ${CI_PROJECT_URL}/-/releases/v<VER>/downloads/<file> (rendered into install.sh).
+#   - Keyless Cosign verification: --certificate-oidc-issuer "$CI_SERVER_URL"
+#     --certificate-identity-regexp "^${CI_PROJECT_URL}//\.gitlab-ci\.yml@refs/tags/v.*$"
 release:prepare:
   stage: release
   image: $DOCKER_CLI_IMAGE
@@ -634,9 +638,9 @@ release:tarballs:
       sh scripts/build-tarball.sh --version "$VER" --arch arm64 --node-version "$NODE_VERSION" --install-sh dist/rendered/install.sh --out-dir dist
       cp dist/rendered/install.sh dist/install.sh
       cp dist/rendered/deploy/docker/compose.p2p.yml dist/compose.p2p.yml
-      cp dist/rendered/README.md dist/README.md
+      cp README.md dist/README.md
       cp THIRD_PARTY_NOTICES dist/THIRD_PARTY_NOTICES
-      # D18 placeholder guard over the ENTIRE dist/ tree (rendered docs, install.sh, compose, notices)
+      # D18 placeholder guard over the ENTIRE dist/ tree (install.sh, compose, README, notices)
       sh scripts/release-vars.sh --check-no-placeholders dist
       (cd dist && sha256sum "hermes-p2p-v${VER}-linux-amd64.tar.gz" "hermes-p2p-v${VER}-linux-arm64.tar.gz" install.sh compose.p2p.yml THIRD_PARTY_NOTICES > SHA256SUMS)
   artifacts:

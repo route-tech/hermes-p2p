@@ -10,35 +10,58 @@ Standalone HyperDHT P2P access sidecar and CLI for stock [Hermes](https://github
 
 ## Quickstart
 
+> **Prereleases & version pinning:** `latest` covers stable releases only. For a pre-release (or to pin a specific version), open the [Releases page](https://github.com/route-tech/hermes-p2p/releases) and replace `latest/download` with `download/<tag>`.
+
 ### Option A — Download, verify, then run (recommended)
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSLO @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/install.sh
-curl --proto '=https' --tlsv1.2 -fsSLO @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing
-# Optional keyless Cosign signature verification (GitLab OIDC):
-# curl --proto '=https' --tlsv1.2 -fsSLO @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/SHA256SUMS.sigstore.json
-# cosign verify-blob \
-#   --bundle SHA256SUMS.sigstore.json \
-#   --certificate-oidc-issuer '@@COSIGN_OIDC_ISSUER@@' \
-#   --certificate-identity-regexp '@@COSIGN_IDENTITY_REGEXP@@' \
-#   SHA256SUMS
-sh install.sh
+(
+  set -eu
+  # Latest stable release (for a pre-release or pinned version, open the Releases
+  # page and replace latest/download with download/<tag>):
+  BASE="https://github.com/route-tech/hermes-p2p/releases/latest/download"
+  curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/install.sh"
+  curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS"
+  # Optional keyless Cosign signature verification of SHA256SUMS (GitHub Actions OIDC):
+  # curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.sigstore.json"
+  # cosign verify-blob \
+  #   --bundle SHA256SUMS.sigstore.json \
+  #   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  #   --certificate-identity-regexp '^https://github\.com/route-tech/hermes-p2p/\.github/workflows/release-image\.yml@refs/tags/v.*$' \
+  #   SHA256SUMS
+  # Docker host (auto-detects running Hermes container); on a Linux VPS use `sudo sh install.sh --mode systemd`:
+  sha256sum -c SHA256SUMS --ignore-missing && sh install.sh
+)
 ```
 
-### Option B — One-line installer
+### Option B — Download and run (without pre-verifying `install.sh`)
 
-> **Bootstrap-trust note:** Piping `curl | sh` executes the downloaded script before you inspect it; a piped script cannot verify itself once running. Use Option A above if you want cryptographic verification of `install.sh` before execution. All subsequent release artifacts (`tar.gz` tarballs) are still SHA-256 verified, unpacked with `--no-same-owner`, normalized to `root:root`, and smoke-tested before activation.
+> **Note:** Download-then-run (`&&`) makes download errors visible instead of piping empty input into `sh`, and skips pre-verifying `install.sh` itself. Use Option A above to verify `install.sh` against `SHA256SUMS` (and Cosign) before execution. All subsequent release artifacts (`tar.gz` tarballs) are still SHA-256 verified, unpacked with `--no-same-owner`, normalized to `root:root`, and smoke-tested before activation.
 
 ```sh
 # Docker host (auto-detects running Hermes container):
-curl --proto '=https' --tlsv1.2 -fsSL @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/install.sh | sh -s -- --mode docker
+curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/route-tech/hermes-p2p/releases/latest/download/install.sh && sh install.sh --mode docker
 
 # Linux VPS with systemd (requires root / sudo):
-curl --proto '=https' --tlsv1.2 -fsSL @@RELEASE_BASE_URL@@/v@@VERSION@@/downloads/install.sh | sudo sh -s -- --mode systemd
+curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/route-tech/hermes-p2p/releases/latest/download/install.sh && sudo sh install.sh --mode systemd
 ```
 
-For manual Docker Compose deployment without the installer, see [`deploy/docker/compose.p2p.yml`](deploy/docker/compose.p2p.yml) and [`docs/docker.md`](docs/docker.md) (container image: `@@IMAGE@@`; verify with `cosign verify --certificate-oidc-issuer '@@COSIGN_OIDC_ISSUER@@' --certificate-identity-regexp '@@COSIGN_IDENTITY_REGEXP@@' @@IMAGE@@`).
+### Manual Docker Compose
+
+For manual Docker Compose deployment without the installer, download the release [`compose.p2p.yml`](https://github.com/route-tech/hermes-p2p/releases/latest/download/compose.p2p.yml) (which pins the immutable `ghcr.io/route-tech/hermes-p2p@sha256:...` digest for that release; for a pre-release or pinned version, open the [Releases page](https://github.com/route-tech/hermes-p2p/releases) and replace `latest/download` with `download/<tag>`) and follow [`docs/docker.md`](docs/docker.md). Verify the pinned container image digest extracted from the downloaded `compose.p2p.yml` with:
+
+```sh
+(
+  set -eu
+  curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/route-tech/hermes-p2p/releases/latest/download/compose.p2p.yml
+  IMAGE_REF="$(awk '$1 == "image:" && $2 ~ /^ghcr\.io\/route-tech\/hermes-p2p@sha256:[0-9a-f]+$/ { print $2; exit }' compose.p2p.yml)"
+  test -n "${IMAGE_REF}"
+  cosign verify \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    --certificate-identity-regexp '^https://github\.com/route-tech/hermes-p2p/\.github/workflows/release-image\.yml@refs/tags/v.*$' \
+    "${IMAGE_REF}"
+)
+```
 
 ---
 

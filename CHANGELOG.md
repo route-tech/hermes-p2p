@@ -5,6 +5,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Split public GitHub Releases workflow jobs (`release-build` and `release-publish`) in `.github/workflows/release-image.yml`: `release-build` (`contents: read`, no OIDC token, pinned `actions/setup-node` reading `NODE_VERSION` from `scripts/build-tarball.sh`) renders release templates with the published `ghcr.io` immutable digest, builds `amd64`/`arm64` VPS tarballs, writes `SHA256SUMS`, and uploads artifacts via SHA-pinned `actions/upload-artifact`; `release-publish` (`contents: write`, `id-token: write`, never runs `npm` or repo code) downloads and verifies the artifact, keyless-signs and verifies `SHA256SUMS.sigstore.json` with Cosign (GitHub Actions OIDC), and atomically publishes via draft -> upload -> publish (`--draft=false`) with idempotent re-run handling and `--latest=false` for prereleases and backport tags.
+
+### Changed
+- `install.sh` assigns rendered defaults outside `${...:-...}` so `{VERSION}` URL patterns never terminate POSIX parameter expansion early, supports both GitLab (`<base>/v<VERSION>/downloads/<file>`) and GitHub (`<base>/v<VERSION>/<file>` via `{VERSION}` URL patterns or `/releases/download` bases) layouts, validates download URLs strictly (`https://`, strips all trailing slashes, rejects whitespace/control/glob/query/fragment/quote characters), and invokes `curl` with `-g` and `--`.
+- `scripts/release-vars.sh` rejects quote and shell metacharacters in substituted values and renders only templated release artifacts (`install.sh`, `deploy/docker/compose.p2p.yml`).
+- Public docs (`README.md`, `docs/docker.md`, `docs/vps.md`) use download-then-run GitHub Release commands (no `curl | sh` pipes, no raw `@@...@@` placeholders, no executable `<digest>` placeholders), place optional Cosign verification of `SHA256SUMS` before `sha256sum -c`, and load/validate `.env` under `sh -u` in the manual Docker Compose key-generation recipe.
+
 ## [1.0.0-rc.2] - 2026-12-06
 
 ### Changed

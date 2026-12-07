@@ -21,14 +21,15 @@ esac
 
 # When running as real root from an installed script, ignore ambient URL/image env overrides
 # (preventing sudoers env_keep poisoning during upgrade/reconcile); explicit CLI flags still apply.
+DEFAULT_RELEASE_BASE_URL='@@RELEASE_BASE_URL@@'
+DEFAULT_IMAGE='@@IMAGE@@'
 if [ "$REAL_UID" -eq 0 ] && [ "$IS_INSTALLED_SCRIPT" -eq 1 ]; then
-  RELEASE_BASE_URL="@@RELEASE_BASE_URL@@"
-  DEFAULT_IMAGE="@@IMAGE@@"
+  RELEASE_BASE_URL="$DEFAULT_RELEASE_BASE_URL"
 else
-  RELEASE_BASE_URL="${HERMES_P2P_RELEASE_BASE_URL:-@@RELEASE_BASE_URL@@}"
-  DEFAULT_IMAGE="${HERMES_P2P_IMAGE:-@@IMAGE@@}"
+  RELEASE_BASE_URL="${HERMES_P2P_RELEASE_BASE_URL:-$DEFAULT_RELEASE_BASE_URL}"
+  DEFAULT_IMAGE="${HERMES_P2P_IMAGE:-$DEFAULT_IMAGE}"
 fi
-DEFAULT_VERSION="@@VERSION@@"
+DEFAULT_VERSION='@@VERSION@@'
 case "$DEFAULT_VERSION" in
   '@@'*) DEFAULT_VERSION="1.0.0-rc.1" ;;
 esac
@@ -3137,6 +3138,72 @@ validate_staged_tree() {
   return 0
 }
 
+# Resolve the release asset download directory URL for a given version.
+# Supports:
+#   - explicit URL pattern containing {VERSION}
+#     (e.g. https://github.com/<owner>/<repo>/releases/download/v{VERSION}
+#      or https://git.example/<org>/<repo>/-/releases/v{VERSION}/downloads)
+#   - GitHub releases base ending in /releases/download -> <base>/v<VERSION>
+#   - GitLab / generic releases base (e.g. .../-/releases) -> <base>/v<VERSION>/downloads
+release_download_base() {
+  _rdb_base="$RELEASE_BASE_URL"
+  _rdb_ver="$1"
+  _rdb_tok='{VERSION}'
+  while [ "$_rdb_base" != "${_rdb_base%/}" ]; do
+    _rdb_base="${_rdb_base%/}"
+  done
+  case "$_rdb_base" in
+    ''|*'@@'*)
+      die "RELEASE_BASE_URL is not configured (unrendered install.sh); download a release install.sh or set HERMES_P2P_RELEASE_BASE_URL"
+      ;;
+    *'{VERSION}'*)
+      _rdb_out=""
+      _rdb_rest="$_rdb_base"
+      while :; do
+        case "$_rdb_rest" in
+          *'{VERSION}'*)
+            _rdb_out="${_rdb_out}${_rdb_rest%%"$_rdb_tok"*}${_rdb_ver}"
+            _rdb_rest="${_rdb_rest#*"$_rdb_tok"}"
+            ;;
+          *)
+            _rdb_out="${_rdb_out}${_rdb_rest}"
+            break
+            ;;
+        esac
+      done
+      ;;
+    */releases/download)
+      _rdb_out="${_rdb_base}/v${_rdb_ver}"
+      ;;
+    *)
+      _rdb_out="${_rdb_base}/v${_rdb_ver}/downloads"
+      ;;
+  esac
+  while [ "$_rdb_out" != "${_rdb_out%/}" ]; do
+    _rdb_out="${_rdb_out%/}"
+  done
+  case "$_rdb_out" in
+    https://?*) ;;
+    *)
+      die "invalid RELEASE_BASE_URL (must be an https:// URL)"
+      ;;
+  esac
+  case "$_rdb_out" in
+    https:///*)
+      die "invalid RELEASE_BASE_URL (missing host)"
+      ;;
+  esac
+  case "$_rdb_out" in
+    *'?'*|*'#'*|*'{'*|*'}'*|*'['*|*']'*|*"'"*|*'"'*)
+      die "invalid RELEASE_BASE_URL (forbidden characters in URL)"
+      ;;
+  esac
+  if ! _RDB_URL="$_rdb_out" awk 'BEGIN { s = ENVIRON["_RDB_URL"]; if (length(s) == 0 || s ~ /[[:cntrl:][:space:]]/) exit 1 }'; then
+    die "invalid RELEASE_BASE_URL (whitespace or control characters in URL)"
+  fi
+  printf '%s' "$_rdb_out"
+}
+
 systemd_stage_and_activate_release() {
   dl_tmp="$(mktemp -d "${TMPDIR:-/tmp}/hermes-p2p-dl.XXXXXX")"
   trap 'rm -rf "$dl_tmp"' EXIT
@@ -3152,10 +3219,10 @@ systemd_stage_and_activate_release() {
     tb_file="${dl_tmp}/${tar_name}"
     tb_base="$tar_name"
     sums_file="${dl_tmp}/SHA256SUMS"
-    dl_base="${RELEASE_BASE_URL}/v${VERSION}/downloads"
+    dl_base="$(release_download_base "$VERSION")"
     log "Downloading ${tar_name} and SHA256SUMS from ${dl_base}/"
-    curl --proto '=https' --tlsv1.2 -fsSL "${dl_base}/${tar_name}" -o "$tb_file" || die "failed to download ${tar_name}"
-    curl --proto '=https' --tlsv1.2 -fsSL "${dl_base}/SHA256SUMS" -o "$sums_file" || die "failed to download SHA256SUMS"
+    curl --proto '=https' --tlsv1.2 -fsSLg -o "$tb_file" -- "${dl_base}/${tar_name}" || die "failed to download ${tar_name}"
+    curl --proto '=https' --tlsv1.2 -fsSLg -o "$sums_file" -- "${dl_base}/SHA256SUMS" || die "failed to download SHA256SUMS"
   fi
 
   [ -f "$tb_file" ] || die "tarball not found: ${tb_file}"

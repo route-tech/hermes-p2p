@@ -19,7 +19,7 @@ function testPath (prefixDir) {
   return `${prefixDir}:${process.env.PATH || '/usr/local/bin:/usr/bin:/bin'}`
 }
 
-function makeTestReleaseTarball (dir, version, arch, { smokeFail = false, evilSymlink = false } = {}) {
+function makeTestReleaseTarball (dir, version, arch, { smokeFail = false, evilSymlink = false, installSh = INSTALL_SH } = {}) {
   const stage = path.join(dir, `stage-${version}-${evilSymlink ? 'evil' : 'ok'}`)
   fs.mkdirSync(path.join(stage, 'src'), { recursive: true })
   fs.mkdirSync(path.join(stage, 'bin'), { recursive: true })
@@ -37,7 +37,7 @@ function makeTestReleaseTarball (dir, version, arch, { smokeFail = false, evilSy
   fs.copyFileSync(path.join(REPO, 'src', 'ticket-relay.mjs'), path.join(stage, 'src', 'ticket-relay.mjs'))
   fs.copyFileSync(path.join(REPO, 'bin', 'hermes-p2p'), path.join(stage, 'bin', 'hermes-p2p'))
   fs.chmodSync(path.join(stage, 'bin', 'hermes-p2p'), 0o755)
-  fs.copyFileSync(INSTALL_SH, path.join(stage, 'libexec', 'install.sh'))
+  fs.copyFileSync(installSh, path.join(stage, 'libexec', 'install.sh'))
   fs.chmodSync(path.join(stage, 'libexec', 'install.sh'), 0o755)
   fs.copyFileSync(UNIT_KH, path.join(stage, 'deploy', 'systemd', 'hermes-p2p@.service'))
   fs.copyFileSync(UNIT_TK, path.join(stage, 'deploy', 'systemd', 'hermes-p2p-ticketer@.service'))
@@ -274,7 +274,7 @@ const oIdx = args.indexOf('-o')
 const outFile = oIdx >= 0 ? args[oIdx + 1] : null
 const url = args.find(a => a.startsWith('http://') || a.startsWith('https://')) || args[args.length - 1]
 const base = url.split('/').pop()
-const src = st.curlMap[base]
+const src = st.curlMap[url] || st.curlMap[base]
 if (!src || !outFile) { console.error('curl stub 404: ' + url); process.exit(22) }
 fs.copyFileSync(src, outFile)
 process.exit(0)
@@ -1294,6 +1294,165 @@ test('VPS launcher bin/hermes-p2p subcommand scanner handles pre-subcommand QR f
     assert.match(rNoQr.stdout, /^hermes-p2p-v1:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{6}\n$/)
     assert.equal(rNoQr.stderr.includes('\u2588'), false)
     assert.equal(rNoQr.stderr.includes('##'), false)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('VPS download URL layouts: rendered GitHub & GitLab installers with and without HERMES_P2P_RELEASE_BASE_URL overrides', () => {
+  const tmp = mkTempDir('p2p-vps-dl-layout-')
+  try {
+    const releaseVars = path.join(REPO, 'scripts', 'release-vars.sh')
+    const ghRenderedDir = path.join(tmp, 'gh-rendered')
+    const glRenderedDir = path.join(tmp, 'gl-rendered')
+    const glPatRenderedDir = path.join(tmp, 'gl-pat-rendered')
+
+    // 1. Render install.sh for GitHub ({VERSION} pattern), GitLab bare base, and GitLab {VERSION}/downloads pattern
+    const rGhRender = spawnSync('sh', [
+      releaseVars,
+      '--release-base-url', 'https://github.com/route-tech/hermes-p2p/releases/download/v{VERSION}',
+      '--image', 'ghcr.io/route-tech/hermes-p2p@sha256:' + 'a'.repeat(64),
+      '--version', '1.0.0-rc.1',
+      '--cosign-oidc-issuer', 'https://token.actions.githubusercontent.com',
+      '--cosign-identity-regexp', '^https://github\\.com/route-tech/hermes-p2p/\\.github/workflows/release-image\\.yml@refs/tags/v.*$',
+      '--out-dir', ghRenderedDir
+    ], { encoding: 'utf8', env: cleanTestEnv() })
+    assert.equal(rGhRender.status, 0, rGhRender.stdout + rGhRender.stderr)
+    const ghInstallSh = path.join(ghRenderedDir, 'install.sh')
+
+    const rGlRender = spawnSync('sh', [
+      releaseVars,
+      '--release-base-url', 'https://git.example.invalid/org/hermes-p2p/-/releases',
+      '--image', 'registry.example.invalid/org/hermes-p2p@sha256:' + 'b'.repeat(64),
+      '--version', '1.0.0-rc.1',
+      '--out-dir', glRenderedDir
+    ], { encoding: 'utf8', env: cleanTestEnv() })
+    assert.equal(rGlRender.status, 0, rGlRender.stdout + rGlRender.stderr)
+    const glInstallSh = path.join(glRenderedDir, 'install.sh')
+
+    const rGlPatRender = spawnSync('sh', [
+      releaseVars,
+      '--release-base-url', 'https://git.example.invalid/org/hermes-p2p/-/releases/v{VERSION}/downloads',
+      '--image', 'registry.example.invalid/org/hermes-p2p@sha256:' + 'b'.repeat(64),
+      '--version', '1.0.0-rc.1',
+      '--out-dir', glPatRenderedDir
+    ], { encoding: 'utf8', env: cleanTestEnv() })
+    assert.equal(rGlPatRender.status, 0, rGlPatRender.stdout + rGlPatRender.stderr)
+    const glPatInstallSh = path.join(glPatRenderedDir, 'install.sh')
+
+    // Build tarballs bundling the GitHub-rendered libexec/install.sh so upgrade tests live GitHub URL resolution
+    const rel1 = makeTestReleaseTarball(tmp, '1.0.0-rc.1', 'amd64', { installSh: ghInstallSh })
+    const rel2 = makeTestReleaseTarball(tmp, '1.0.0-rc.2', 'amd64', { installSh: ghInstallSh })
+
+    const gwHome = path.join(tmp, 'heidi-home')
+    const hermesHome = path.join(gwHome, '.hermes')
+    fs.mkdirSync(hermesHome, { recursive: true, mode: 0o700 })
+
+    const ghBase1 = 'https://github.com/route-tech/hermes-p2p/releases/download/v1.0.0-rc.1'
+    const ghBase2 = 'https://github.com/route-tech/hermes-p2p/releases/download/v1.0.0-rc.2'
+    const mirrorGhBase1 = 'https://mirror.example.invalid/releases/download/v1.0.0-rc.1'
+    const glBase1 = 'https://git.example.invalid/org/hermes-p2p/-/releases/v1.0.0-rc.1/downloads'
+    const mirrorGlBase1 = 'https://mirror-gl.example.invalid/org/hermes-p2p/-/releases/v1.0.0-rc.1/downloads'
+
+    const vps = makeFakeVpsEnv(tmp, {
+      users: { heidi: { uid: 1008, home: gwHome } },
+      curlMap: {
+        [`${ghBase1}/${rel1.tarName}`]: rel1.tarPath,
+        [`${ghBase1}/SHA256SUMS`]: rel1.sumsPath,
+        [`${ghBase2}/${rel2.tarName}`]: rel2.tarPath,
+        [`${ghBase2}/SHA256SUMS`]: rel2.sumsPath,
+        [`${mirrorGhBase1}/${rel1.tarName}`]: rel1.tarPath,
+        [`${mirrorGhBase1}/SHA256SUMS`]: rel1.sumsPath,
+        [`${glBase1}/${rel1.tarName}`]: rel1.tarPath,
+        [`${glBase1}/SHA256SUMS`]: rel1.sumsPath,
+        [`${mirrorGlBase1}/${rel1.tarName}`]: rel1.tarPath,
+        [`${mirrorGlBase1}/SHA256SUMS`]: rel1.sumsPath
+      }
+    })
+
+    const env = cleanTestEnv({
+      PATH: testPath(vps.stubBin),
+      HERMES_P2P_TEST_EUID: '0',
+      HERMES_P2P_TEST_ARCH: 'x86_64',
+      HERMES_P2P_RUNUSER_BIN: vps.runuserPath,
+      HERMES_P2P_SKIP_ELF_CHECK: '1'
+    })
+
+    // 2. Fresh VPS install from rendered GitHub install.sh (no override) fetches /releases/download/v1.0.0-rc.1/<file> with -fsSLg and --
+    const rGhInst = spawnSync('sh', [
+      ghInstallSh, '--mode', 'systemd', '--instance', 'gh1',
+      '--gateway-user', 'heidi', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rGhInst.status, 0, rGhInst.stdout + rGhInst.stderr)
+    const callsGhInst = fs.readFileSync(vps.callLog, 'utf8')
+    assert.ok(callsGhInst.includes(`${ghBase1}/${rel1.tarName}`), 'GitHub install must fetch /releases/download/v<VER>/<tarball>')
+    assert.ok(callsGhInst.includes(`${ghBase1}/SHA256SUMS`), 'GitHub install must fetch /releases/download/v<VER>/SHA256SUMS')
+    assert.ok(callsGhInst.includes('"-fsSLg"') && callsGhInst.includes('"--"'), 'install.sh must pass -fsSLg and -- to curl')
+    assert.equal(callsGhInst.includes('/downloads/'), false, 'GitHub install must not insert GitLab /downloads/ segment')
+
+    // 3. Upgrade via installed launcher (WITHOUT --tarball) fetches /releases/download/v1.0.0-rc.2/<file>
+    fs.writeFileSync(vps.callLog, '')
+    const installedBin = path.join(vps.fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
+    const rGhUpg = spawnSync(installedBin, [
+      '--instance', 'gh1', 'upgrade', '--version', '1.0.0-rc.2', '--root', vps.fakeRoot
+    ], { encoding: 'utf8', env })
+    assert.equal(rGhUpg.status, 0, rGhUpg.stdout + rGhUpg.stderr)
+    const callsGhUpg = fs.readFileSync(vps.callLog, 'utf8')
+    assert.ok(callsGhUpg.includes(`${ghBase2}/${rel2.tarName}`), 'GitHub upgrade must substitute new VERSION into URL pattern')
+    assert.ok(callsGhUpg.includes(`${ghBase2}/SHA256SUMS`), 'GitHub upgrade must fetch new VERSION SHA256SUMS')
+    assert.ok(fs.readlinkSync(path.join(vps.fakeRoot, 'opt', 'hermes-p2p', 'current')).endsWith('/releases/1.0.0-rc.2'))
+
+    // 4. Rendered GitHub install.sh WITH HERMES_P2P_RELEASE_BASE_URL override (catches the POSIX } truncation bug!)
+    fs.writeFileSync(vps.callLog, '')
+    const rGhOverride = spawnSync('sh', [
+      ghInstallSh, '--mode', 'systemd', '--instance', 'gh2', '--prefix', '/srv/gh-override',
+      '--gateway-user', 'heidi', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--root', vps.fakeRoot, '--yes'
+    ], {
+      encoding: 'utf8',
+      env: { ...env, HERMES_P2P_RELEASE_BASE_URL: 'https://mirror.example.invalid/releases/download' }
+    })
+    assert.equal(rGhOverride.status, 0, rGhOverride.stdout + rGhOverride.stderr)
+    const callsGhOverride = fs.readFileSync(vps.callLog, 'utf8')
+    assert.ok(callsGhOverride.includes(`${mirrorGhBase1}/${rel1.tarName}`), 'rendered GitHub install.sh with override must resolve cleanly without trailing }')
+    assert.equal(callsGhOverride.includes('/downloads/'), false)
+
+    // 5. Rendered GitLab install.sh WITHOUT override preserves /v<VER>/downloads/<file> layout
+    fs.writeFileSync(vps.callLog, '')
+    const rGlInst = spawnSync('sh', [
+      glInstallSh, '--mode', 'systemd', '--instance', 'gl1', '--prefix', '/srv/gl-inst',
+      '--gateway-user', 'heidi', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rGlInst.status, 0, rGlInst.stdout + rGlInst.stderr)
+    const callsGlInst = fs.readFileSync(vps.callLog, 'utf8')
+    assert.ok(callsGlInst.includes(`${glBase1}/${rel1.tarName}`), 'rendered GitLab install.sh must fetch /v<VER>/downloads/<tarball>')
+    assert.ok(callsGlInst.includes(`${glBase1}/SHA256SUMS`), 'rendered GitLab install.sh must fetch /v<VER>/downloads/SHA256SUMS')
+
+    // 6. Rendered GitLab {VERSION}/downloads install.sh WITHOUT override and WITH override
+    fs.writeFileSync(vps.callLog, '')
+    const rGlPatInst = spawnSync('sh', [
+      glPatInstallSh, '--mode', 'systemd', '--instance', 'gl2', '--prefix', '/srv/gl-pat',
+      '--gateway-user', 'heidi', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--root', vps.fakeRoot, '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rGlPatInst.status, 0, rGlPatInst.stdout + rGlPatInst.stderr)
+    const callsGlPatInst = fs.readFileSync(vps.callLog, 'utf8')
+    assert.ok(callsGlPatInst.includes(`${glBase1}/${rel1.tarName}`), 'rendered GitLab {VERSION}/downloads install.sh must preserve /downloads suffix')
+
+    fs.writeFileSync(vps.callLog, '')
+    const rGlOverride = spawnSync('sh', [
+      glInstallSh, '--mode', 'systemd', '--instance', 'gl3', '--prefix', '/srv/gl-override',
+      '--gateway-user', 'heidi', '--hermes-home', hermesHome, '--hermes-bin', vps.fakeHermes,
+      '--root', vps.fakeRoot, '--yes'
+    ], {
+      encoding: 'utf8',
+      env: { ...env, HERMES_P2P_RELEASE_BASE_URL: 'https://mirror-gl.example.invalid/org/hermes-p2p/-/releases' }
+    })
+    assert.equal(rGlOverride.status, 0, rGlOverride.stdout + rGlOverride.stderr)
+    const callsGlOverride = fs.readFileSync(vps.callLog, 'utf8')
+    assert.ok(callsGlOverride.includes(`${mirrorGlBase1}/${rel1.tarName}`), 'rendered GitLab install.sh with override must use overridden GitLab base')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

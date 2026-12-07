@@ -1,12 +1,13 @@
 #!/bin/sh
 # Single-source release placeholder substitution & guard (D18).
 #
-# Checked-in files intentionally carry literal @@RELEASE_BASE_URL@@, @@IMAGE@@,
-# @@VERSION@@, @@COSIGN_OIDC_ISSUER@@, and @@COSIGN_IDENTITY_REGEXP@@
-# placeholders so no repository URL, release version, or container registry
-# path is hard-coded in source. Tag pipelines invoke this script to render
-# release artifacts into an output directory and FAIL if any placeholder
-# survives anywhere in dist/.
+# Checked-in release templates (install.sh, deploy/docker/compose.p2p.yml)
+# intentionally carry literal @@RELEASE_BASE_URL@@, @@IMAGE@@, and @@VERSION@@
+# placeholders (plus optional @@COSIGN_OIDC_ISSUER@@ / @@COSIGN_IDENTITY_REGEXP@@
+# support) so no repository URL, release version, or container registry path is
+# hard-coded in rendered installers/compose files. Tag pipelines invoke this
+# script to render release artifacts into an output directory and FAIL if any
+# placeholder survives anywhere in dist/.
 #
 # Usage:
 #   scripts/release-vars.sh --release-base-url URL --image REF --version VER \
@@ -79,57 +80,116 @@ if [ -z "$RELEASE_BASE_URL" ] || [ -z "$IMAGE" ] || [ -z "$VERSION" ] || [ -z "$
   usage
 fi
 
-# Strip any trailing slash from RELEASE_BASE_URL so URL assembly is canonical
-RELEASE_BASE_URL="${RELEASE_BASE_URL%/}"
+# Strip trailing slashes from RELEASE_BASE_URL so URL assembly is canonical
+while [ "$RELEASE_BASE_URL" != "${RELEASE_BASE_URL%/}" ]; do
+  RELEASE_BASE_URL="${RELEASE_BASE_URL%/}"
+done
 
 # Derive default Cosign keyless verification values from RELEASE_BASE_URL when omitted
 if [ -z "$COSIGN_OIDC_ISSUER" ]; then
-  COSIGN_OIDC_ISSUER="$(printf '%s' "$RELEASE_BASE_URL" | awk '{
-    if (match($0, /^https?:\/\/[^\/]+/)) {
-      print substr($0, RSTART, RLENGTH)
-    }
-  }')"
+  case "$RELEASE_BASE_URL" in
+    https://github.com/*)
+      COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
+      ;;
+    *)
+      COSIGN_OIDC_ISSUER="$(printf '%s' "$RELEASE_BASE_URL" | awk '{
+        if (match($0, /^https?:\/\/[^\/]+/)) {
+          print substr($0, RSTART, RLENGTH)
+        }
+      }')"
+      ;;
+  esac
 fi
 if [ -z "$COSIGN_IDENTITY_REGEXP" ]; then
-  proj_url="${RELEASE_BASE_URL%/-/releases}"
-  COSIGN_IDENTITY_REGEXP="$(printf '%s' "$proj_url" | awk '{
-    s = $0
-    out = ""
-    for (i = 1; i <= length(s); i++) {
-      c = substr(s, i, 1)
-      if (index(".^$*+?()[]{}|\\", c) > 0) out = out "\\" c
-      else out = out c
-    }
-    printf "^%s//\\.gitlab-ci\\.yml@refs/tags/v.*$", out
-  }')"
+  case "$RELEASE_BASE_URL" in
+    https://github.com/*/releases/download*)
+      proj_url="${RELEASE_BASE_URL%%/releases/download*}"
+      COSIGN_IDENTITY_REGEXP="$(printf '%s' "$proj_url" | awk '{
+        s = $0
+        out = ""
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (index(".^$*+?()[]{}|\\", c) > 0) out = out "\\" c
+          else out = out c
+        }
+        printf "^%s/\\.github/workflows/release-image\\.yml@refs/tags/v.*$", out
+      }')"
+      ;;
+    *)
+      proj_url="${RELEASE_BASE_URL%%/-/releases*}"
+      COSIGN_IDENTITY_REGEXP="$(printf '%s' "$proj_url" | awk '{
+        s = $0
+        out = ""
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (index(".^$*+?()[]{}|\\", c) > 0) out = out "\\" c
+          else out = out c
+        }
+        printf "^%s//\\.gitlab-ci\\.yml@refs/tags/v.*$", out
+      }')"
+      ;;
+  esac
 fi
-
-NL='
-'
-CR="$(printf '\r')"
 
 reject_placeholder_value() {
   label="$1"
   val="$2"
-  case "$val" in
-    *@@*)
-      printf 'release-vars: ERROR — %s must not contain @@\n' "$label" >&2
-      exit 2
-      ;;
-  esac
-  case "$val" in
-    *"$NL"*|*"$CR"*)
-      printf 'release-vars: ERROR — %s must not contain CR or LF\n' "$label" >&2
-      exit 2
-      ;;
-  esac
+  mode="${3:-strict}"
+  rc=0
+  RV_CHECK_VAL="$val" RV_CHECK_MODE="$mode" awk '
+    BEGIN {
+      s = ENVIRON["RV_CHECK_VAL"]
+      m = ENVIRON["RV_CHECK_MODE"]
+      if (length(s) == 0) exit 10
+      if (index(s, "@@") > 0) exit 11
+      if (s ~ /[[:cntrl:][:space:]]/) exit 12
+      # Always forbid quotes, backtick, semicolon, and redirections so substituted
+      # values can never break out of shell/YAML quoting.
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (index("\047\"`;<>", c) > 0) exit 13
+      }
+      if (m == "regex") {
+        if (index(s, "$(") > 0 || index(s, "${") > 0) exit 14
+        exit 0
+      }
+      # Non-regex values must also forbid shell metacharacters, globbing, and query/fragment chars.
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (index("$\\|&()*?#[]", c) > 0) exit 14
+      }
+      if (m == "url-pattern") {
+        if (s !~ /^https:\/\/[^\/]/) exit 15
+        stripped = s
+        while ((pos = index(stripped, "{VERSION}")) > 0) {
+          stripped = substr(stripped, 1, pos - 1) substr(stripped, pos + 9)
+        }
+        if (index(stripped, "{") > 0 || index(stripped, "}") > 0) exit 16
+      } else {
+        if (index(s, "{") > 0 || index(s, "}") > 0) exit 16
+      }
+      exit 0
+    }
+  ' || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    case "$rc" in
+      10) printf 'release-vars: ERROR — %s must not be empty\n' "$label" >&2 ;;
+      11) printf 'release-vars: ERROR — %s must not contain @@\n' "$label" >&2 ;;
+      12) printf 'release-vars: ERROR — %s must not contain whitespace or control characters\n' "$label" >&2 ;;
+      13|14) printf 'release-vars: ERROR — %s must not contain quote or shell metacharacters\n' "$label" >&2 ;;
+      15) printf 'release-vars: ERROR — %s must be an https:// URL\n' "$label" >&2 ;;
+      16) printf 'release-vars: ERROR — %s contains forbidden braces\n' "$label" >&2 ;;
+      *) printf 'release-vars: ERROR — %s validation failed\n' "$label" >&2 ;;
+    esac
+    exit 2
+  fi
 }
 
-reject_placeholder_value "--release-base-url" "$RELEASE_BASE_URL"
-reject_placeholder_value "--image" "$IMAGE"
-reject_placeholder_value "--version" "$VERSION"
-reject_placeholder_value "--cosign-oidc-issuer" "$COSIGN_OIDC_ISSUER"
-reject_placeholder_value "--cosign-identity-regexp" "$COSIGN_IDENTITY_REGEXP"
+reject_placeholder_value "--release-base-url" "$RELEASE_BASE_URL" "url-pattern"
+reject_placeholder_value "--image" "$IMAGE" "strict"
+reject_placeholder_value "--version" "$VERSION" "strict"
+reject_placeholder_value "--cosign-oidc-issuer" "$COSIGN_OIDC_ISSUER" "strict"
+reject_placeholder_value "--cosign-identity-regexp" "$COSIGN_IDENTITY_REGEXP" "regex"
 
 SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname "$0")" && pwd)"
 REPO_DIR="$(CDPATH='' cd -P -- "${SCRIPT_DIR}/.." && pwd)"
@@ -182,11 +242,6 @@ render_file() {
 
 render_file "install.sh"
 render_file "deploy/docker/compose.p2p.yml"
-render_file "README.md"
-for doc in "${REPO_DIR}"/docs/*.md; do
-  [ -f "$doc" ] || continue
-  render_file "docs/$(basename "$doc")"
-done
 
 check_dir "$OUT_DIR"
 printf 'release-vars: rendered and verified artifacts in %s\n' "$OUT_DIR"
