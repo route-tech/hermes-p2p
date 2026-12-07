@@ -24,6 +24,7 @@ import {
   inspectSeed,
   isPathInsideDir,
   isRootUidAccount,
+  normalizeStatusNat,
   openRegularReadSafe,
   parseBootstrapList,
   parseIsoTs,
@@ -41,6 +42,7 @@ const RANK = { SKIP: 0, OK: 1, INFO: 2, WARN: 3, FAIL: 4 }
 const UDP_CAVEAT_HINT =
   'outbound UDP blocked? Bootstrap reachability is necessary but not sufficient — ' +
   'HyperDHT holepunch/relay traffic needs outbound UDP to arbitrary ports (run: hermes-p2p probe)'
+const RANDOM_NAT_HINT = 'server behind a randomizing NAT: mobile clients may fail to connect'
 
 function makeAgg () {
   const parts = []
@@ -758,10 +760,17 @@ function checkDht ({ bootList, wantSha, stState, stDoc, fresh, noNet, probeFn })
   const pTot = probe ? (probe.total || bootList.length) : null
   const probeLabel = probe ? `active probe: ${pOk}/${pTot} answered` : 'active probe skipped (--no-net)'
 
+  const nat = normalizeStatusNat(stDoc)
+  const natSummaryTxt = nat.nat_type !== null
+    ? `, nat=${nat.nat_type}${nat.firewalled !== null ? ` (firewalled=${nat.firewalled})` : ''}`
+    : ''
+
   const details = {
     status_fresh: statusUsable,
     sidecar_dht: stDoc?.dht ?? null,
     announced: stDoc?.announced ?? null,
+    firewalled: nat.firewalled,
+    nat_type: nat.nat_type,
     sidecar_reachable: statusUsable ? sOk : null,
     sidecar_total: statusUsable ? sTot : null,
     avg_rtt_ms: avgRtt,
@@ -784,14 +793,25 @@ function checkDht ({ bootList, wantSha, stState, stDoc, fresh, noNet, probeFn })
     }
     const rttTxt = avgRtt !== null ? `, avg ${avgRtt}ms` : ''
     if (stDoc.dht === 'ok' && stDoc.announced === true) {
-      return { id: 'p2p.dht', group: 'key-holder', status: 'OK', summary: `${sOk}/${sTot} bootstrap nodes answered${rttTxt} (announced=true; ${probeLabel})`, hint: '', details }
+      if (nat.nat_type === 'random') {
+        return {
+          id: 'p2p.dht',
+          group: 'key-holder',
+          status: 'WARN',
+          summary: `${sOk}/${sTot} bootstrap nodes answered${rttTxt} (announced=true${natSummaryTxt}; ${probeLabel})`,
+          hint: RANDOM_NAT_HINT,
+          details
+        }
+      }
+      return { id: 'p2p.dht', group: 'key-holder', status: 'OK', summary: `${sOk}/${sTot} bootstrap nodes answered${rttTxt} (announced=true${natSummaryTxt}; ${probeLabel})`, hint: '', details }
     }
+    const notAnnHint = nat.nat_type === 'random' ? `${UDP_CAVEAT_HINT}; ${RANDOM_NAT_HINT}` : UDP_CAVEAT_HINT
     return {
       id: 'p2p.dht',
       group: 'key-holder',
       status: 'WARN',
-      summary: `sidecar DHT not announced (dht=${stDoc.dht}, announced=${stDoc.announced}; ${sOk}/${sTot} answered${rttTxt}; ${probeLabel})`,
-      hint: UDP_CAVEAT_HINT,
+      summary: `sidecar DHT not announced (dht=${stDoc.dht}, announced=${stDoc.announced}${natSummaryTxt}; ${sOk}/${sTot} answered${rttTxt}; ${probeLabel})`,
+      hint: notAnnHint,
       details
     }
   }

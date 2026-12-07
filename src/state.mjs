@@ -2125,6 +2125,47 @@ export function readStatusJson (stateDir, { expectedUid = currentUid() } = {}) {
   return { state: 'ok', doc }
 }
 
+export const VALID_NAT_TYPES = Object.freeze(new Set(['open', 'consistent', 'random', 'unknown']))
+
+// Derive a non-sensitive NAT view ({ firewalled, nat_type }) from a HyperDHT / dht-rpc node.
+// Never exposes external IPs, ports, keys, or secrets.
+export function classifyDhtNat (dht) {
+  if (!dht || typeof dht !== 'object') {
+    return { firewalled: true, nat_type: 'unknown' }
+  }
+  const firewalled = dht.firewalled !== false
+  const host = typeof dht.host === 'string' && dht.host.length > 0 ? dht.host : null
+  const port = typeof dht.port === 'number' && Number.isInteger(dht.port) && dht.port >= 0 ? dht.port : 0
+  const randomized = dht.randomized === true || (host !== null && port === 0)
+
+  if (randomized) {
+    return { firewalled, nat_type: 'random' }
+  }
+  if (!firewalled) {
+    return { firewalled: false, nat_type: 'open' }
+  }
+  // A single NatSampler observation trivially reports host+port without proving port consistency.
+  const samplerSize = (dht._nat && typeof dht._nat.size === 'number') ? dht._nat.size : null
+  if (samplerSize !== null && samplerSize < 2) {
+    return { firewalled: true, nat_type: 'unknown' }
+  }
+  if (host !== null && port > 0) {
+    return { firewalled: true, nat_type: 'consistent' }
+  }
+  return { firewalled: true, nat_type: 'unknown' }
+}
+
+export function normalizeStatusNat (stDoc) {
+  if (!stDoc || typeof stDoc !== 'object') {
+    return { firewalled: null, nat_type: null }
+  }
+  const firewalled = typeof stDoc.firewalled === 'boolean' ? stDoc.firewalled : null
+  const natType = typeof stDoc.nat_type === 'string' && VALID_NAT_TYPES.has(stDoc.nat_type)
+    ? stDoc.nat_type
+    : null
+  return { firewalled, nat_type: natType }
+}
+
 // ---------- Allowlist / revoked mutations (under .allow.lock) ----------
 
 export function bumpAllowRev (lines) {

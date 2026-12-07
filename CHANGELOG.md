@@ -4,6 +4,12 @@ All notable changes to `hermes-p2p` will be documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Added
+- Exposed the node's NAT view (`firewalled` boolean and `nat_type`: `open`, `consistent`, `random`, or `unknown`) in `status.json`, `hermes-p2p status` (JSON under `sidecar` and human `nat:` line), and `hermes-p2p doctor` (`p2p.dht` details and `WARN` hint `"server behind a randomizing NAT: mobile clients may fail to connect"` when `nat_type` is `random`), documented in `docs/state-v1.md`.
+
+### Changed
+- Enabled HyperDHT `reusableSocket: true` on the main relay server (`src/server.mjs`) so clients opting into `reusableSocket` can reuse an already-punched UDX route across subsequent streams without re-triggering the per-DHT random-punch throttle (while keeping per-connection Noise handshakes, firewall allowlist checks, and stream limits intact; non-opting-in clients and single-use open-firewall invite listeners keep `reusableSocket: false`).
+- Added a pre-holepunch `accept` check on the main relay server (`src/server.mjs`) to fail fast with `PEER_BUSY` (`ERROR.TRY_LATER`) when a paired peer has already reached `MAX_STREAMS_PER_PEER` active authenticated streams, preventing saturated clients from consuming holepunch slots.
 
 ## [1.0.0-rc.3] - 2026-12-07
 ### Added

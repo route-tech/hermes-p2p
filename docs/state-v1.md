@@ -56,6 +56,8 @@ Written atomically by `src/server.mjs` (freshness threshold: `180` seconds):
   "nodes": [{ "node": "...", "host": "...", "port": 49737, "ok": true, "rtt_ms": 18 }],
   "dht": "starting | ok | degraded",
   "announced": true,
+  "firewalled": false,
+  "nat_type": "open | consistent | random | unknown",
   "tickets": "starting | ok | error | unsupported",
   "api_port": 9119,
   "paired": 1,
@@ -70,6 +72,8 @@ Written atomically by `src/server.mjs` (freshness threshold: `180` seconds):
 ```
 
 Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the sidecar is **failing closed** and denying all peers.
+
+`firewalled` (boolean) and `nat_type` (`"open"` | `"consistent"` | `"random"` | `"unknown"`) are additive schema v1 fields derived from the HyperDHT node's firewall state and NAT sampler (`dht.firewalled`, `dht.host`, `dht.port`, `dht.randomized`), without exposing external IP addresses, ports, keys, or secrets. Older sidecars omit them; `hermes-p2p status` surfaces them under `sidecar` (`--json`) and `nat:` (human output), and `hermes-p2p doctor` emits a `WARN` hint on `p2p.dht` when `nat_type` is `"random"`.
 
 ---
 

@@ -25,6 +25,7 @@ import {
   discoverForbiddenHomes,
   inspectSeed,
   maybeReexecAsKeyHolder,
+  normalizeStatusNat,
   openRegularReadSafe,
   pairDevice,
   parseBootstrapList,
@@ -1315,8 +1316,14 @@ export async function main (argv = process.argv.slice(2), io = {}) {
         const staleTxt = fresh ? '' : ' [STALE]'
         const nodes = Array.isArray(stDoc.nodes) ? stDoc.nodes : []
         const okNodes = nodes.filter(n => n && typeof n === 'object' && n.ok).length
+        const nat = normalizeStatusNat(stDoc)
         console.log(`status_ts:    ${stDoc.ts || '?'} (${ageTxt}${staleTxt})`)
         console.log(`dht:          ${stDoc.dht || '?'} (announced=${stDoc.announced}, bootstrap ${okNodes}/${nodes.length})`)
+        if (nat.nat_type !== null || nat.firewalled !== null) {
+          const natTxt = nat.nat_type || 'unknown'
+          const fwTxt = nat.firewalled !== null ? ` (firewalled=${nat.firewalled})` : ''
+          console.log(`nat:          ${natTxt}${fwTxt}`)
+        }
         console.log(`tickets:      ${stDoc.tickets || '?'} (api_port=${stDoc.api_port})`)
         console.log(`connections:  ${stDoc.connections ?? 0}`)
         if (wantCfgSha && stDoc.config_sha !== wantCfgSha) {

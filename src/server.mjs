@@ -37,6 +37,7 @@ import {
   stripHashComment,
   verifyInviteVectors
 } from './invite.mjs'
+import { classifyDhtNat } from './state.mjs'
 
 const STATUS_VERSION = 1
 const DEFAULT_BOOTSTRAP = [
@@ -814,7 +815,14 @@ function snapshotPendingInvites () {
   return items.map(({ _createdAt, ...rest }) => rest)
 }
 
+let dhtInstance = null
+let lastReportedFirewalled = true
+let lastReportedNatType = 'unknown'
+
 function writeStatus () {
+  const nat = classifyDhtNat(dhtInstance)
+  lastReportedFirewalled = nat.firewalled
+  lastReportedNatType = nat.nat_type
   const payload = {
     version: STATUS_VERSION,
     ts: new Date().toISOString(),
@@ -825,6 +833,8 @@ function writeStatus () {
     nodes: status.nodes,
     dht: status.dht,
     announced: status.announced,
+    firewalled: nat.firewalled,
+    nat_type: nat.nat_type,
     tickets: status.tickets,
     api_port: status.apiPort,
     paired: effectiveAuth.ok ? effectiveAuth.keys.size : 0,
@@ -2754,14 +2764,24 @@ async function pingBootstrapEntry (dht, entry, timeoutMs) {
 const dhtOpts = { bootstrap: bootstrapList }
 if (dhtBindHost) dhtOpts.host = dhtBindHost
 const dht = new DHT(dhtOpts)
+dhtInstance = dht
 
 function createDhtServer () {
   return dht.createServer({
+    reusableSocket: true,
     firewall (remotePublicKey) {
       const peerHex = b4a.toString(remotePublicKey, 'hex').toLowerCase()
       const ok = isPeerAllowed(peerHex)
       if (!ok) logRejectedPeer(peerHex)
       return !ok // true = reject
+    },
+    accept (remotePublicKey) {
+      const peerHex = b4a.toString(remotePublicKey, 'hex').toLowerCase()
+      const existing = activePeers.get(peerHex)
+      if (existing && existing.size >= MAX_STREAMS_PER_PEER) {
+        return false // reply TRY_LATER / PEER_BUSY before holepunching
+      }
+      return true
     }
   }, stream => {
     const peerHex = b4a.toString(stream.remotePublicKey, 'hex').toLowerCase()
@@ -2952,6 +2972,14 @@ let lastDegradedLogAt = 0
 let lastDhtFirewalled = Boolean(dht.firewalled)
 let openRefreshNeeded = false
 
+function syncStatusNatIfChanged () {
+  if (shuttingDown) return
+  const nat = classifyDhtNat(dht)
+  if (nat.firewalled !== lastReportedFirewalled || nat.nat_type !== lastReportedNatType) {
+    writeStatus()
+  }
+}
+
 // If quickFirewall transitions the node from firewalled -> open after an initial listen
 // announced from the ephemeral clientSocket, schedule an announcer refresh so relays
 // re-bind to the open serverSocket promptly instead of waiting for the 5-minute cycle.
@@ -2959,7 +2987,9 @@ dht.on('nat-update', () => {
   const nowFirewalled = Boolean(dht.firewalled)
   const becameOpen = lastDhtFirewalled && !nowFirewalled
   lastDhtFirewalled = nowFirewalled
-  if (!becameOpen || shuttingDown) return
+  if (shuttingDown) return
+  syncStatusNatIfChanged()
+  if (!becameOpen) return
   if (listenCompleted) {
     try { server.refresh() } catch {}
   } else if (listenInFlight) {
@@ -2970,6 +3000,10 @@ dht.on('nat-update', () => {
       try { entry.server.refresh() } catch {}
     }
   }
+})
+dht.on('ready', syncStatusNatIfChanged)
+dht.on('add-node', () => {
+  if (lastReportedNatType === 'unknown') syncStatusNatIfChanged()
 })
 
 function serverHasRelays () {
@@ -3540,6 +3574,9 @@ function handleInviteStream (entry, stream) {
 
 function createInviteDhtServer (entry) {
   return dht.createServer({
+    // Invite listeners are single-use with an open firewall; never retain
+    // reusable socket routes or linger timers for unauthenticated peers.
+    reusableSocket: false,
     firewall (remotePublicKey) {
       if (!remotePublicKey || remotePublicKey.length !== 32) return true
       if (entry.revoked || entry.closing || entry.closed) return true
