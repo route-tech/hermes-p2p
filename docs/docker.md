@@ -66,7 +66,7 @@ docker compose -p hermes-p2p-default -f compose.p2p.yml run --rm --no-deps herme
 docker run --rm --network none \
   --user "${HERMES_P2P_UID}:${HERMES_P2P_GID}" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  -v "hermes-p2p-default-state:/p2p-state:rw" \
+  --mount "type=volume,source=hermes-p2p-default-state,target=/p2p-state,volume-nocopy" \
   --entrypoint /usr/local/bin/node \
   @@IMAGE@@ /opt/hermes-p2p/src/cli.mjs --state /p2p-state key
 docker compose -p hermes-p2p-default -f compose.p2p.yml up -d

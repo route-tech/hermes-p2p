@@ -14,10 +14,11 @@ FROM ${NODE_IMAGE} AS runtime
 ARG APP_VERSION=1.0.0-rc.2
 
 # Verify /usr/bin/flock (util-linux) and Node LICENSE exist, preserve Node's LICENSE,
-# and strip npm/corepack from the runtime image (D4, D13).
+# strip npm/corepack from the runtime image (D4, D13), and pre-create mount points with
+# default non-root ownership/modes matching USER 10000:10000.
 RUN test -x /usr/bin/flock \
  && test -f /usr/local/LICENSE \
- && mkdir -p /opt/hermes-p2p/licenses /usr/local/share/hermes-p2p /p2p-state /run/hermes-p2p \
+ && mkdir -p /opt/hermes-p2p/licenses /usr/local/share/hermes-p2p /p2p-state /run/hermes-p2p /relay \
  && cp /usr/local/LICENSE /opt/hermes-p2p/licenses/NODEJS-LICENSE \
  && chmod 0644 /opt/hermes-p2p/licenses/NODEJS-LICENSE \
  && rm -rf \
@@ -27,7 +28,9 @@ RUN test -x /usr/bin/flock \
       /usr/local/bin/npx \
       /usr/local/bin/corepack \
  && printf '%s\n' "${APP_VERSION}" > /usr/local/share/hermes-p2p/version \
- && chmod 0755 /opt/hermes-p2p /opt/hermes-p2p/licenses /usr/local/share/hermes-p2p \
+ && chmod 0755 /opt/hermes-p2p /opt/hermes-p2p/licenses /usr/local/share/hermes-p2p /relay \
+ && chown 10000:10000 /p2p-state /run/hermes-p2p \
+ && chmod 0700 /p2p-state /run/hermes-p2p \
  && chmod 0644 /usr/local/share/hermes-p2p/version
 
 WORKDIR /opt/hermes-p2p

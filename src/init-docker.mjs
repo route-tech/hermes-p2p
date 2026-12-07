@@ -155,6 +155,10 @@ export function runDockerInit ({
     chmodFn(stateDir, 0o700)
     stateChowned = true
   } else if (stateSt.uid === targetUid) {
+    if (stateEntries.length === 0 && euid === 0 && stateSt.gid !== targetGid) {
+      chownFn(stateDir, targetUid, targetGid)
+      stateChowned = true
+    }
     if ((stateSt.mode & 0o777) !== 0o700) {
       chmodFn(stateDir, 0o700)
     }
@@ -227,8 +231,8 @@ if (isEntrypoint) {
   try {
     const res = runDockerInit()
     console.log(
-      `hermes-p2p init ok: uid=${res.uid}:${res.gid} relay=${res.relayVersion} ` +
-      `sha256=${res.relaySha256.slice(0, 12)} changed=${res.relayChanged}`
+      `hermes-p2p init ok: uid=${res.uid}:${res.gid} state_chowned=${res.stateChowned} ` +
+      `relay=${res.relayVersion} sha256=${res.relaySha256.slice(0, 12)} changed=${res.relayChanged}`
     )
     process.exit(0)
   } catch (e) {

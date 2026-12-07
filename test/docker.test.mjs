@@ -13,8 +13,116 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const INSTALL_SH = path.join(REPO, 'install.sh')
 const STATIC_COMPOSE = path.join(REPO, 'deploy', 'docker', 'compose.p2p.yml')
+const DOCKERFILE = path.join(REPO, 'Dockerfile')
 const RELAY_SRC = path.join(REPO, 'src', 'ticket-relay.mjs')
 const CLI_MJS = path.join(REPO, 'src', 'cli.mjs')
+
+function findPythonWithYaml () {
+  const explicit = process.env.HERMES_P2P_PYTHON_YAML
+  if (explicit) {
+    const r = spawnSync(explicit, ['-c', 'import yaml'], { encoding: 'utf8' })
+    if (!r.error && r.status === 0) return explicit
+    throw new Error(`HERMES_P2P_PYTHON_YAML=${explicit} cannot import yaml (status=${r.status ?? r.error?.code})`)
+  }
+  for (const cand of ['python3', '/usr/bin/python3']) {
+    const r = spawnSync(cand, ['-c', 'import yaml'], { encoding: 'utf8' })
+    if (!r.error && r.status === 0) return cand
+  }
+  return null
+}
+
+function parseComposeServiceVolumes (svcBlock) {
+  const lines = svcBlock.split('\n')
+  const mounts = []
+  let inVolumes = false
+  let current = null
+  let inVolOpts = false
+  for (const rawLine of lines) {
+    if (!inVolumes) {
+      if (/^    volumes:\s*$/.test(rawLine)) inVolumes = true
+      continue
+    }
+    if (/^    [A-Za-z0-9_-]+:/.test(rawLine)) break
+    if (/^\s*(#.*)?$/.test(rawLine)) continue
+    const itemMatch = /^      -\s+(.*)$/.exec(rawLine)
+    if (itemMatch) {
+      if (current) mounts.push(current)
+      inVolOpts = false
+      const rest = itemMatch[1].trim()
+      const kv = /^([a-z_]+):\s*(.*)$/.exec(rest)
+      if (kv && (kv[1] === 'type' || kv[1] === 'source' || kv[1] === 'target')) {
+        current = { long: true, readOnly: false, nocopy: false }
+        current[kv[1]] = kv[2].replace(/^"|"$/g, '')
+      } else {
+        const cleaned = rest.replace(/^"|"$/g, '')
+        const parts = cleaned.split(':')
+        const opts = (parts[2] || '').split(',').filter(Boolean)
+        current = {
+          long: false,
+          type: parts[0].startsWith('/') ? 'bind' : 'volume',
+          source: parts[0],
+          target: parts[1] || '',
+          readOnly: opts.includes('ro'),
+          nocopy: opts.includes('nocopy')
+        }
+      }
+      continue
+    }
+    if (current && current.long) {
+      if (/^        volume:\s*$/.test(rawLine)) {
+        inVolOpts = true
+        continue
+      }
+      if (inVolOpts) {
+        const optKv = /^          ([a-z_]+):\s*(.*)$/.exec(rawLine)
+        if (optKv) {
+          if (optKv[1] === 'nocopy') current.nocopy = optKv[2].trim() === 'true'
+          continue
+        }
+        inVolOpts = false
+      }
+      const fieldKv = /^        ([a-z_]+):\s*(.*)$/.exec(rawLine)
+      if (fieldKv) {
+        const val = fieldKv[2].trim().replace(/^"|"$/g, '')
+        if (fieldKv[1] === 'read_only') current.readOnly = val === 'true'
+        else current[fieldKv[1]] = val
+      }
+    }
+  }
+  if (current) mounts.push(current)
+  return mounts
+}
+
+function parseComposeTopVolumes (composeText, projectName = 'default') {
+  const volumesIdx = composeText.indexOf('\nvolumes:')
+  if (volumesIdx < 0) return {}
+  const lines = composeText.slice(volumesIdx + '\nvolumes:'.length).split('\n')
+  const out = {}
+  let cur = null
+  for (const rawLine of lines) {
+    if (/^[A-Za-z0-9_-]+:/.test(rawLine)) break
+    if (/^\s*(#.*)?$/.test(rawLine)) continue
+    const keyM = /^  ([A-Za-z0-9_-]+):\s*$/.exec(rawLine)
+    if (keyM) {
+      cur = keyM[1]
+      out[cur] = { name: `${projectName}_${cur}`, explicitName: false, external: false }
+      continue
+    }
+    if (cur) {
+      const propM = /^    ([a-z_]+):\s*(.*)$/.exec(rawLine)
+      if (propM) {
+        const val = propM[2].trim().replace(/^"|"$/g, '')
+        if (propM[1] === 'name') {
+          out[cur].name = val
+          out[cur].explicitName = true
+        } else if (propM[1] === 'external') {
+          out[cur].external = val === 'true'
+        }
+      }
+    }
+  }
+  return out
+}
 
 // Static isolation audit of a generated or static docker-compose.yml (D7, D8, D9).
 function auditDockerCompose (composeText, { expectedHermesHome = null, expectHostNet = false, expectContainerId = null } = {}) {
@@ -38,12 +146,20 @@ function auditDockerCompose (composeText, { expectedHermesHome = null, expectHos
   const initBlock = extractService('hermes-p2p-init')
   const tickBlock = extractService('hermes-p2p-ticketer')
   const khBlock = extractService('hermes-p2p')
+  const topVols = parseComposeTopVolumes(composeText)
 
   if (!initBlock) issues.push('missing hermes-p2p-init service')
   if (!tickBlock) issues.push('missing hermes-p2p-ticketer service')
   if (!khBlock) issues.push('missing hermes-p2p key-holder service')
 
+  for (const key of ['p2p_state', 'p2p_ipc', 'p2p_relay']) {
+    if (!topVols[key] || !topVols[key].explicitName) {
+      issues.push(`top-level volume ${key} must declare an explicit name:`)
+    }
+  }
+
   if (initBlock) {
+    const initVols = parseComposeServiceVolumes(initBlock)
     if (!/network_mode:\s*none/.test(initBlock)) issues.push('init must set network_mode: none')
     if (!/CHOWN/.test(initBlock) || !/FOWNER/.test(initBlock) || !/DAC_OVERRIDE/.test(initBlock)) {
       issues.push('init missing expected narrow capabilities')
@@ -51,20 +167,36 @@ function auditDockerCompose (composeText, { expectedHermesHome = null, expectHos
     if (expectedHermesHome && initBlock.includes(expectedHermesHome)) {
       issues.push('init must NEVER mount Hermes home')
     }
+    if (!initVols.some(v => v.source === 'p2p_state' && v.target === '/p2p-state' && v.nocopy)) {
+      issues.push('init must mount p2p_state at /p2p-state with nocopy: true')
+    }
+    if (!initVols.some(v => v.source === 'p2p_ipc' && v.target === '/run/hermes-p2p' && v.nocopy)) {
+      issues.push('init must mount p2p_ipc at /run/hermes-p2p with nocopy: true')
+    }
+    if (!initVols.some(v => v.source === 'p2p_relay' && v.target === '/relay' && v.nocopy)) {
+      issues.push('init must mount p2p_relay at /relay with nocopy: true')
+    }
   }
 
   if (tickBlock) {
+    const tickVols = parseComposeServiceVolumes(tickBlock)
     if (!/cap_drop:[\s\S]*?- ALL/.test(tickBlock)) issues.push('ticketer missing cap_drop ALL')
     if (!/no-new-privileges:true/.test(tickBlock)) issues.push('ticketer missing no-new-privileges')
     if (!/\/usr\/local\/bin\/node/.test(tickBlock)) issues.push('ticketer must use absolute /usr/local/bin/node entrypoint')
     if (/p2p_state/.test(tickBlock)) issues.push('ticketer must NEVER mount p2p_state')
-    if (!/p2p_relay:\/opt\/hermes-p2p-relay:ro/.test(tickBlock)) issues.push('ticketer must mount relay volume :ro')
+    if (!tickVols.some(v => v.source === 'p2p_relay' && v.target === '/opt/hermes-p2p-relay' && v.readOnly && v.nocopy)) {
+      issues.push('ticketer must mount relay volume read_only with nocopy: true')
+    }
+    if (!tickVols.some(v => v.source === 'p2p_ipc' && v.target === '/run/hermes-p2p' && !v.readOnly && v.nocopy)) {
+      issues.push('ticketer must mount ipc volume rw with nocopy: true')
+    }
     if (!/image:\s*".*@sha256:/.test(tickBlock) && !/image:\s*".*sha256:/.test(tickBlock) && !/HERMES_IMAGE_DIGEST/.test(tickBlock)) {
       issues.push('ticketer image must be pinned by sha256 digest')
     }
   }
 
   if (khBlock) {
+    const khVols = parseComposeServiceVolumes(khBlock)
     if (!/read_only:\s*true/.test(khBlock)) issues.push('key holder missing read_only: true')
     if (!/cap_drop:[\s\S]*?- ALL/.test(khBlock)) issues.push('key holder missing cap_drop ALL')
     if (!/no-new-privileges:true/.test(khBlock)) issues.push('key holder missing no-new-privileges')
@@ -72,7 +204,12 @@ function auditDockerCompose (composeText, { expectedHermesHome = null, expectHos
       issues.push('key holder must NEVER mount Hermes home')
     }
     if (/hermes_home/.test(khBlock)) issues.push('key holder must NEVER reference hermes_home volume')
-    if (!/p2p_ipc:\/run\/hermes-p2p:ro/.test(khBlock)) issues.push('key holder must mount ipc volume :ro')
+    if (!khVols.some(v => v.source === 'p2p_state' && v.target === '/p2p-state' && !v.readOnly && v.nocopy)) {
+      issues.push('key holder must mount p2p_state at /p2p-state rw with nocopy: true')
+    }
+    if (!khVols.some(v => v.source === 'p2p_ipc' && v.target === '/run/hermes-p2p' && v.readOnly && v.nocopy)) {
+      issues.push('key holder must mount ipc volume read_only with nocopy: true')
+    }
     if (expectHostNet) {
       if (!/network_mode:\s*"?host"?/.test(khBlock)) issues.push('key holder expected network_mode: host')
     }
@@ -87,7 +224,10 @@ function auditDockerCompose (composeText, { expectedHermesHome = null, expectHos
 }
 
 // Strict stub `docker` binary backed by a JSON state file.
-// Explicitly rejects invalid Docker CLI flags like `docker compose run --network`!
+// Explicitly rejects invalid Docker CLI flags like `docker compose run --network`,
+// tracks named volumes + ownership across compose/run invocations, and simulates
+// Moby's empty-volume copy-up (`populateVolumes` / `copyExistingContents`) whenever
+// a named volume is mounted without `nocopy` over an existing image directory!
 function makeStubDocker (binDir, stateFile, logFile) {
   const dockerPath = path.join(binDir, 'docker')
   const script = `#!/usr/bin/env node
@@ -101,6 +241,17 @@ const args = process.argv.slice(2)
 
 fs.appendFileSync(logFile, JSON.stringify(args) + '\\n')
 const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+if (!state.volumes || typeof state.volumes !== 'object') state.volumes = {}
+const defaultImageDirs = {
+  '/p2p-state': { uid: 10000, gid: 10000, mode: 0o700 },
+  '/run/hermes-p2p': { uid: 10000, gid: 10000, mode: 0o700 },
+  '/relay': { uid: 0, gid: 0, mode: 0o755 }
+}
+const imageDirs = state.imageDirs || defaultImageDirs
+
+function saveState () {
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+}
 
 function findContainer (ref) {
   return state.containers.find(c => c.Name === '/' + ref || c.Name === ref || c.Id === ref || c.Id.startsWith(ref)) ||
@@ -117,6 +268,258 @@ function extractEnvFromArgs (argv) {
     }
   }
   return out
+}
+
+function parseUserFlag (argv) {
+  for (let i = 0; i < argv.length; i++) {
+    if ((argv[i] === '--user' || argv[i] === '-u') && i + 1 < argv.length) {
+      const raw = argv[i + 1]
+      const [uStr, gStr] = raw.split(':')
+      const uid = Number(uStr)
+      const gid = gStr !== undefined ? Number(gStr) : uid
+      if (Number.isInteger(uid) && Number.isInteger(gid)) return { uid, gid }
+    }
+  }
+  return null
+}
+
+function parseDockerRunMounts (argv) {
+  const mounts = []
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if ((a === '-v' || a === '--volume') && i + 1 < argv.length) {
+      const spec = argv[++i]
+      const parts = spec.split(':')
+      const opts = (parts[2] || '').split(',').filter(Boolean)
+      mounts.push({
+        flag: '-v',
+        type: parts[0].startsWith('/') ? 'bind' : 'volume',
+        source: parts[0],
+        target: parts[1] || '',
+        readOnly: opts.includes('ro'),
+        // Docker Engine's -v syntax does not disable copy-up; --mount ...,volume-nocopy is required.
+        nocopy: false
+      })
+    } else if (a === '--mount' && i + 1 < argv.length) {
+      const spec = argv[++i]
+      const m = { flag: '--mount', type: 'volume', source: '', target: '', readOnly: false, nocopy: false }
+      for (const tok of spec.split(',')) {
+        const eq = tok.indexOf('=')
+        if (eq < 0) {
+          if (tok === 'readonly' || tok === 'ro') m.readOnly = true
+          else if (tok === 'volume-nocopy') m.nocopy = true
+        } else {
+          const k = tok.slice(0, eq)
+          const v = tok.slice(eq + 1)
+          if (k === 'type') m.type = v
+          else if (k === 'source' || k === 'src') m.source = v
+          else if (k === 'target' || k === 'dst' || k === 'destination') m.target = v
+          else if (k === 'readonly' || k === 'ro') m.readOnly = v !== 'false' && v !== '0'
+          else if (k === 'volume-nocopy') m.nocopy = v !== 'false' && v !== '0'
+        }
+      }
+      mounts.push(m)
+    }
+  }
+  return mounts
+}
+
+function parseComposeText (composeText, projectName) {
+  const servicesIdx = composeText.indexOf('\\nservices:')
+  const volumesIdx = composeText.indexOf('\\nvolumes:', servicesIdx >= 0 ? servicesIdx : 0)
+  const svcSection = servicesIdx >= 0
+    ? composeText.slice(servicesIdx, volumesIdx > 0 ? volumesIdx : composeText.length)
+    : ''
+  const topVols = {}
+  if (volumesIdx >= 0) {
+    let cur = null
+    for (const rawLine of composeText.slice(volumesIdx + '\\nvolumes:'.length).split('\\n')) {
+      if (/^[A-Za-z0-9_-]+:/.test(rawLine)) break
+      if (/^\\s*(#.*)?$/.test(rawLine)) continue
+      const km = /^  ([A-Za-z0-9_-]+):\\s*$/.exec(rawLine)
+      if (km) {
+        cur = km[1]
+        topVols[cur] = { name: projectName + '_' + cur, external: false }
+        continue
+      }
+      if (cur) {
+        const pm = /^    ([a-z_]+):\\s*(.*)$/.exec(rawLine)
+        if (pm) {
+          const val = pm[2].trim().replace(/^"|"$/g, '')
+          if (pm[1] === 'name') topVols[cur].name = val
+          else if (pm[1] === 'external') topVols[cur].external = val === 'true'
+        }
+      }
+    }
+  }
+  function parseService (svcName) {
+    const re = new RegExp('\\\\n  ' + svcName + ':\\\\n([\\\\s\\\\S]*?)(?=\\\\n  [a-z0-9-]+:|\\\\n?$)')
+    const m = re.exec(svcSection)
+    if (!m) return null
+    const blk = m[1]
+    const env = {}
+    const envM = /\\n    environment:\\n([\\s\\S]*?)(?=\\n    [a-z_]+:|\\n?$)/.exec('\\n' + blk)
+    if (envM) {
+      for (const ln of envM[1].split('\\n')) {
+        const kv = /^      ([A-Za-z0-9_]+):\\s*(.*)$/.exec(ln)
+        if (kv) env[kv[1]] = kv[2].trim().replace(/^"|"$/g, '')
+      }
+    }
+    const userM = /^    user:\\s*"?([^"\\n]+)"?/m.exec(blk)
+    const user = userM ? userM[1].trim() : null
+    const mounts = []
+    let inVol = false
+    let cur = null
+    let inOpts = false
+    for (const rawLine of blk.split('\\n')) {
+      if (!inVol) {
+        if (/^    volumes:\\s*$/.test(rawLine)) inVol = true
+        continue
+      }
+      if (/^    [A-Za-z0-9_-]+:/.test(rawLine)) break
+      if (/^\\s*(#.*)?$/.test(rawLine)) continue
+      const im = /^      -\\s+(.*)$/.exec(rawLine)
+      if (im) {
+        if (cur) mounts.push(cur)
+        inOpts = false
+        const rest = im[1].trim()
+        const kv = /^([a-z_]+):\\s*(.*)$/.exec(rest)
+        if (kv && (kv[1] === 'type' || kv[1] === 'source' || kv[1] === 'target')) {
+          cur = { long: true, readOnly: false, nocopy: false }
+          cur[kv[1]] = kv[2].replace(/^"|"$/g, '')
+        } else {
+          const cleaned = rest.replace(/^"|"$/g, '')
+          const parts = cleaned.split(':')
+          const opts = (parts[2] || '').split(',').filter(Boolean)
+          cur = {
+            long: false,
+            type: parts[0].startsWith('/') ? 'bind' : 'volume',
+            source: parts[0],
+            target: parts[1] || '',
+            readOnly: opts.includes('ro'),
+            nocopy: opts.includes('nocopy')
+          }
+        }
+        continue
+      }
+      if (cur && cur.long) {
+        if (/^        volume:\\s*$/.test(rawLine)) { inOpts = true; continue }
+        if (inOpts) {
+          const okv = /^          ([a-z_]+):\\s*(.*)$/.exec(rawLine)
+          if (okv) {
+            if (okv[1] === 'nocopy') cur.nocopy = okv[2].trim() === 'true'
+            continue
+          }
+          inOpts = false
+        }
+        const fkv = /^        ([a-z_]+):\\s*(.*)$/.exec(rawLine)
+        if (fkv) {
+          const val = fkv[2].trim().replace(/^"|"$/g, '')
+          if (fkv[1] === 'read_only') cur.readOnly = val === 'true'
+          else cur[fkv[1]] = val
+        }
+      }
+    }
+    if (cur) mounts.push(cur)
+    const resolvedMounts = mounts.map(mt => {
+      if (mt.type === 'volume' && topVols[mt.source]) {
+        return { ...mt, volumeKey: mt.source, source: topVols[mt.source].name }
+      }
+      return mt
+    })
+    return { env, user, mounts: resolvedMounts }
+  }
+  return {
+    topVols,
+    services: {
+      'hermes-p2p-init': parseService('hermes-p2p-init'),
+      'hermes-p2p-ticketer': parseService('hermes-p2p-ticketer'),
+      'hermes-p2p': parseService('hermes-p2p')
+    }
+  }
+}
+
+function isVolumeEmpty (volName, target) {
+  const vol = state.volumes[volName]
+  if (target === '/p2p-state' && state.realStateDir && vol && vol.usesRealStateDir) {
+    if (!fs.existsSync(state.realStateDir)) return true
+    return fs.readdirSync(state.realStateDir).filter(n => n !== 'lost+found').length === 0
+  }
+  return vol ? vol.empty !== false : true
+}
+
+function mountNamedVolume (volName, target, { nocopy = false, dirs = imageDirs, isStateVol = false } = {}) {
+  if (!state.volumes[volName]) {
+    state.volumes[volName] = {
+      uid: 0,
+      gid: 0,
+      mode: 0o755,
+      empty: true,
+      usesRealStateDir: isStateVol && Boolean(state.realStateDir) && !Object.values(state.volumes).some(v => v.usesRealStateDir)
+    }
+  }
+  const vol = state.volumes[volName]
+  // Simulate Moby populateVolumes -> copyExistingContents:
+  // When a named volume is mounted without nocopy onto a path present in the image,
+  // and the volume directory is empty (os.ReadDir == []), Docker copies the image
+  // directory's uid/gid/mode onto the volume root — overwriting any earlier chown!
+  if (!nocopy && isVolumeEmpty(volName, target) && dirs && dirs[target]) {
+    vol.uid = dirs[target].uid
+    vol.gid = dirs[target].gid
+    vol.mode = dirs[target].mode
+  }
+  return vol
+}
+
+function simulateInitService (initSvc) {
+  if (!initSvc) return
+  const targetUid = Number(initSvc.env.HERMES_P2P_UID || '10000')
+  const targetGid = Number(initSvc.env.HERMES_P2P_GID || '10000')
+  let stateVol = null
+  let ipcVol = null
+  let relayVol = null
+  for (const m of initSvc.mounts) {
+    if (m.type !== 'volume') continue
+    const vol = mountNamedVolume(m.source, m.target, {
+      nocopy: m.nocopy,
+      dirs: imageDirs,
+      isStateVol: m.target === '/p2p-state'
+    })
+    if (m.target === '/p2p-state') stateVol = { name: m.source, vol }
+    else if (m.target === '/run/hermes-p2p') ipcVol = { name: m.source, vol }
+    else if (m.target === '/relay') relayVol = { name: m.source, vol }
+  }
+  if (stateVol) {
+    const empty = isVolumeEmpty(stateVol.name, '/p2p-state')
+    if (empty && stateVol.vol.uid === 0) {
+      stateVol.vol.uid = targetUid
+      stateVol.vol.gid = targetGid
+      stateVol.vol.mode = 0o700
+    } else if (stateVol.vol.uid === targetUid) {
+      if (empty && stateVol.vol.gid !== targetGid) stateVol.vol.gid = targetGid
+      stateVol.vol.mode = 0o700
+    } else if (stateVol.vol.uid === 0 && !empty) {
+      console.error('hermes-p2p init FAILED: state volume (/p2p-state) is root-owned but non-empty; refusing recursive chown')
+      saveState()
+      process.exit(1)
+    } else {
+      console.error(\`hermes-p2p init FAILED: state volume (/p2p-state) is owned by uid \${stateVol.vol.uid}, expected \${targetUid}; refusing chown\`)
+      saveState()
+      process.exit(1)
+    }
+  }
+  if (ipcVol) {
+    ipcVol.vol.uid = targetUid
+    ipcVol.vol.gid = targetGid
+    ipcVol.vol.mode = 0o700
+  }
+  if (relayVol) {
+    relayVol.vol.uid = 0
+    relayVol.vol.gid = 0
+    relayVol.vol.mode = 0o755
+    relayVol.vol.empty = false
+  }
+  saveState()
 }
 
 if (args[0] === 'info') {
@@ -230,6 +633,22 @@ if (args[0] === 'run') {
     if (state.dropUidGid) console.log('DROP_UID_GID=' + state.dropUidGid)
     process.exit(0)
   }
+
+  const runMounts = parseDockerRunMounts(args)
+  const runUser = parseUserFlag(args)
+  let mountedStateVol = null
+  for (const m of runMounts) {
+    if (m.type === 'volume' && m.source && m.target) {
+      const vol = mountNamedVolume(m.source, m.target, {
+        nocopy: m.nocopy,
+        dirs: imageDirs,
+        isStateVol: m.target === '/p2p-state'
+      })
+      if (m.target === '/p2p-state') mountedStateVol = { name: m.source, vol }
+    }
+  }
+  saveState()
+
   // Handle restore-journal probe inside state volume (fail-closed token protocol!)
   if (args.includes('-e') && args.some(a => typeof a === 'string' && a.includes('.restore.journal') && a.includes('lstatSync'))) {
     if (state.failJournalProbe) process.exit(125)
@@ -246,8 +665,22 @@ if (args[0] === 'run') {
     process.exit(0)
   }
   if (args.includes('/opt/hermes-p2p/src/cli.mjs')) {
+    if (mountedStateVol && runUser) {
+      if (mountedStateVol.vol.uid !== runUser.uid) {
+        console.error(\`hermes-p2p: /p2p-state has unexpected owner uid \${mountedStateVol.vol.uid} (expected \${runUser.uid})\`)
+        process.exit(1)
+      }
+      if ((mountedStateVol.vol.mode & 0o077) !== 0) {
+        console.error(\`hermes-p2p: /p2p-state has loose permissions (\${mountedStateVol.vol.mode.toString(8).padStart(4, '0')}); tighten it with: chmod 0700 /p2p-state\`)
+        process.exit(1)
+      }
+    }
     if (maybeRunRealCli(args)) process.exit(0)
     if (args[args.length - 1] === 'key') {
+      if (mountedStateVol) {
+        mountedStateVol.vol.empty = false
+        saveState()
+      }
       console.log('aa'.repeat(32))
       process.exit(0)
     }
@@ -268,13 +701,21 @@ if (args[0] === 'compose') {
     console.error('unknown flag: --network')
     process.exit(1)
   }
+  const fIdx = args.indexOf('-f')
+  const composeFile = fIdx >= 0 && fIdx + 1 < args.length ? args[fIdx + 1] : null
+  const pIdx = args.indexOf('-p')
+  const projectName = pIdx >= 0 && pIdx + 1 < args.length ? args[pIdx + 1] : 'default'
+  const parsedCompose = composeFile && fs.existsSync(composeFile)
+    ? parseComposeText(fs.readFileSync(composeFile, 'utf8'), projectName)
+    : null
+
   if (args.includes('stop')) {
     if (state.failStop) { console.error('stop failed'); process.exit(1) }
     if (state.managed) {
       for (const m of state.managed) {
         if (m.Labels && m.Labels['com.hermes-p2p.role'] === 'keyholder') m.State = 'exited'
       }
-      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+      saveState()
     }
     process.exit(0)
   }
@@ -283,21 +724,78 @@ if (args[0] === 'compose') {
       for (const m of state.managed) {
         if (m.Labels && m.Labels['com.hermes-p2p.role'] === 'keyholder') m.State = 'running'
       }
-      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+      saveState()
+    }
+    process.exit(0)
+  }
+  if (args.includes('run') && args.includes('hermes-p2p-init')) {
+    if (parsedCompose) simulateInitService(parsedCompose.services['hermes-p2p-init'])
+    if (state.nextRelayVersion) {
+      state.relayVersion = state.nextRelayVersion
+      saveState()
+    }
+    process.exit(0)
+  }
+  if (args.includes('up')) {
+    if (parsedCompose) {
+      simulateInitService(parsedCompose.services['hermes-p2p-init'])
+      const khSvc = parsedCompose.services['hermes-p2p']
+      if (khSvc) {
+        const khUid = khSvc.user ? Number(khSvc.user.split(':')[0]) : 10000
+        for (const m of khSvc.mounts) {
+          if (m.type !== 'volume') continue
+          const vol = mountNamedVolume(m.source, m.target, {
+            nocopy: m.nocopy,
+            dirs: imageDirs,
+            isStateVol: m.target === '/p2p-state'
+          })
+          if (m.target === '/p2p-state' || m.target === '/run/hermes-p2p') {
+            if (vol.uid !== khUid) {
+              console.error(\`hermes-p2p: \${m.target} has unexpected owner uid \${vol.uid} (expected \${khUid})\`)
+              saveState()
+              process.exit(1)
+            }
+            if ((vol.mode & 0o077) !== 0) {
+              console.error(\`hermes-p2p: \${m.target} has loose permissions (\${vol.mode.toString(8).padStart(4, '0')})\`)
+              saveState()
+              process.exit(1)
+            }
+          }
+        }
+      }
+      const tickSvc = parsedCompose.services['hermes-p2p-ticketer']
+      if (tickSvc) {
+        const tickUid = tickSvc.user ? Number(tickSvc.user.split(':')[0]) : 10000
+        for (const m of tickSvc.mounts) {
+          if (m.type !== 'volume' || m.volumeKey === 'hermes_home') continue
+          // Stock Hermes image has no /run/hermes-p2p or /opt/hermes-p2p-relay directory.
+          const vol = mountNamedVolume(m.source, m.target, { nocopy: m.nocopy, dirs: {} })
+          if (m.target === '/run/hermes-p2p' && vol.uid !== tickUid) {
+            console.error(\`ticket-relay: \${m.target} has unexpected owner uid \${vol.uid} (expected \${tickUid})\`)
+            saveState()
+            process.exit(1)
+          }
+        }
+      }
+      saveState()
     }
     process.exit(0)
   }
   if (args.includes('hermes-p2p-init') && state.nextRelayVersion) {
     state.relayVersion = state.nextRelayVersion
-    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+    saveState()
   }
   process.exit(0)
 }
 
 if (args[0] === 'volume') {
-  if (args[1] === 'rm' && state.failVolumeRm && args.some(a => a.endsWith('-state'))) {
-    console.error('Error response from daemon: volume is in use')
-    process.exit(1)
+  if (args[1] === 'rm') {
+    if (state.failVolumeRm && args.some(a => a.endsWith('-state'))) {
+      console.error('Error response from daemon: volume is in use')
+      process.exit(1)
+    }
+    for (const v of args.slice(2)) delete state.volumes[v]
+    saveState()
   }
   process.exit(0)
 }
@@ -1323,6 +1821,287 @@ test('D6 Docker host shim QR argv forwarding (running + stopped paths), scanner 
       assert.ok(callJ.includes('--qr=unicode'))
       assert.equal(callJ.includes('--qr-no-color'), false)
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Docker install volume & ownership consistency: nocopy defeats empty-volume copy-up for stock (10000) and custom UIDs, every docker call uses the exact same state volume, and Dockerfile/Compose YAML verify cleanly', () => {
+  // 1. Static Dockerfile check: /p2p-state and /run/hermes-p2p pre-created with 10000:10000 0700 matching USER 10000:10000, plus /relay 0755
+  const df = fs.readFileSync(DOCKERFILE, 'utf8')
+  assert.match(df, /mkdir -p[^\n]*\/p2p-state[^\n]*\/run\/hermes-p2p[^\n]*\/relay/)
+  assert.match(df, /chown 10000:10000 \/p2p-state \/run\/hermes-p2p/)
+  assert.match(df, /chmod 0700 \/p2p-state \/run\/hermes-p2p/)
+
+  const tmp = mkTempDir('p2p-docker-vol-owner-')
+  try {
+    const stubBin = path.join(tmp, 'bin')
+    const fakeRoot = path.join(tmp, 'root')
+    const userHome = path.join(tmp, 'userhome')
+    fs.mkdirSync(stubBin, { mode: 0o755 })
+    fs.mkdirSync(fakeRoot, { mode: 0o755 })
+    fs.mkdirSync(userHome, { mode: 0o700 })
+
+    const stateFile = path.join(tmp, 'docker-state.json')
+    const logFile = path.join(tmp, 'docker-calls.jsonl')
+    makeStubDocker(stubBin, stateFile, logFile)
+
+    const env = cleanTestEnv({
+      PATH: `${stubBin}:/usr/local/bin:/usr/bin:/bin`,
+      HOME: userHome,
+      HERMES_P2P_TEST_EUID: '0'
+    })
+
+    const cid = '8888888888888888888888888888888888888888888888888888888888888888'
+    const imgId = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const hermesDigest = 'nousresearch/hermes-agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+
+    const extractRunStateMounts = (calls) => {
+      const found = []
+      for (const argv of calls) {
+        if (argv[0] !== 'run') continue
+        for (let i = 0; i < argv.length; i++) {
+          if (argv[i] === '--mount' && i + 1 < argv.length) {
+            const spec = argv[++i]
+            if (spec.includes('target=/p2p-state') || spec.includes('dst=/p2p-state')) {
+              const fields = Object.fromEntries(spec.split(',').map(t => {
+                const eq = t.indexOf('=')
+                return eq < 0 ? [t, true] : [t.slice(0, eq), t.slice(eq + 1)]
+              }))
+              found.push({ flag: '--mount', source: fields.source || fields.src || '', nocopy: Boolean(fields['volume-nocopy']), argv })
+            }
+          } else if ((argv[i] === '-v' || argv[i] === '--volume') && i + 1 < argv.length) {
+            const spec = argv[++i]
+            const parts = spec.split(':')
+            if (parts[1] === '/p2p-state') {
+              found.push({ flag: '-v', source: parts[0], nocopy: false, argv })
+            }
+          }
+        }
+      }
+      return found
+    }
+
+    const assertComposeYamlWithPyYaml = (composePath, { substitutePlaceholder = false, expectedStateVol, expectedIpcVol, expectedRelayVol }) => {
+      const py = findPythonWithYaml()
+      if (!py) return
+      const script = [
+        'import json, sys, yaml',
+        'txt = open(sys.argv[1], encoding="utf-8").read()',
+        'if sys.argv[2] == "1": txt = txt.replace("@@IMAGE@@", "ghcr.io/example/hermes-p2p@sha256:" + "a"*64)',
+        'print(json.dumps(yaml.safe_load(txt)))'
+      ].join('\n')
+      const r = spawnSync(py, ['-c', script, composePath, substitutePlaceholder ? '1' : '0'], { encoding: 'utf8' })
+      assert.equal(r.status, 0, `PyYAML parse failed for ${composePath}: ${r.stderr}`)
+      const doc = JSON.parse(r.stdout)
+      assert.equal(doc.volumes.p2p_state.name, expectedStateVol)
+      assert.equal(doc.volumes.p2p_ipc.name, expectedIpcVol)
+      assert.equal(doc.volumes.p2p_relay.name, expectedRelayVol)
+
+      const checkSvcMount = (svcName, srcKey, target, { readOnly = false } = {}) => {
+        const vols = doc.services[svcName].volumes || []
+        const m = vols.find(v => typeof v === 'object' && v.source === srcKey && v.target === target)
+        assert.ok(m, `${svcName} missing long-syntax volume mount ${srcKey}:${target}`)
+        assert.equal(m.type, 'volume', `${svcName} ${srcKey} must be type: volume`)
+        assert.equal(Boolean(m.read_only), readOnly, `${svcName} ${srcKey} read_only mismatch`)
+        assert.equal(m.volume?.nocopy, true, `${svcName} ${srcKey} must set volume.nocopy: true`)
+      }
+      checkSvcMount('hermes-p2p-init', 'p2p_state', '/p2p-state', { readOnly: false })
+      checkSvcMount('hermes-p2p-init', 'p2p_ipc', '/run/hermes-p2p', { readOnly: false })
+      checkSvcMount('hermes-p2p-init', 'p2p_relay', '/relay', { readOnly: false })
+      checkSvcMount('hermes-p2p-ticketer', 'p2p_relay', '/opt/hermes-p2p-relay', { readOnly: true })
+      checkSvcMount('hermes-p2p-ticketer', 'p2p_ipc', '/run/hermes-p2p', { readOnly: false })
+      checkSvcMount('hermes-p2p', 'p2p_state', '/p2p-state', { readOnly: false })
+      checkSvcMount('hermes-p2p', 'p2p_ipc', '/run/hermes-p2p', { readOnly: true })
+    }
+
+    // Verify static deploy/docker/compose.p2p.yml with real PyYAML
+    assertComposeYamlWithPyYaml(STATIC_COMPOSE, {
+      substitutePlaceholder: true,
+      expectedStateVol: 'hermes-p2p-${HERMES_P2P_INSTANCE:-default}-state',
+      expectedIpcVol: 'hermes-p2p-${HERMES_P2P_INSTANCE:-default}-ipc',
+      expectedRelayVol: 'hermes-p2p-${HERMES_P2P_INSTANCE:-default}-relay'
+    })
+
+    // 2. Regression A (exact CI e2e failure scenario):
+    //    Stock Hermes UID 10000:10000 against an image whose /p2p-state and /run/hermes-p2p are 0:0 (root) 0755.
+    //    Without volume-nocopy, docker run ... key would copy-up 0:0 over the empty volume and fail with
+    //    `hermes-p2p: /p2p-state has unexpected owner uid 0 (expected 10000)`.
+    const stateDirE2e = path.join(tmp, 'state-e2e')
+    fs.writeFileSync(logFile, '')
+    fs.writeFileSync(stateFile, JSON.stringify({
+      realStateDir: stateDirE2e,
+      realHome: userHome,
+      imageDirs: {
+        '/p2p-state': { uid: 0, gid: 0, mode: 0o755 },
+        '/run/hermes-p2p': { uid: 0, gid: 0, mode: 0o755 },
+        '/relay': { uid: 0, gid: 0, mode: 0o755 }
+      },
+      containers: [{
+        Id: cid,
+        Name: '/e2e-hermes',
+        Image: imgId,
+        Config: {
+          Image: 'nousresearch/hermes-agent:latest',
+          User: '',
+          Cmd: ['gateway', 'run'],
+          Env: ['HERMES_HOME=/var/lib/hermes'],
+          Labels: {}
+        },
+        HostConfig: { NetworkMode: 'p2p-e2e-net' },
+        Mounts: [{ Type: 'volume', Name: 'e2e-hermes-home', Source: '/var/lib/docker/volumes/e2e-hermes-home/_data', Destination: '/var/lib/hermes', RW: true }]
+      }],
+      imageDigests: { [imgId]: hermesDigest },
+      dropUidGid: '10000:10000'
+    }, null, 2))
+
+    const rE2e = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'docker', '--instance', 'e2e', '--container', 'e2e-hermes',
+      '--root', fakeRoot, '--image', 'hermes-p2p:ci', '--bootstrap', '127.0.0.1:49800', '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rE2e.status, 0, rE2e.stdout + rE2e.stderr)
+
+    const e2eCalls = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    const e2eComposePath = path.join(fakeRoot, 'opt', 'hermes-p2p', 'docker', 'e2e', 'docker-compose.yml')
+    const e2eMetaPath = path.join(fakeRoot, 'opt', 'hermes-p2p', 'docker', 'e2e', 'instance.env')
+    assertComposeYamlWithPyYaml(e2eComposePath, {
+      expectedStateVol: 'hermes-p2p-e2e-state',
+      expectedIpcVol: 'hermes-p2p-e2e-ipc',
+      expectedRelayVol: 'hermes-p2p-e2e-relay'
+    })
+    assert.match(fs.readFileSync(e2eMetaPath, 'utf8'), /^STATE_VOLUME=hermes-p2p-e2e-state$/m)
+
+    // Every docker run targeting /p2p-state in the install flow MUST reference `hermes-p2p-e2e-state` with volume-nocopy
+    const e2eStateMounts = extractRunStateMounts(e2eCalls)
+    assert.ok(e2eStateMounts.length >= 1, 'install flow must run at least one docker run against /p2p-state')
+    for (const m of e2eStateMounts) {
+      assert.equal(m.source, 'hermes-p2p-e2e-state', `mismatched state volume in docker run: ${JSON.stringify(m.argv)}`)
+      assert.equal(m.nocopy, true, `docker run against /p2p-state must set volume-nocopy: ${JSON.stringify(m.argv)}`)
+    }
+    const e2eStateAfter = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    assert.deepEqual(
+      Object.keys(e2eStateAfter.volumes).sort(),
+      ['hermes-p2p-e2e-ipc', 'hermes-p2p-e2e-relay', 'hermes-p2p-e2e-state'],
+      'install must create ONLY the 3 named instance volumes (no accidental mismatched auto-created volume)'
+    )
+    assert.deepEqual(
+      { uid: e2eStateAfter.volumes['hermes-p2p-e2e-state'].uid, gid: e2eStateAfter.volumes['hermes-p2p-e2e-state'].gid, mode: e2eStateAfter.volumes['hermes-p2p-e2e-state'].mode },
+      { uid: 10000, gid: 10000, mode: 0o700 }
+    )
+    assert.deepEqual(
+      { uid: e2eStateAfter.volumes['hermes-p2p-e2e-ipc'].uid, gid: e2eStateAfter.volumes['hermes-p2p-e2e-ipc'].gid, mode: e2eStateAfter.volumes['hermes-p2p-e2e-ipc'].mode },
+      { uid: 10000, gid: 10000, mode: 0o700 }
+    )
+
+    // 3. Regression B (custom non-10000 gateway UID against updated Dockerfile owning /p2p-state 10000:10000):
+    //    Proves nocopy prevents image's 10000:10000 from poisoning EITHER hermes-p2p-init OR docker run key OR empty p2p_ipc!
+    const stateDirCustom = path.join(tmp, 'state-custom')
+    fs.writeFileSync(logFile, '')
+    fs.writeFileSync(stateFile, JSON.stringify({
+      realStateDir: stateDirCustom,
+      realHome: userHome,
+      imageDirs: {
+        '/p2p-state': { uid: 10000, gid: 10000, mode: 0o700 },
+        '/run/hermes-p2p': { uid: 10000, gid: 10000, mode: 0o700 },
+        '/relay': { uid: 0, gid: 0, mode: 0o755 }
+      },
+      containers: [{
+        Id: cid,
+        Name: '/custom-hermes',
+        Image: imgId,
+        Config: {
+          Image: 'nousresearch/hermes-agent:latest',
+          User: '',
+          Cmd: ['gateway', 'run'],
+          Env: ['HERMES_HOME=/var/lib/hermes', 'HERMES_UID=10500', 'HERMES_GID=10500'],
+          Labels: {}
+        },
+        HostConfig: { NetworkMode: 'bridge' },
+        Mounts: [{ Type: 'volume', Name: 'custom-hermes-home', Source: '/var/lib/docker/volumes/custom-hermes-home/_data', Destination: '/var/lib/hermes', RW: true }]
+      }],
+      managed: [
+        {
+          Id: '9999999999999999999999999999999999999999999999999999999999999999',
+          State: 'exited',
+          ExitCode: 78,
+          Labels: { 'com.hermes-p2p.managed': 'true', 'com.hermes-p2p.instance': 'custom', 'com.hermes-p2p.role': 'keyholder' }
+        }
+      ],
+      imageDigests: { [imgId]: hermesDigest },
+      sockUidGid: '10500:10500',
+      dropUidGid: '10500:10500'
+    }, null, 2))
+
+    const rCustom = spawnSync('sh', [
+      INSTALL_SH, '--mode', 'docker', '--instance', 'custom', '--container', 'custom-hermes',
+      '--root', fakeRoot, '--image', 'hermes-p2p:ci', '--bootstrap', '127.0.0.1:49800', '--yes'
+    ], { encoding: 'utf8', env })
+    assert.equal(rCustom.status, 0, rCustom.stdout + rCustom.stderr)
+
+    const customShim = path.join(fakeRoot, 'usr', 'local', 'bin', 'hermes-p2p')
+    const bkCustom = path.join(tmp, 'custom-bk.tar')
+    assert.equal(spawnSync(customShim, ['--instance', 'custom', 'list', '--json'], { encoding: 'utf8', env }).status, 0)
+    assert.equal(spawnSync(customShim, ['--instance', 'custom', 'backup', bkCustom, '--json'], { encoding: 'utf8', env }).status, 0)
+    assert.equal(spawnSync(customShim, ['--instance', 'custom', 'restore', bkCustom, '--force', '--json'], { encoding: 'utf8', env }).status, 0)
+    assert.equal(spawnSync(customShim, ['--instance', 'custom', 'doctor', '--json', '--no-net'], { encoding: 'utf8', env }).status, 0)
+
+    const customCalls = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+    const customStateMounts = extractRunStateMounts(customCalls)
+    assert.ok(customStateMounts.length >= 5, `expected state mounts across install + shim commands, got ${customStateMounts.length}`)
+    for (const m of customStateMounts) {
+      assert.equal(m.source, 'hermes-p2p-custom-state', `mismatched state volume: ${JSON.stringify(m.argv)}`)
+      assert.equal(m.nocopy, true, `state mount missing volume-nocopy: ${JSON.stringify(m.argv)}`)
+    }
+    const customStateAfter = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    assert.deepEqual(
+      Object.keys(customStateAfter.volumes).sort(),
+      ['hermes-p2p-custom-ipc', 'hermes-p2p-custom-relay', 'hermes-p2p-custom-state']
+    )
+    assert.deepEqual(
+      { uid: customStateAfter.volumes['hermes-p2p-custom-state'].uid, gid: customStateAfter.volumes['hermes-p2p-custom-state'].gid, mode: customStateAfter.volumes['hermes-p2p-custom-state'].mode },
+      { uid: 10500, gid: 10500, mode: 0o700 }
+    )
+    assert.deepEqual(
+      { uid: customStateAfter.volumes['hermes-p2p-custom-ipc'].uid, gid: customStateAfter.volumes['hermes-p2p-custom-ipc'].gid, mode: customStateAfter.volumes['hermes-p2p-custom-ipc'].mode },
+      { uid: 10500, gid: 10500, mode: 0o700 }
+    )
+
+    // 4. Negative proof that this fake-docker harness WOULD HAVE CAUGHT the bug:
+    //    (a) Omitting volume-nocopy on an empty chowned volume with root-owned image /p2p-state resets uid to 0 -> fails identically to CI!
+    const fakeDockerBin = path.join(stubBin, 'docker')
+    fs.writeFileSync(stateFile, JSON.stringify({
+      imageDirs: { '/p2p-state': { uid: 0, gid: 0, mode: 0o755 } },
+      containers: [],
+      volumes: { 'hermes-p2p-neg-state': { uid: 10000, gid: 10000, mode: 0o700, empty: true } }
+    }, null, 2))
+    const rBugOld = spawnSync(fakeDockerBin, [
+      'run', '--rm', '--user', '10000:10000', '-v', 'hermes-p2p-neg-state:/p2p-state',
+      '--entrypoint', '/usr/local/bin/node', 'hermes-p2p:ci', '/opt/hermes-p2p/src/cli.mjs', '--state', '/p2p-state', 'key'
+    ], { encoding: 'utf8', env })
+    assert.equal(rBugOld.status, 1)
+    assert.match(rBugOld.stderr, /\/p2p-state has unexpected owner uid 0 \(expected 10000\)/)
+
+    //    (b) Omitting volume-nocopy on an empty chowned custom-UID (10500) volume with 10000-owned image /p2p-state resets uid to 10000!
+    fs.writeFileSync(stateFile, JSON.stringify({
+      imageDirs: { '/p2p-state': { uid: 10000, gid: 10000, mode: 0o700 } },
+      containers: [],
+      volumes: { 'hermes-p2p-neg-state': { uid: 10500, gid: 10500, mode: 0o700, empty: true } }
+    }, null, 2))
+    const rBugCustom = spawnSync(fakeDockerBin, [
+      'run', '--rm', '--user', '10500:10500', '-v', 'hermes-p2p-neg-state:/p2p-state',
+      '--entrypoint', '/usr/local/bin/node', 'hermes-p2p:ci', '/opt/hermes-p2p/src/cli.mjs', '--state', '/p2p-state', 'key'
+    ], { encoding: 'utf8', env })
+    assert.equal(rBugCustom.status, 1)
+    assert.match(rBugCustom.stderr, /\/p2p-state has unexpected owner uid 10000 \(expected 10500\)/)
+
+    //    (c) Mounting a mismatched volume name auto-creates a fresh root-owned volume -> fails with uid 0!
+    const rBugMismatch = spawnSync(fakeDockerBin, [
+      'run', '--rm', '--user', '10500:10500',
+      '--mount', 'type=volume,source=wrong-state-vol,target=/p2p-state,volume-nocopy',
+      '--entrypoint', '/usr/local/bin/node', 'hermes-p2p:ci', '/opt/hermes-p2p/src/cli.mjs', '--state', '/p2p-state', 'key'
+    ], { encoding: 'utf8', env })
+    assert.equal(rBugMismatch.status, 1)
+    assert.match(rBugMismatch.stderr, /\/p2p-state has unexpected owner uid 0 \(expected 10500\)/)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

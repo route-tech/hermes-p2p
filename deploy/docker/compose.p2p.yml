@@ -49,9 +49,21 @@ services:
       HERMES_P2P_GID: "${HERMES_P2P_GID:-10000}"
     entrypoint: ["/usr/local/bin/node", "/opt/hermes-p2p/src/init-docker.mjs"]
     volumes:
-      - p2p_state:/p2p-state
-      - p2p_ipc:/run/hermes-p2p
-      - p2p_relay:/relay
+      - type: volume
+        source: p2p_state
+        target: /p2p-state
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_ipc
+        target: /run/hermes-p2p
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_relay
+        target: /relay
+        volume:
+          nocopy: true
     labels:
       com.hermes-p2p.managed: "true"
       com.hermes-p2p.instance: "${HERMES_P2P_INSTANCE:-default}"
@@ -87,8 +99,17 @@ services:
       - /opt/hermes/bin/hermes
     volumes:
       - "${HERMES_HOME_MOUNT:?set HERMES_HOME_MOUNT to the Hermes home volume or bind path}:${HERMES_HOME:?set HERMES_HOME}"
-      - p2p_relay:/opt/hermes-p2p-relay:ro
-      - p2p_ipc:/run/hermes-p2p
+      - type: volume
+        source: p2p_relay
+        target: /opt/hermes-p2p-relay
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_ipc
+        target: /run/hermes-p2p
+        volume:
+          nocopy: true
     labels:
       com.hermes-p2p.managed: "true"
       com.hermes-p2p.instance: "${HERMES_P2P_INSTANCE:-default}"
@@ -123,8 +144,17 @@ services:
       - --state
       - /p2p-state
     volumes:
-      - p2p_state:/p2p-state
-      - p2p_ipc:/run/hermes-p2p:ro
+      - type: volume
+        source: p2p_state
+        target: /p2p-state
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_ipc
+        target: /run/hermes-p2p
+        read_only: true
+        volume:
+          nocopy: true
     labels:
       com.hermes-p2p.managed: "true"
       com.hermes-p2p.instance: "${HERMES_P2P_INSTANCE:-default}"

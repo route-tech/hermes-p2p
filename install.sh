@@ -441,6 +441,9 @@ docker_paths_init() {
   PROJECT_DIR="${DOCKER_BASE}/${INSTANCE}"
   SHIM_PATH="${SHIM_DIR}/hermes-p2p"
   PROJECT_NAME="hermes-p2p-${INSTANCE}"
+  STATE_VOLUME="hermes-p2p-${INSTANCE}-state"
+  IPC_VOLUME="hermes-p2p-${INSTANCE}-ipc"
+  RELAY_VOLUME="hermes-p2p-${INSTANCE}-relay"
 }
 
 # Inspect ONLY selected fields of the target Hermes container — NEVER dump or log full env (D9).
@@ -772,9 +775,21 @@ services:
       HERMES_P2P_GID: "${GATEWAY_GID}"
     entrypoint: ["/usr/local/bin/node", "/opt/hermes-p2p/src/init-docker.mjs"]
     volumes:
-      - p2p_state:/p2p-state
-      - p2p_ipc:/run/hermes-p2p
-      - p2p_relay:/relay
+      - type: volume
+        source: p2p_state
+        target: /p2p-state
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_ipc
+        target: /run/hermes-p2p
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_relay
+        target: /relay
+        volume:
+          nocopy: true
     labels:
       com.hermes-p2p.managed: "true"
       com.hermes-p2p.instance: "${INSTANCE}"
@@ -810,8 +825,17 @@ services:
       - /opt/hermes/bin/hermes
     volumes:
 ${TICKETER_HOME_VOL_LINE}
-      - p2p_relay:/opt/hermes-p2p-relay:ro
-      - p2p_ipc:/run/hermes-p2p
+      - type: volume
+        source: p2p_relay
+        target: /opt/hermes-p2p-relay
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_ipc
+        target: /run/hermes-p2p
+        volume:
+          nocopy: true
     labels:
       com.hermes-p2p.managed: "true"
       com.hermes-p2p.instance: "${INSTANCE}"
@@ -846,8 +870,17 @@ ${TICKETER_HOME_VOL_LINE}
       - --state
       - /p2p-state
     volumes:
-      - p2p_state:/p2p-state
-      - p2p_ipc:/run/hermes-p2p:ro
+      - type: volume
+        source: p2p_state
+        target: /p2p-state
+        volume:
+          nocopy: true
+      - type: volume
+        source: p2p_ipc
+        target: /run/hermes-p2p
+        read_only: true
+        volume:
+          nocopy: true
     labels:
       com.hermes-p2p.managed: "true"
       com.hermes-p2p.instance: "${INSTANCE}"
@@ -855,11 +888,11 @@ ${TICKETER_HOME_VOL_LINE}
 
 volumes:
   p2p_state:
-    name: "hermes-p2p-${INSTANCE}-state"
+    name: "${STATE_VOLUME}"
   p2p_ipc:
-    name: "hermes-p2p-${INSTANCE}-ipc"
+    name: "${IPC_VOLUME}"
   p2p_relay:
-    name: "hermes-p2p-${INSTANCE}-relay"
+    name: "${RELAY_VOLUME}"
 ${EXTRA_VOL_DECL}
 EOF
 
@@ -882,9 +915,9 @@ TICKETER_NETWORK=${TICKETER_NETWORK}
 GATEWAY_UID=${GATEWAY_UID}
 GATEWAY_GID=${GATEWAY_GID}
 HERMES_P2P_BOOTSTRAP=${BOOTSTRAP}
-STATE_VOLUME=hermes-p2p-${INSTANCE}-state
-IPC_VOLUME=hermes-p2p-${INSTANCE}-ipc
-RELAY_VOLUME=hermes-p2p-${INSTANCE}-relay
+STATE_VOLUME=${STATE_VOLUME}
+IPC_VOLUME=${IPC_VOLUME}
+RELAY_VOLUME=${RELAY_VOLUME}
 EOF
 }
 
@@ -1259,7 +1292,7 @@ run_in_keyholder_cmd() {
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
         -e "HERMES_P2P_BOOTSTRAP=${HERMES_P2P_BOOTSTRAP:-}" \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state "$@"
@@ -1275,7 +1308,7 @@ run_in_keyholder_cmd() {
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
         -e "HERMES_P2P_BOOTSTRAP=${HERMES_P2P_BOOTSTRAP:-}" \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state "$@"
@@ -1295,7 +1328,7 @@ run_in_keyholder_cmd() {
     -e HERMES_P2P_STATE=/p2p-state \
     -e "HERMES_P2P_BOOTSTRAP=${HERMES_P2P_BOOTSTRAP:-}" \
     -e "HERMES_P2P_HOST_DOCTOR_CHECK=${HERMES_P2P_HOST_DOCTOR_CHECK:-}" \
-    -v "${STATE_VOLUME}:/p2p-state" \
+    --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
     --entrypoint /usr/local/bin/node \
     "$P2P_IMAGE" \
     /opt/hermes-p2p/src/cli.mjs --state /p2p-state "$@"
@@ -1369,7 +1402,7 @@ state_volume_has_restore_journal() {
     --cap-drop ALL \
     --security-opt no-new-privileges:true \
     --user "${GATEWAY_UID}:${GATEWAY_GID}" \
-    -v "${STATE_VOLUME}:/p2p-state:ro" \
+    --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,readonly,volume-nocopy" \
     --entrypoint /usr/local/bin/node \
     "$P2P_IMAGE" \
     -e 'import fs from "node:fs"; try { fs.lstatSync("/p2p-state/.restore.journal"); console.log("PRESENT") } catch (e) { console.log(e.code === "ENOENT" ? "ABSENT" : "ERROR") }' \
@@ -1643,9 +1676,9 @@ case "$SUBCMD" in
       replace_literal_file "$COMPOSE_FILE" "image: \"${P2P_IMAGE}\"" "image: \"${new_img}\""
       replace_env_key "$META_FILE" "P2P_IMAGE" "$new_img"
     fi
-    old_relay_ver="$(docker run --rm --network none -v "${RELAY_VOLUME}:/relay:ro" --entrypoint /bin/cat "$new_img" /relay/.relay-version 2>/dev/null || true)"
+    old_relay_ver="$(docker run --rm --network none --mount "type=volume,source=${RELAY_VOLUME},target=/relay,readonly,volume-nocopy" --entrypoint /bin/cat "$new_img" /relay/.relay-version 2>/dev/null || true)"
     docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" run --rm --no-deps hermes-p2p-init
-    new_relay_ver="$(docker run --rm --network none -v "${RELAY_VOLUME}:/relay:ro" --entrypoint /bin/cat "$new_img" /relay/.relay-version 2>/dev/null || true)"
+    new_relay_ver="$(docker run --rm --network none --mount "type=volume,source=${RELAY_VOLUME},target=/relay,readonly,volume-nocopy" --entrypoint /bin/cat "$new_img" /relay/.relay-version 2>/dev/null || true)"
     if [ "$old_relay_ver" != "$new_relay_ver" ]; then
       printf 'hermes-p2p upgrade: relay version changed — recreating ticketer and key holder\n'
       docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --force-recreate hermes-p2p-ticketer hermes-p2p
@@ -1723,7 +1756,7 @@ case "$SUBCMD" in
         -e HOME=/tmp \
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" backup --stdout || rc=$?
@@ -1745,7 +1778,7 @@ case "$SUBCMD" in
         -e HOME=/tmp \
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" backup --stdout > "$tmp_arch" || rc=$?
@@ -1839,7 +1872,7 @@ case "$SUBCMD" in
         -e HOME=/tmp \
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" restore --rollback $json_flag || rc=$?
@@ -1856,7 +1889,7 @@ case "$SUBCMD" in
         -e HOME=/tmp \
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" restore --stdin $force_flag $json_flag || rc=$?
@@ -1873,7 +1906,7 @@ case "$SUBCMD" in
         -e HOME=/tmp \
         -e HERMES_P2P_CONTAINER=1 \
         -e HERMES_P2P_STATE=/p2p-state \
-        -v "${STATE_VOLUME}:/p2p-state" \
+        --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
         --entrypoint /usr/local/bin/node \
         "$P2P_IMAGE" \
         /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" restore --stdin $force_flag $json_flag < "$archive" || rc=$?
@@ -2013,7 +2046,7 @@ run_docker_install() {
     -e NODE_PATH= \
     -e HERMES_P2P_CONTAINER=1 \
     -e HERMES_P2P_STATE=/p2p-state \
-    -v "hermes-p2p-${INSTANCE}-state:/p2p-state" \
+    --mount "type=volume,source=${STATE_VOLUME},target=/p2p-state,volume-nocopy" \
     --entrypoint /usr/local/bin/node \
     "$IMAGE" \
     /opt/hermes-p2p/src/cli.mjs --state /p2p-state --instance "${INSTANCE}" key)"
