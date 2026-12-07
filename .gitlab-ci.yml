@@ -285,6 +285,17 @@ e2e:docker-stock-hermes:
         exit 1
       fi
     - apk add --no-cache jq
+    - |
+      # The dind service writes its TLS client certs asynchronously; wait for it instead of racing it.
+      i=0
+      until [ -f /certs/client/ca.pem ] && docker info >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 60 ]; then
+          echo "ERROR: docker (dind) not ready after 120s" >&2
+          exit 1
+        fi
+        sleep 2
+      done
     - docker build -t hermes-p2p:ci .
     - |
       # Build ephemeral e2e client image using test/e2e as build context so root .dockerignore never excludes pair-client.mjs
