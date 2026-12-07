@@ -116,7 +116,85 @@ function writeServerHook (hookPath, { captureCallsPath = null, captureRoutesPath
   fs.writeFileSync(hookPath, lines.join('\n') + '\n')
 }
 
-function runDhtStream (dht, pubBuf, opts, ms, label, wire, { destroyOnSuccess = false } = {}) {
+// Upstream bug in hyperdht@6.37.0 (node_modules/hyperdht/lib/connect.js:176-178):
+// retryRoute() wraps connectThroughNode() in try/catch for pooled SocketRefs
+// (lines 184-188) but omits try/catch for the non-pooled c.dht.socket branch
+// (line 177, hit whenever either peer bootstrapped as non-firewalled/open).
+// Because connectAndHolepunch() is invoked fire-and-forget at connect.js:128,
+// destroying a firewall-dropped reusableSocket reconnect emits an unavoidable
+// unhandledRejection (DHTError: REQUEST_DESTROYED) from connect.js:122 ->
+// dht-rpc/lib/session.js:42 -> dht-rpc/lib/io.js:497.
+// This guard is scoped strictly to the expected firewall-rejected cached-route
+// connects and forwards every other unhandledRejection to existing listeners.
+function isUpstreamRetryRouteDestroyed (err) {
+  if (!err || err.name !== 'DHTError' || err.code !== 'REQUEST_DESTROYED') return false
+  const stack = typeof err.stack === 'string' ? err.stack : ''
+  return /hyperdht[\\/]lib[\\/]connect\.js/.test(stack) && /dht-rpc[\\/]lib[\\/]session\.js/.test(stack)
+}
+
+async function withRetryRouteDestroyGuard (fn) {
+  const saved = process.rawListeners('unhandledRejection')
+  const firedOnce = new Set()
+  for (const listener of saved) process.removeListener('unhandledRejection', listener)
+  const guard = (reason, promise) => {
+    if (isUpstreamRetryRouteDestroyed(reason)) return
+    if (saved.length === 0) {
+      process.nextTick(() => { throw reason })
+      return
+    }
+    for (const listener of saved) {
+      if (typeof listener.listener === 'function') {
+        if (firedOnce.has(listener)) continue
+        firedOnce.add(listener)
+      }
+      listener.call(process, reason, promise)
+    }
+  }
+  process.on('unhandledRejection', guard)
+  try {
+    return await fn()
+  } finally {
+    // Drain microtasks and one immediate turn after stream 'close' so any
+    // rejection from connect.js:122 settles inside the guarded window.
+    await new Promise(resolve => setImmediate(resolve))
+    process.removeListener('unhandledRejection', guard)
+    for (const listener of saved) {
+      if (typeof listener.listener === 'function') {
+        if (!firedOnce.has(listener)) process.once('unhandledRejection', listener.listener)
+      } else {
+        process.on('unhandledRejection', listener)
+      }
+    }
+  }
+}
+
+async function waitStreamClose (s, { destroy = false, ms = 2000 } = {}) {
+  if (!s) return
+  const noop = () => {}
+  s.on('error', noop)
+  try {
+    if (!s.destroyed) {
+      const closed = new Promise(resolve => { s.once('close', resolve) })
+      if (destroy) {
+        try { s.destroy() } catch {}
+        await settleBounded(closed, ms)
+      } else {
+        // Let gracefully ended streams close naturally first so rawStream does not
+        // emit ECONNRESET and evict a cached SocketRoutes entry.
+        const naturalMs = Math.min(ms, 1000)
+        await settleBounded(closed, naturalMs)
+        if (!s.destroyed) {
+          try { s.destroy() } catch {}
+          await settleBounded(closed, Math.max(250, ms - naturalMs))
+        }
+      }
+    }
+  } finally {
+    s.removeListener('error', noop)
+  }
+}
+
+function runDhtStream (dht, pubBuf, opts, ms, label, wire, { destroyOnSuccess = false, keepOpenOnSuccess = false } = {}) {
   return new Promise((resolve, reject) => {
     const s = dht.connect(pubBuf, opts)
     let settled = false
@@ -124,8 +202,12 @@ function runDhtStream (dht, pubBuf, opts, ms, label, wire, { destroyOnSuccess = 
       if (settled) return
       settled = true
       clearTimeout(timer)
-      if (err || destroyOnSuccess) { try { s.destroy() } catch {} }
-      err ? reject(err) : resolve(val)
+      const done = () => (err ? reject(err) : resolve(val))
+      if (!err && keepOpenOnSuccess) {
+        done()
+        return
+      }
+      waitStreamClose(s, { destroy: Boolean(err || destroyOnSuccess), ms: 2000 }).finally(done)
     }
     const timer = setTimeout(() => finish(new Error(`${label} timeout`)), ms)
     timer.unref?.()
@@ -140,6 +222,7 @@ const httpOverDht = (dht, pub, opts, ms = 8000) => runDhtStream(dht, pub, opts, 
   s.on('data', c => chunks.push(c))
   s.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8'); finish(null, { status: Number(/^HTTP\/1\.\d (\d{3})/.exec(raw)?.[1] || 0), raw, rawSocket }) })
   s.on('error', err => finish(err))
+  s.on('close', () => finish(new Error('dht http stream closed before end')))
 })
 
 const redeemInviteOverDht = (dht, inv, opts, ms = 8000) => runDhtStream(dht, b4a.from(inv.listenerPublicKeyHex, 'hex'), opts, ms, 'invite redeem', (s, finish) => {
@@ -153,11 +236,13 @@ const redeemInviteOverDht = (dht, inv, opts, ms = 8000) => runDhtStream(dht, b4a
 const openHeldStream = (dht, pub, opts, ms = 6000) => runDhtStream(dht, pub, opts, ms, 'held stream', (s, finish) => {
   s.once('open', () => { s.write(GET_STATUS); s.once('data', () => { s.on('error', () => {}); finish(null, s) }) })
   s.once('error', err => finish(err))
-})
+  s.once('close', () => finish(new Error('held stream closed early')))
+}, { keepOpenOnSuccess: true })
 
 const connectExpectError = (dht, pub, opts, ms = 4000) => runDhtStream(dht, pub, opts, ms, 'connect error', (s, finish) => {
   s.once('error', err => finish(null, err))
   s.once('open', () => finish(null, null))
+  s.once('close', () => finish(null, new Error('stream closed without error')))
 }, { destroyOnSuccess: true }).catch(err => err)
 
 function instrumentHandshakes (dht) {
@@ -199,10 +284,11 @@ async function assertSequentialRouteReuse (clientDht, srvPubBuf, connectOpts, { 
 
 async function createHarness (prefix, { nodes = 4 } = {}) {
   const tmp = mkTempDir(prefix)
-  const procs = []; const dhts = []; const streams = []
+  const procs = []; const dhts = []; const streams = new Set()
   let tn = null; let gw = null
   const cleanup = async () => {
-    for (const s of streams) { try { s.destroy() } catch {} }
+    await Promise.all([...streams].map(s => waitStreamClose(s, { destroy: true, ms: 2000 })))
+    streams.clear()
     await Promise.all(procs.map(p => p.stop()))
     await Promise.all(dhts.map(d => settleBounded(d.destroy(), 5000)))
     if (gw) await settleBounded(gw.close(), 3000)
@@ -217,7 +303,7 @@ async function createHarness (prefix, { nodes = 4 } = {}) {
   const bootstrapStr = tn.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
   return {
     tmp, gw, bootstrapStr,
-    trackStream: s => (streams.push(s), s),
+    trackStream: s => (streams.add(s), s),
     startServer (stateDir, { hookOpts = null, env = {} } = {}) {
       const args = []
       if (hookOpts) {
@@ -250,6 +336,12 @@ async function createHarness (prefix, { nodes = 4 } = {}) {
     },
     async makeClientDht (extra = {}) {
       const d = new DHT({ bootstrap: tn.bootstrap, host: '127.0.0.1', ...extra })
+      const origConnect = d.connect.bind(d)
+      d.connect = (...args) => {
+        const s = origConnect(...args)
+        streams.add(s)
+        return s
+      }
       dhts.push(d)
       await withTimeout(d.ready(), 10_000, 'clientDht.ready')
       return d
@@ -451,7 +543,9 @@ test('testnet: firewall, revocation over cached route, PEER_BUSY cap recovery, l
     assert.ok(clientDht._socketPool.routes.get(srvPubBuf) && readJsonOr(routesFile, []).includes(cliPubHex))
 
     // 2. Unpaired key over same clientDht (with cached route) is rejected by firewall (logged + absent from server routes)
-    await assert.rejects(() => httpOverDht(clientDht, srvPubBuf, { keyPair: unpairedKp, reusableSocket: true, localConnection: false }, 2000))
+    await withRetryRouteDestroyGuard(() =>
+      assert.rejects(() => httpOverDht(clientDht, srvPubBuf, { keyPair: unpairedKp, reusableSocket: true, localConnection: false }, 2000))
+    )
     assert.ok(await waitFor(() => srv.logs().includes(`rejected unpaired key ${unpairedPubHex.slice(0, 8)}`), 3000), `expected firewall log: ${srv.logs()}`)
     assert.ok(!readJsonOr(routesFile, []).includes(unpairedPubHex))
 
@@ -462,7 +556,9 @@ test('testnet: firewall, revocation over cached route, PEER_BUSY cap recovery, l
     const cachedRoute = clientDht._socketPool.routes.get(srvPubBuf)
     assert.ok(cachedRoute, 'route must still be cached before revoked reconnect')
     const attemptsBefore = attempts.length
-    await assert.rejects(() => httpOverDht(clientDht, srvPubBuf, cliOpts, 2000))
+    await withRetryRouteDestroyGuard(() =>
+      assert.rejects(() => httpOverDht(clientDht, srvPubBuf, cliOpts, 2000))
+    )
     assert.ok(attempts.slice(attemptsBefore).some(a => a.host === cachedRoute.address.host && a.port === cachedRoute.address.port))
     assert.ok(await waitFor(() => srv.logs().includes(`rejected unpaired key ${cliPubHex.slice(0, 8)}`), 3000), `expected revocation log: ${srv.logs()}`)
 
@@ -478,8 +574,7 @@ test('testnet: firewall, revocation over cached route, PEER_BUSY cap recovery, l
     assert.equal(thirdErr?.code, 'PEER_BUSY', `expected PEER_BUSY, got: ${thirdErr?.code || thirdErr?.message || thirdErr}`)
     h.gw.setHoldResponses(false)
     h.gw.releaseHeld()
-    held1.destroy()
-    held2.destroy()
+    await Promise.all([waitStreamClose(held1, { destroy: true }), waitStreamClose(held2, { destroy: true })])
     assert.ok(await h.waitForStatus(stateDir, st => st.connections === 0, 5000), 'server must clear closed streams')
     assert.equal((await httpOverDht(clientDht, srvPubBuf, cliOpts)).status, 200, 'client must recover after saturated streams close')
 
