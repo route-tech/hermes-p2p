@@ -2168,6 +2168,12 @@ export function normalizeStatusNat (stDoc) {
   return { firewalled, nat_type: natType }
 }
 
+export function normalizeStatusKeepalives (stDoc) {
+  if (!stDoc || typeof stDoc !== 'object') return null
+  const k = stDoc.keepalives
+  return typeof k === 'number' && Number.isInteger(k) && k >= 0 ? k : null
+}
+
 // ---------- Allowlist / revoked mutations (under .allow.lock) ----------
 
 export function bumpAllowRev (lines) {

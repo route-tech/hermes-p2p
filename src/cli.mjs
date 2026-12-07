@@ -25,6 +25,7 @@ import {
   discoverForbiddenHomes,
   inspectSeed,
   maybeReexecAsKeyHolder,
+  normalizeStatusKeepalives,
   normalizeStatusNat,
   openRegularReadSafe,
   pairDevice,
@@ -1317,6 +1318,7 @@ export async function main (argv = process.argv.slice(2), io = {}) {
         const nodes = Array.isArray(stDoc.nodes) ? stDoc.nodes : []
         const okNodes = nodes.filter(n => n && typeof n === 'object' && n.ok).length
         const nat = normalizeStatusNat(stDoc)
+        const keepalives = normalizeStatusKeepalives(stDoc)
         console.log(`status_ts:    ${stDoc.ts || '?'} (${ageTxt}${staleTxt})`)
         console.log(`dht:          ${stDoc.dht || '?'} (announced=${stDoc.announced}, bootstrap ${okNodes}/${nodes.length})`)
         if (nat.nat_type !== null || nat.firewalled !== null) {
@@ -1326,6 +1328,9 @@ export async function main (argv = process.argv.slice(2), io = {}) {
         }
         console.log(`tickets:      ${stDoc.tickets || '?'} (api_port=${stDoc.api_port})`)
         console.log(`connections:  ${stDoc.connections ?? 0}`)
+        if (keepalives !== null) {
+          console.log(`keepalives:   ${keepalives}`)
+        }
         if (wantCfgSha && stDoc.config_sha !== wantCfgSha) {
           console.log('config_sync:  MISMATCH (restart instance to apply bootstrap changes)')
         }

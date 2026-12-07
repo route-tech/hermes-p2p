@@ -28,7 +28,7 @@ Paired clients never hold a persistent gateway credential. For each request or W
 ### Path & Header Sanitization
 - Requests with `Origin` or `Sec-Fetch-Site` headers → **`403 Forbidden`**.
 - Requests nominating protected headers (`content-length`, `transfer-encoding`, `host`, `content-type`) in `Connection` → **`400 Bad Request`**.
-- Request targets must start with `/api/`, must not contain `//` prefix, `\`, `://`, `#`, control characters, or `.`/`..`/encoded-slash path segments → **`403 Forbidden`** (or `400` on invalid percent-encoding).
+- Request targets must start with `/api/` (or match the exact relay-local keepalive endpoint `/_hermes-p2p/v1/keepalive` for HTTP `GET`, documented below), must not contain `//` prefix, `\`, `://`, `#`, control characters, or `.`/`..`/encoded-slash path segments → **`403 Forbidden`** (or `400` on invalid percent-encoding).
 - Duplicate `?profile=` query parameters → **`400 Bad Request`**.
 - Stripped before forwarding: `x-hermes-gateway-ticket`, `x-hermes-session-token`, `authorization`, `cookie`, `forwarded`, `x-forwarded-*`, `expect`, `keep-alive`, `te`, `proxy-connection`, `trailer`, RFC 9110 §7.6.1 hop-by-hop headers nominated in `Connection`, and the `?token=` query parameter (other query parameters are preserved).
 
@@ -50,6 +50,29 @@ Paired clients never hold a persistent gateway credential. For each request or W
 ### JSON `body.profile` Inspection & Streaming Uploads
 - When a `native-http` request has no URL profile and a JSON (or empty) `Content-Type` on a route not in `SKIP_JSON_BODY_INSPECT_PATHS` (`image-upload`, `files/upload`, `audio/transcribe`, `ops/transfer/chunk`), `server.mjs` buffers up to `P2P_MAX_JSON_BODY_BYTES` (default 10 MiB; `/api/sessions/import`: 26 MiB) within a process-wide memory budget (`P2P_MAX_TOTAL_BUFFERED_BYTES=96 MiB`, charged at 3×) to inspect `body.profile`.
 - Non-buffered streaming uploads use a dedicated per-request upstream connection with `Expect: 100-continue` (fallback `P2P_CONTINUE_FALLBACK_MS=5000`), relaying pre-body and mid-body gateway rejections cleanly with `Connection: close`.
+
+### Relay-Local Keepalive Endpoint (Additive v1 Extension, Optional)
+Clients using HyperDHT `reusableSocket` may open one long-lived keepalive stream per connected gateway to keep the punched UDX socket and cached `SocketRoutes` entry from closing during idle gaps (HyperDHT's `LINGER_TIME` closes idle punched sockets after 3 s) and to keep NAT / carrier-grade NAT UDP mappings fresh.
+
+- **Endpoint:** `GET /_hermes-p2p/v1/keepalive` (exact path, no query string, no trailing slash). The `/_hermes-p2p/v1/` prefix is reserved for relay-local endpoints and can never collide with proxied Hermes `/api/*` routes.
+- **Admission & request rules:**
+  - Admitted (allowlisted) peers only (enforced at the HyperDHT Noise/firewall layer and re-checked in the HTTP layer).
+  - Handled directly by `src/server.mjs` before any ticket mint or upstream connection — never contacts the ticketer or upstream Hermes gateway, and remains available even if the ticketer or gateway is down.
+  - Same origin/framing validation as proxied routes (`Origin` / `Sec-Fetch-Site` → `403 Forbidden`; protected headers nominated in `Connection` → `400 Bad Request`; WebSocket `Upgrade` → `403 Forbidden`).
+  - Method must be `GET` (other methods → `405 Method Not Allowed`).
+  - No query string (`400 Bad Request`) and **no request body** (`Transfer-Encoding` or non-zero `Content-Length` → `400 Bad Request`; absent body or `Content-Length: 0` accepted).
+- **Response:**
+  - Status: `200 OK`
+  - Headers: `Content-Type: text/plain`, `Cache-Control: no-store`, `Connection: close`, and `Transfer-Encoding: chunked` on HTTP/1.1.
+  - Body: immediately writes a short LF-terminated heartbeat line (`ok\n`), then writes `ok\n` every `P2P_KEEPALIVE_INTERVAL_MS` (default `15000` ms / 15 s; env-tunable, clamped to `100`–`60000` ms) until the client closes, the stream is replaced, the peer is revoked, or the server shuts down. Clients should treat any received heartbeat line/bytes on the `200 text/plain` stream as liveness.
+- **Limits & teardown:**
+  - **Per-peer concurrency cap:** at most `P2P_KEEPALIVE_MAX_PER_PEER` concurrent keepalives per peer (default `2`, bounded `1`–`2`). Opening a new keepalive beyond the cap replaces the **oldest** keepalive for that peer; the server stops heartbeats on the replaced stream and ends it gracefully with chunked EOF (`0\r\n\r\n` + FIN, with a bounded fallback abort of `min(P2P_LINGER_CLOSE_MS, 2000)` ms for unresponsive peers) so live `reusableSocket` clients do not receive `ECONNRESET` or evict their cached route. Clients should normally hold 1 keepalive per gateway (briefly 2 during make-before-break rotation).
+  - **Stream quota & status:** every active keepalive counts toward `P2P_MAX_STREAMS_PER_PEER` and `connections` in `status.json`, and is reported separately as `keepalives` in `status.json` and `hermes-p2p status`.
+  - **Revocation & shutdown:** peer revocation (unpair / `revoked.txt` / fail-closed auth) and server shutdown destroy active keepalive streams immediately via the existing stream teardown path.
+  - **Backpressure:** if a client stops reading and stays backpressured for 3 consecutive heartbeat intervals, the server aborts the stalled keepalive stream.
+- **Old-server compatibility & client fallback:**
+  - Older `hermes-p2p` servers (e.g., `v1.0.0-rc.4` and earlier) reject all non-`/api/` paths before ticket minting and return **`403 Forbidden`** (`Content-Type: text/plain; charset=utf-8`, body `Forbidden\n`, `Connection: close`) for `GET /_hermes-p2p/v1/keepalive`.
+  - Clients MUST treat a `403` (or `404` / `405`) response on `GET /_hermes-p2p/v1/keepalive` as "keepalive unsupported on this server", stop requesting keepalive for the current session (do not retry in a tight loop and do **not** misinterpret that `403` as peer revocation — revoked peers are rejected at the HyperDHT firewall before HTTP), and fall back cleanly to normal on-demand REST/WS streams.
 
 ---
 

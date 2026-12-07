@@ -52,9 +52,11 @@ const SMOKE_PUB_HEX = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f
 
 const PEER_KEY = Symbol('p2pPeerHex')
 const CANCEL_SET = Symbol('p2pCancelSet')
+const PAIR_CLOSE_SET = Symbol('p2pPairCloseSet')
 const ABORT_STREAM = Symbol('p2pAbortStream')
 const STOP_REQ_FORWARD = Symbol('p2pStopReqForward')
 const CONN_CLOSING = Symbol('p2pConnClosing')
+const CONN_LOGGED = Symbol('p2pConnLogged')
 const UPGRADED = Symbol('p2pUpgraded')
 const HTTP_IN_FLIGHT = Symbol('p2pHttpInFlight')
 
@@ -71,8 +73,26 @@ function envInt (name, fallback, min = 1) {
   return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback
 }
 
+function envIntClamped (name, fallback, min, max) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n) || Math.floor(n) < 1) return fallback
+  return Math.min(max, Math.max(min, Math.floor(n)))
+}
+
+const DEBUG_ENABLED = process.env.P2P_DEBUG === '1' || process.env.P2P_DEBUG === 'true'
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 const warn = (...a) => console.error(new Date().toISOString(), 'WARN:', ...a)
+const debug = (...a) => {
+  if (DEBUG_ENABLED) console.log(new Date().toISOString(), 'DEBUG:', ...a)
+}
+
+function logConnOnce (sock, peerHex) {
+  if (!sock || sock[CONN_LOGGED]) return
+  sock[CONN_LOGGED] = true
+  if (peerHex) log('connection from', peerHex.slice(0, 8))
+}
 
 // ---------- --smoke-test (offline, build-time verification) ----------
 async function runSmokeTest () {
@@ -142,6 +162,13 @@ const BUFFER_MEM_FACTOR = 3
 const MAX_PROFILE_LEN = 256
 const HALF_CLOSE_IDLE_MS = envInt('P2P_HALF_CLOSE_IDLE_MS', 30000, 100)
 const LINGER_CLOSE_MS = envInt('P2P_LINGER_CLOSE_MS', 8000, 50)
+// Relay-local keepalive endpoint (additive v1 extension; never touches ticketer or upstream).
+const KEEPALIVE_PATH = '/_hermes-p2p/v1/keepalive'
+const KEEPALIVE_LINE = 'ok\n'
+const KEEPALIVE_INTERVAL_MS = envIntClamped('P2P_KEEPALIVE_INTERVAL_MS', 15000, 100, 60000)
+const KEEPALIVE_MAX_PER_PEER = envIntClamped('P2P_KEEPALIVE_MAX_PER_PEER', 2, 1, 2)
+const KEEPALIVE_REPLACE_LINGER_MS = Math.min(LINGER_CLOSE_MS, 2000)
+const KEEPALIVE_STATUS_MIN_INTERVAL_MS = 250
 // Compatibility fallback for non-uvicorn servers that ignore Expect: 100-continue; uvicorn
 // emits 100 Continue on first receive() or rejects pre-body without 100 Continue.
 const CONTINUE_FALLBACK_MS = envInt('P2P_CONTINUE_FALLBACK_MS', 5000, 10)
@@ -520,6 +547,35 @@ function removePreAuth (pre) {
   }
 }
 let totalConnections = 0
+// Map<peerHex, Set<ka>> in FIFO insertion order so oldest keepalive is always first.
+const activeKeepalives = new Map()
+let totalKeepalives = 0
+let keepaliveStatusTimer = null
+let lastKeepaliveStatusWriteAt = 0
+let revokingPeers = false
+
+function scheduleKeepaliveStatusWrite () {
+  if (shuttingDown || revokingPeers) return
+  const now = Date.now()
+  if (now - lastKeepaliveStatusWriteAt >= KEEPALIVE_STATUS_MIN_INTERVAL_MS) {
+    if (keepaliveStatusTimer) {
+      clearTimeout(keepaliveStatusTimer)
+      keepaliveStatusTimer = null
+    }
+    lastKeepaliveStatusWriteAt = now
+    writeStatus()
+    return
+  }
+  if (keepaliveStatusTimer) return
+  const wait = Math.max(10, KEEPALIVE_STATUS_MIN_INTERVAL_MS - (now - lastKeepaliveStatusWriteAt))
+  keepaliveStatusTimer = setTimeout(() => {
+    keepaliveStatusTimer = null
+    if (shuttingDown || revokingPeers) return
+    lastKeepaliveStatusWriteAt = Date.now()
+    writeStatus()
+  }, wait)
+  if (keepaliveStatusTimer.unref) keepaliveStatusTimer.unref()
+}
 
 function trackPeerConn (peerHex, pair) {
   let set = activePeers.get(peerHex)
@@ -539,18 +595,23 @@ function untrackPeerConn (peerHex, pair) {
 }
 
 function revokeDisallowedPeers () {
-  for (const pre of [...preAuthStreams]) {
-    if (isPeerAllowed(pre.peerHex)) continue
-    pre.evict('revoked')
-  }
-  for (const [peerHex, set] of activePeers.entries()) {
-    if (isPeerAllowed(peerHex)) continue
-    const count = set.size
-    for (const pair of [...set]) {
-      pair.revoked = true
-      pair.abort()
+  revokingPeers = true
+  try {
+    for (const pre of [...preAuthStreams]) {
+      if (isPeerAllowed(pre.peerHex)) continue
+      pre.evict('revoked')
     }
-    log(`revoked ${count} live connection(s) for peer ${peerHex.slice(0, 8)}`)
+    for (const [peerHex, set] of activePeers.entries()) {
+      if (isPeerAllowed(peerHex)) continue
+      const count = set.size
+      for (const pair of [...set]) {
+        pair.revoked = true
+        pair.abort()
+      }
+      log(`revoked ${count} live connection(s) for peer ${peerHex.slice(0, 8)}`)
+    }
+  } finally {
+    revokingPeers = false
   }
 }
 
@@ -820,6 +881,10 @@ let lastReportedFirewalled = true
 let lastReportedNatType = 'unknown'
 
 function writeStatus () {
+  if (keepaliveStatusTimer) {
+    clearTimeout(keepaliveStatusTimer)
+    keepaliveStatusTimer = null
+  }
   const nat = classifyDhtNat(dhtInstance)
   lastReportedFirewalled = nat.firewalled
   lastReportedNatType = nat.nat_type
@@ -844,6 +909,7 @@ function writeStatus () {
     pending_invites: snapshotPendingInvites(),
     bad_lines: allowState.ok ? allowState.badLines : 0,
     connections: totalConnections,
+    keepalives: totalKeepalives,
     last_error: status.lastError
   }
   const tmp = path.join(stateDir, `.status.json.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
@@ -1404,7 +1470,7 @@ const PROTECTED_REQUEST_HEADERS = new Set([
   'content-type'
 ])
 
-function validateIncoming (req) {
+function validateIncoming (req, { allowRelayLocal = false } = {}) {
   if ('origin' in req.headers || 'sec-fetch-site' in req.headers) {
     return { ok: false, status: 403 }
   }
@@ -1434,7 +1500,7 @@ function validateIncoming (req) {
   if (u.origin !== 'http://127.0.0.1') {
     return { ok: false, status: 403 }
   }
-  // Reject dot-segments and encoded slash/backslash tricks before checking /api/ prefix.
+  // Reject dot-segments and encoded slash/backslash tricks before checking route prefix.
   const rawPathOnly = rawUrl.split('?', 1)[0]
   for (const seg of rawPathOnly.split('/')) {
     if (!seg) continue
@@ -1443,6 +1509,12 @@ function validateIncoming (req) {
     if (dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\') || CTL_RE.test(dec)) {
       return { ok: false, status: 403 }
     }
+  }
+  if (allowRelayLocal && rawPathOnly === KEEPALIVE_PATH) {
+    if (rawUrl !== KEEPALIVE_PATH) {
+      return { ok: false, status: 400 }
+    }
+    return { ok: true, relayLocal: 'keepalive', url: u, cleanTarget: KEEPALIVE_PATH }
   }
   if (!u.pathname.startsWith('/api/')) {
     return { ok: false, status: 403 }
@@ -1968,6 +2040,228 @@ function connectToProxy (peerHex, pair) {
   })
 }
 
+function handleKeepaliveRequest (req, res, srvSock, peerHex, cancelSet, decInFlight) {
+  const rejectWith = (code) => {
+    sendHttpError(req, res, code, decInFlight)
+    decInFlight()
+  }
+
+  if (!peerHex || shuttingDown || !isPeerAllowed(peerHex) || !srvSock || srvSock.destroyed || !srvSock.writable) {
+    return rejectWith(shuttingDown ? 503 : 403)
+  }
+  if ((req.method || '').toUpperCase() !== 'GET') {
+    return rejectWith(405)
+  }
+  if ('transfer-encoding' in req.headers) {
+    return rejectWith(400)
+  }
+  const clRaw = req.headers['content-length']
+  if (clRaw !== undefined) {
+    const clStr = Array.isArray(clRaw) ? '' : String(clRaw).trim()
+    if (!/^0+$/.test(clStr)) {
+      return rejectWith(400)
+    }
+  }
+
+  req.resume()
+  if (res.destroyed || res.writableEnded || srvSock.destroyed || !srvSock.writable) {
+    decInFlight()
+    return
+  }
+
+  const pairCloseSet = srvSock[PAIR_CLOSE_SET] || null
+  const prefix = peerHex.slice(0, 8)
+  const existingSet = activeKeepalives.get(peerHex)
+  if (existingSet) {
+    while (existingSet.size >= KEEPALIVE_MAX_PER_PEER) {
+      const oldest = existingSet.values().next().value
+      if (!oldest) break
+      oldest.replace({ skipStatusWrite: true })
+    }
+  }
+
+  let closed = false
+  let replaced = false
+  let tracked = false
+  let intervalTimer = null
+  let replaceTimer = null
+  let stalledTicks = 0
+
+  const clearTimers = () => {
+    if (intervalTimer) { clearInterval(intervalTimer); intervalTimer = null }
+    if (replaceTimer) { clearTimeout(replaceTimer); replaceTimer = null }
+  }
+
+  const untrack = ({ skipStatusWrite = false } = {}) => {
+    if (!tracked) return
+    tracked = false
+    const set = activeKeepalives.get(peerHex)
+    if (set && set.delete(ka)) {
+      totalKeepalives = Math.max(0, totalKeepalives - 1)
+      if (set.size === 0) activeKeepalives.delete(peerHex)
+      if (!skipStatusWrite) scheduleKeepaliveStatusWrite()
+    }
+  }
+
+  const detachListeners = () => {
+    req.removeListener('aborted', onReqAborted)
+    req.removeListener('error', onReqError)
+    res.removeListener('drain', onResDrain)
+    res.removeListener('error', onResError)
+    res.removeListener('close', onResClose)
+    srvSock.removeListener('close', onSockClose)
+    if (cancelSet) cancelSet.delete(onCancel)
+    if (pairCloseSet) pairCloseSet.delete(onPairClose)
+  }
+
+  const finalize = () => {
+    clearTimers()
+    detachListeners()
+    decInFlight()
+  }
+
+  const abort = (reason = 'closed', { skipStatusWrite = false } = {}) => {
+    if (closed) {
+      finalize()
+      try { if (!res.destroyed) res.destroy() } catch {}
+      try { srvSock[ABORT_STREAM]?.() } catch {}
+      if (replaced && !skipStatusWrite) scheduleKeepaliveStatusWrite()
+      return
+    }
+    closed = true
+    untrack({ skipStatusWrite })
+    finalize()
+    debug('keepalive close', prefix, `(${reason})`)
+    try { if (!res.destroyed) res.destroy() } catch {}
+    try { srvSock[ABORT_STREAM]?.() } catch {}
+  }
+
+  const replace = ({ skipStatusWrite = false } = {}) => {
+    if (closed) return
+    closed = true
+    replaced = true
+    if (intervalTimer) { clearInterval(intervalTimer); intervalTimer = null }
+    untrack({ skipStatusWrite })
+    debug('keepalive close', prefix, '(replaced)')
+    // End gracefully with chunked EOF + Connection: close so live reusableSocket clients
+    // do not get ECONNRESET and evict their cached SocketRoutes entry. Keep onPairClose/onCancel
+    // armed with a bounded fallback abort to tear down dead/zombie peers promptly.
+    srvSock[CONN_CLOSING] = true
+    decInFlight()
+    try {
+      if (!res.destroyed && !res.writableEnded) {
+        res.end()
+      }
+    } catch {
+      finalize()
+      try { srvSock[ABORT_STREAM]?.() } catch {}
+      scheduleKeepaliveStatusWrite()
+      return
+    }
+    replaceTimer = setTimeout(() => {
+      replaceTimer = null
+      finalize()
+      try { srvSock[ABORT_STREAM]?.() } catch {}
+      scheduleKeepaliveStatusWrite()
+    }, KEEPALIVE_REPLACE_LINGER_MS)
+    if (replaceTimer.unref) replaceTimer.unref()
+  }
+
+  const onCancel = () => {
+    const reason = shuttingDown ? 'shutdown' : (!isPeerAllowed(peerHex) ? 'revoked' : 'client_closed')
+    abort(reason)
+  }
+  const onPairClose = () => {
+    if (!closed) {
+      const reason = shuttingDown ? 'shutdown' : (!isPeerAllowed(peerHex) ? 'revoked' : 'client_closed')
+      closed = true
+      untrack()
+      finalize()
+      debug('keepalive close', prefix, `(${reason})`)
+    } else {
+      finalize()
+      if (replaced) scheduleKeepaliveStatusWrite()
+    }
+  }
+  const onReqAborted = () => {
+    if (!closed) abort('client_closed')
+  }
+  const onReqError = () => {
+    if (!closed) abort('stream_error')
+  }
+  const onResDrain = () => { stalledTicks = 0 }
+  const onResError = () => {
+    if (!closed) abort('write_error')
+  }
+  const onResClose = () => {
+    if (closed) return
+    const reason = shuttingDown ? 'shutdown' : (!isPeerAllowed(peerHex) ? 'revoked' : 'client_closed')
+    closed = true
+    untrack()
+    finalize()
+    debug('keepalive close', prefix, `(${reason})`)
+  }
+  const onSockClose = () => {
+    if (!closed) onResClose()
+  }
+
+  const ka = { peerHex, replace, abort }
+  let peerSet = activeKeepalives.get(peerHex)
+  if (!peerSet) {
+    peerSet = new Set()
+    activeKeepalives.set(peerHex, peerSet)
+  }
+  peerSet.add(ka)
+  tracked = true
+  totalKeepalives++
+
+  if (cancelSet) cancelSet.add(onCancel)
+  if (pairCloseSet) pairCloseSet.add(onPairClose)
+  req.once('aborted', onReqAborted)
+  req.once('error', onReqError)
+  res.on('drain', onResDrain)
+  res.once('error', onResError)
+  res.once('close', onResClose)
+  srvSock.once('close', onSockClose)
+
+  try {
+    res.writeHead(200, {
+      'content-type': 'text/plain',
+      'cache-control': 'no-store',
+      connection: 'close'
+    })
+    res.write(KEEPALIVE_LINE)
+  } catch {
+    abort('write_error')
+    return
+  }
+
+  debug('keepalive open', prefix)
+  scheduleKeepaliveStatusWrite()
+
+  intervalTimer = setInterval(() => {
+    if (closed || shuttingDown || !isPeerAllowed(peerHex) || res.destroyed || res.writableEnded || srvSock.destroyed || !srvSock.writable) {
+      const reason = shuttingDown ? 'shutdown' : (!isPeerAllowed(peerHex) ? 'revoked' : 'client_closed')
+      abort(reason)
+      return
+    }
+    if (res.writableNeedDrain || srvSock.writableLength > 4096) {
+      stalledTicks++
+      if (stalledTicks >= 3) {
+        abort('stalled')
+      }
+      return
+    }
+    stalledTicks = 0
+    try {
+      res.write(KEEPALIVE_LINE)
+    } catch {
+      abort('write_error')
+    }
+  }, KEEPALIVE_INTERVAL_MS)
+  if (intervalTimer.unref) intervalTimer.unref()
+}
+
 async function handleProxyRequest (req, res) {
   const srvSock = req.socket
   // Never process a pipelined request after an error/closing response on this connection (R3#3).
@@ -1984,6 +2278,13 @@ async function handleProxyRequest (req, res) {
     inFlightDec = true
     if (srvSock) srvSock[HTTP_IN_FLIGHT] = Math.max(0, (srvSock[HTTP_IN_FLIGHT] || 1) - 1)
   }
+
+  const v = validateIncoming(req, { allowRelayLocal: true })
+  if (v.ok && v.relayLocal === 'keepalive') {
+    handleKeepaliveRequest(req, res, srvSock, peerHex, cancelSet, decInFlight)
+    return
+  }
+  logConnOnce(srvSock, peerHex)
 
   let cancelled = false
   let earlyRelaying = false
@@ -2081,7 +2382,6 @@ async function handleProxyRequest (req, res) {
   res.once('close', onResClose)
 
   try {
-    const v = validateIncoming(req)
     if (!v.ok) {
       return sendHttpError(req, res, v.status, onErrorDetach)
     }
@@ -2345,6 +2645,7 @@ const rawProxyServer = net.createServer({ allowHalfOpen: true }, srvSock => {
     entry.pair.cancelConnect = null
     srvSock[PEER_KEY] = entry.peerHex
     srvSock[CANCEL_SET] = new Set()
+    srvSock[PAIR_CLOSE_SET] = new Set()
     if (rest.length > 0) srvSock.unshift(rest)
     proxy.emit('connection', srvSock)
     srvSock.resume()
@@ -2363,6 +2664,7 @@ async function handleProxyUpgrade (req, socket, head) {
   }
   const peerHex = socket?.[PEER_KEY] || null
   const cancelSet = socket?.[CANCEL_SET] || null
+  logConnOnce(socket, peerHex)
   let cancelled = false
   let up = null
   let pump = null
@@ -2849,10 +3151,17 @@ function createDhtServer () {
         return
       }
 
-      log('connection from', prefix)
       let streamEndedEarly = Boolean(stream.readableEnded)
       stream.once('end', () => { streamEndedEarly = true })
       let pump = null
+      const runPairClose = () => {
+        const set = pair.srvSock?.[PAIR_CLOSE_SET]
+        if (!set) return
+        for (const fn of [...set]) {
+          try { fn() } catch {}
+        }
+        set.clear()
+      }
       const pair = {
         stream,
         local: null,
@@ -2874,6 +3183,7 @@ function createDhtServer () {
               try { fn() } catch {}
             }
           }
+          runPairClose()
           if (pump) {
             pump.abort()
           } else {
@@ -2924,6 +3234,7 @@ function createDhtServer () {
             if (pair.closed) return
             pair.closed = true
             untrackPeerConn(peerHex, pair)
+            runPairClose()
           },
           onAbort: () => pair.abort()
         })
@@ -3908,6 +4219,7 @@ function cleanupSync () {
   if (ticketerTimer) clearTimeout(ticketerTimer)
   if (listenRetryTimer) clearTimeout(listenRetryTimer)
   if (announcePollTimer) clearInterval(announcePollTimer)
+  if (keepaliveStatusTimer) { clearTimeout(keepaliveStatusTimer); keepaliveStatusTimer = null }
   if (ticketer) killTicketer(ticketer, 'shutdown')
   for (const entry of inviteListeners.values()) {
     entry.closing = true
@@ -3932,6 +4244,13 @@ function cleanupSync () {
     }
   }
   activePeers.clear()
+  for (const set of activeKeepalives.values()) {
+    for (const ka of [...set]) {
+      try { ka.abort('shutdown', { skipStatusWrite: true }) } catch {}
+    }
+  }
+  activeKeepalives.clear()
+  totalKeepalives = 0
   for (const entry of pendingProxyConns.values()) {
     if (entry.timer) clearTimeout(entry.timer)
     try { entry.local?.destroy() } catch {}

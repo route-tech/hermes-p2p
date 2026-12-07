@@ -67,6 +67,7 @@ Written atomically by `src/server.mjs` (freshness threshold: `180` seconds):
   "pending_invites": [{ "id": "...", "label": "...", "expires_at": 1767226200, "listening": true }],
   "bad_lines": 0,
   "connections": 0,
+  "keepalives": 0,
   "last_error": null
 }
 ```
@@ -74,6 +75,8 @@ Written atomically by `src/server.mjs` (freshness threshold: `180` seconds):
 Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the sidecar is **failing closed** and denying all peers.
 
 `firewalled` (boolean) and `nat_type` (`"open"` | `"consistent"` | `"random"` | `"unknown"`) are additive schema v1 fields derived from the HyperDHT node's firewall state and NAT sampler (`dht.firewalled`, `dht.host`, `dht.port`, `dht.randomized`), without exposing external IP addresses, ports, keys, or secrets. Older sidecars omit them; `hermes-p2p status` surfaces them under `sidecar` (`--json`) and `nat:` (human output), and `hermes-p2p doctor` emits a `WARN` hint on `p2p.dht` when `nat_type` is `"random"`.
+
+`keepalives` (non-negative integer) is an additive schema v1 field reporting the count of currently open relay-local keepalive streams (`GET /_hermes-p2p/v1/keepalive`); keepalive streams are also included in `connections` and count toward `P2P_MAX_STREAMS_PER_PEER`. Older sidecars omit it; `hermes-p2p status` surfaces it under `sidecar.keepalives` (`--json`) and `keepalives:` (human output).
 
 ---
 
@@ -85,7 +88,7 @@ Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the
 - `HERMES_P2P_BOOTSTRAP` — comma-separated DHT bootstrap list (`host:port` or `ipv4@host:port`)
 - `HERMES_P2P_UID` / `HERMES_P2P_GID` — numeric key-holder UID/GID in Docker mode
 - `P2P_HERMES_BIN` / `HERMES_BIN` — Hermes CLI path invoked by `ticket-relay.mjs`
-- `P2P_*` runtime tuning knobs (`P2P_HOST`, `P2P_ALLOW_POLL_MS`, `P2P_PING_INTERVAL_MS`, `P2P_WATCHDOG_SECS`, `P2P_MAX_STREAMS_PER_PEER`, `P2P_PRE_AUTH_*`, `P2P_MAX_TICKETER_LINE_BYTES`, `P2P_CONTINUE_FALLBACK_MS`, `P2P_LINGER_CLOSE_MS`, `P2P_MAX_TOTAL_BUFFERED_BYTES`, `P2P_INVITE_*`)
+- `P2P_*` runtime tuning knobs (`P2P_HOST`, `P2P_ALLOW_POLL_MS`, `P2P_PING_INTERVAL_MS`, `P2P_WATCHDOG_SECS`, `P2P_MAX_STREAMS_PER_PEER`, `P2P_PRE_AUTH_*`, `P2P_MAX_TICKETER_LINE_BYTES`, `P2P_CONTINUE_FALLBACK_MS`, `P2P_LINGER_CLOSE_MS`, `P2P_MAX_TOTAL_BUFFERED_BYTES`, `P2P_KEEPALIVE_INTERVAL_MS`, `P2P_KEEPALIVE_MAX_PER_PEER`, `P2P_DEBUG`, `P2P_INVITE_*`)
 
 ---
 
