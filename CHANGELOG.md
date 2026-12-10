@@ -4,6 +4,8 @@ All notable changes to `hermes-p2p` will be documented in this file.
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.0.0-rc.6] - 2026-12-10
 ### Added
 - Added an optional, relay-local loopback TCP forwarding endpoint (`GET /_hermes-p2p/v1/tcp/<port>` with `Connection: Upgrade` and `Upgrade: hermes-p2p-tcp`, implemented in `src/forward.mjs` and wired into `src/server.mjs`) so paired Hermes Native clients can reach localhost dev servers (including HTTP/1.1 keep-alive and WebSocket/HMR) over the gateway's existing HyperDHT route with zero new holepunches, no open host ports, and no gateway ticket minting.
   - Replies `101 Switching Protocols` after connecting to literal `127.0.0.1:<port>` (with a single `::1:<port>` fallback on `ECONNREFUSED`), then pumps raw bidirectional TCP bytes via `pumpBidirectional` without byte caps or feeding the gateway loopback watchdog (`noteLoopbackResult`).
