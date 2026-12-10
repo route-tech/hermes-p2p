@@ -25,6 +25,7 @@ import {
   discoverForbiddenHomes,
   inspectSeed,
   maybeReexecAsKeyHolder,
+  normalizeStatusForward,
   normalizeStatusKeepalives,
   normalizeStatusNat,
   openRegularReadSafe,
@@ -1319,6 +1320,7 @@ export async function main (argv = process.argv.slice(2), io = {}) {
         const okNodes = nodes.filter(n => n && typeof n === 'object' && n.ok).length
         const nat = normalizeStatusNat(stDoc)
         const keepalives = normalizeStatusKeepalives(stDoc)
+        const fwd = normalizeStatusForward(stDoc)
         console.log(`status_ts:    ${stDoc.ts || '?'} (${ageTxt}${staleTxt})`)
         console.log(`dht:          ${stDoc.dht || '?'} (announced=${stDoc.announced}, bootstrap ${okNodes}/${nodes.length})`)
         if (nat.nat_type !== null || nat.firewalled !== null) {
@@ -1330,6 +1332,13 @@ export async function main (argv = process.argv.slice(2), io = {}) {
         console.log(`connections:  ${stDoc.connections ?? 0}`)
         if (keepalives !== null) {
           console.log(`keepalives:   ${keepalives}`)
+        }
+        if (fwd.enabled !== null || fwd.count !== null) {
+          const stateTxt = fwd.enabled === true ? 'on' : (fwd.enabled === false ? 'off' : 'unknown')
+          const parts = []
+          if (fwd.count !== null) parts.push(`active=${fwd.count}`)
+          if (fwd.enabled === true && fwd.ports) parts.push(`ports=${fwd.ports}`)
+          console.log(`forward:      ${stateTxt}${parts.length ? ` (${parts.join(', ')})` : ''}`)
         }
         if (wantCfgSha && stDoc.config_sha !== wantCfgSha) {
           console.log('config_sync:  MISMATCH (restart instance to apply bootstrap changes)')

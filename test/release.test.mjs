@@ -606,9 +606,13 @@ test('supply chain: vendored Node release keys, build-tarball.sh hardening, Dock
   assert.ok(df.includes('NODEJS-LICENSE'), 'Dockerfile must copy NODEJS-LICENSE')
   assert.ok(df.includes('COPY --chown=root:root licenses/'), 'Dockerfile must copy licenses/')
   assert.ok(df.includes('qrcodegen-MIT.txt'), 'Dockerfile must verify qrcodegen-MIT.txt')
+  assert.ok(df.includes('/opt/hermes-p2p/src/forward.mjs'), 'Dockerfile must syntax-check src/forward.mjs')
   assert.ok(df.includes('/opt/hermes-p2p/src/qrcodegen.mjs'), 'Dockerfile must syntax-check src/qrcodegen.mjs')
   assert.ok(df.includes('/opt/hermes-p2p/src/pairing-link.mjs'), 'Dockerfile must syntax-check src/pairing-link.mjs')
   assert.ok(df.includes('/opt/hermes-p2p/src/qr-render.mjs'), 'Dockerfile must syntax-check src/qr-render.mjs')
+  const installSrcForCrit = fs.readFileSync(path.join(REPO, 'install.sh'), 'utf8')
+  const forwardCritHits = installSrcForCrit.match(/src\/forward\.mjs/g) || []
+  assert.equal(forwardCritHits.length, 3, 'install.sh must list src/forward.mjs in all 3 critical-file lists')
   assert.ok(fs.existsSync(path.join(REPO, 'licenses', 'noise-curve-ed-ISC.txt')), 'noise-curve-ed ISC notice must exist')
   assert.ok(fs.existsSync(path.join(REPO, 'licenses', 'qrcodegen-MIT.txt')), 'qrcodegen MIT notice must exist')
   assert.ok(buildSh.includes('licenses/*'), 'build-tarball.sh must bundle licenses/* (including qrcodegen-MIT.txt)')

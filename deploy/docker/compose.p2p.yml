@@ -14,6 +14,8 @@
 # Optional:
 #   HERMES_P2P_TICKETER_NETWORK=none   # escape hatch: container:<id> if profile secrets need network
 #   HERMES_P2P_BOOTSTRAP=              # empty = default HyperDHT public bootstrap nodes
+#   P2P_FORWARD=                       # empty/on = default ON; set off to disable localhost dev-server forwarding
+#   P2P_FORWARD_PORTS=                 # empty = default dev-server allowlist; comma-separated ports/ranges
 #
 # Note: If your Hermes container is recreated, its 64-hex container ID changes
 # and the key holder's network namespace dies. Update HERMES_P2P_NETWORK_MODE
@@ -138,6 +140,8 @@ services:
       HERMES_P2P_STATE: /p2p-state
       HERMES_P2P_TICKET_SOCK: /run/hermes-p2p/tickets.sock
       HERMES_P2P_BOOTSTRAP: "${HERMES_P2P_BOOTSTRAP:-}"
+      P2P_FORWARD: "${P2P_FORWARD:-}"
+      P2P_FORWARD_PORTS: "${P2P_FORWARD_PORTS:-}"
     entrypoint:
       - /usr/local/bin/node
       - /opt/hermes-p2p/src/server.mjs

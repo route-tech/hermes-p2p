@@ -39,6 +39,7 @@ import {
 } from './invite.mjs'
 import { classifyDhtNat } from './state.mjs'
 import { KEEPALIVE_PATH, createKeepaliveRegistry, resolveKeepaliveConfig } from './keepalive.mjs'
+import { createForwardRegistry, isForwardPath, resolveForwardConfig } from './forward.mjs'
 
 const STATUS_VERSION = 1
 const DEFAULT_BOOTSTRAP = [
@@ -146,6 +147,10 @@ const LINGER_CLOSE_MS = envInt('P2P_LINGER_CLOSE_MS', 8000, 50)
 const KEEPALIVE_CFG = resolveKeepaliveConfig(process.env, {
   halfCloseIdleMs: HALF_CLOSE_IDLE_MS,
   lingerCloseMs: LINGER_CLOSE_MS
+})
+const FORWARD_CFG = resolveForwardConfig(process.env, {
+  maxStreamsPerPeer: MAX_STREAMS_PER_PEER,
+  warn
 })
 const KEEPALIVE_STATUS_DEFER_MS = 250
 // Compatibility fallback for non-uvicorn servers that ignore Expect: 100-continue; uvicorn
@@ -537,6 +542,20 @@ function scheduleKeepaliveStatusWrite () {
   if (keepaliveStatusTimer.unref) keepaliveStatusTimer.unref()
 }
 
+function getOwnBoundPorts () {
+  const ports = new Set()
+  const addAddr = (sock) => {
+    try {
+      const p = sock?.address?.()?.port
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) ports.add(p)
+    } catch {}
+  }
+  addAddr(dhtInstance)
+  addAddr(dhtInstance?.io?.serverSocket)
+  addAddr(dhtInstance?.io?.clientSocket)
+  return ports
+}
+
 const keepalives = createKeepaliveRegistry({
   ...KEEPALIVE_CFG,
   isPeerAllowed: peerHex => isPeerAllowed(peerHex),
@@ -546,6 +565,21 @@ const keepalives = createKeepaliveRegistry({
   abortStreamSym: ABORT_STREAM,
   stopReqForwardSym: STOP_REQ_FORWARD,
   connClosingSym: CONN_CLOSING
+})
+
+const forwards = createForwardRegistry({
+  config: FORWARD_CFG,
+  isPeerAllowed: peerHex => isPeerAllowed(peerHex),
+  isShuttingDown: () => shuttingDown,
+  getApiPort: () => status.apiPort,
+  getOwnPorts: getOwnBoundPorts,
+  onStatusChange: scheduleKeepaliveStatusWrite,
+  pumpBidirectional,
+  detachSrvSockForClose,
+  abortStreamSym: ABORT_STREAM,
+  stopReqForwardSym: STOP_REQ_FORWARD,
+  connClosingSym: CONN_CLOSING,
+  upgradedSym: UPGRADED
 })
 
 function trackPeerConn (peerHex, pair) {
@@ -876,6 +910,9 @@ function writeStatus () {
     bad_lines: allowState.ok ? allowState.badLines : 0,
     connections: totalConnections,
     keepalives: keepalives.count,
+    forwards: forwards.count,
+    forward_enabled: FORWARD_CFG.enabled,
+    forward_ports: FORWARD_CFG.enabled ? FORWARD_CFG.portsSpec : null,
     last_error: status.lastError
   }
   const tmp = path.join(stateDir, `.status.json.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`)
@@ -1085,6 +1122,7 @@ function startTicketer () {
           ticketerBackoffMs = TICKETER_MIN_BACKOFF_MS
           status.tickets = 'ok'
           status.apiPort = validated.port
+          forwards.abortPort(validated.port)
           if (status.lastError && /ticket|api_origin/.test(status.lastError)) status.lastError = null
           log(`ticketer[#${gen}] ready (gateway loopback port ${validated.port})`)
           writeStatus()
@@ -1436,7 +1474,7 @@ const PROTECTED_REQUEST_HEADERS = new Set([
   'content-type'
 ])
 
-function validateIncoming (req, { allowRelayLocal = false } = {}) {
+function validateIncoming (req, { allowRelayLocal = false, allowForward = false } = {}) {
   if ('origin' in req.headers || 'sec-fetch-site' in req.headers) {
     return { ok: false, status: 403 }
   }
@@ -1481,6 +1519,9 @@ function validateIncoming (req, { allowRelayLocal = false } = {}) {
       return { ok: false, status: 400 }
     }
     return { ok: true, relayLocal: 'keepalive', url: u, cleanTarget: KEEPALIVE_PATH }
+  }
+  if (allowForward && isForwardPath(rawPathOnly)) {
+    return { ok: true, relayLocal: 'forward', url: u, rawUrl }
   }
   if (!u.pathname.startsWith('/api/')) {
     return { ok: false, status: 403 }
@@ -2023,9 +2064,13 @@ async function handleProxyRequest (req, res) {
     if (srvSock) srvSock[HTTP_IN_FLIGHT] = Math.max(0, (srvSock[HTTP_IN_FLIGHT] || 1) - 1)
   }
 
-  const v = validateIncoming(req, { allowRelayLocal: true })
+  const v = validateIncoming(req, { allowRelayLocal: true, allowForward: true })
   if (v.ok && v.relayLocal === 'keepalive') {
     keepalives.handleRequest(req, res, srvSock, peerHex, cancelSet, decInFlight)
+    return
+  }
+  if (v.ok && v.relayLocal === 'forward') {
+    forwards.handleNonUpgradeRequest(req, res, srvSock, peerHex, decInFlight)
     return
   }
 
@@ -2406,6 +2451,10 @@ async function handleProxyUpgrade (req, socket, head) {
   }
   const peerHex = socket?.[PEER_KEY] || null
   const cancelSet = socket?.[CANCEL_SET] || null
+  const v = validateIncoming(req, { allowForward: true })
+  if (v.ok && v.relayLocal === 'forward') {
+    return forwards.handleUpgrade(req, socket, head, peerHex, cancelSet, v.rawUrl)
+  }
   let cancelled = false
   let up = null
   let pump = null
@@ -2439,7 +2488,6 @@ async function handleProxyUpgrade (req, socket, head) {
   socket.on('close', cancel)
   if (cancelSet) cancelSet.add(cancel)
 
-  const v = validateIncoming(req)
   if (!v.ok) {
     cleanupCancel()
     return sendUpgradeError(socket, v.status)
@@ -3932,6 +3980,9 @@ log('hermes-p2p server starting')
 log('server public key:', publicKeyHex)
 log('paired clients:', effectiveAuth.ok ? effectiveAuth.keys.size : 0, `(${allowFile})`)
 log('bootstrap nodes:', bootstrapList.join(', '))
+log('dev-server forwarding:', FORWARD_CFG.enabled
+  ? `on (max_per_peer=${FORWARD_CFG.maxPerPeer}, max_global=${FORWARD_CFG.maxGlobal}, ports=${FORWARD_CFG.portsSpec})`
+  : `off${FORWARD_CFG.configError ? ` (${FORWARD_CFG.configError})` : ''}`)
 
 startTicketer()
 attemptListen()
@@ -3977,6 +4028,7 @@ function cleanupSync () {
   }
   activePeers.clear()
   keepalives.closeAll()
+  forwards.closeAll()
   for (const entry of pendingProxyConns.values()) {
     if (entry.timer) clearTimeout(entry.timer)
     try { entry.local?.destroy() } catch {}

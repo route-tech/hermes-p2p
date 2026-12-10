@@ -2174,6 +2174,18 @@ export function normalizeStatusKeepalives (stDoc) {
   return typeof k === 'number' && Number.isInteger(k) && k >= 0 ? k : null
 }
 
+export function normalizeStatusForward (stDoc) {
+  if (!stDoc || typeof stDoc !== 'object') {
+    return { enabled: null, count: null, ports: null }
+  }
+  const enabled = typeof stDoc.forward_enabled === 'boolean' ? stDoc.forward_enabled : null
+  const f = stDoc.forwards
+  const count = typeof f === 'number' && Number.isInteger(f) && f >= 0 ? f : null
+  const p = stDoc.forward_ports
+  const ports = typeof p === 'string' && /^[0-9,-]{1,1024}$/.test(p) ? p : null
+  return { enabled, count, ports }
+}
+
 // ---------- Allowlist / revoked mutations (under .allow.lock) ----------
 
 export function bumpAllowRev (lines) {

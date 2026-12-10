@@ -47,6 +47,7 @@ RUN chmod 0755 /opt/hermes-p2p/bin/hermes-p2p \
  && test -x /usr/bin/flock \
  && test -f /opt/hermes-p2p/licenses/NODEJS-LICENSE \
  && test -f /opt/hermes-p2p/licenses/qrcodegen-MIT.txt \
+ && /usr/local/bin/node --check /opt/hermes-p2p/src/forward.mjs \
  && /usr/local/bin/node --check /opt/hermes-p2p/src/ticket-relay.mjs \
  && /usr/local/bin/node --check /opt/hermes-p2p/src/init-docker.mjs \
  && /usr/local/bin/node --check /opt/hermes-p2p/src/pairing-link.mjs \
