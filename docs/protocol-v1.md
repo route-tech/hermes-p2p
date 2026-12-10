@@ -28,7 +28,7 @@ Paired clients never hold a persistent gateway credential. For each request or W
 ### Path & Header Sanitization
 - Requests with `Origin` or `Sec-Fetch-Site` headers → **`403 Forbidden`**.
 - Requests nominating protected headers (`content-length`, `transfer-encoding`, `host`, `content-type`) in `Connection` → **`400 Bad Request`**.
-- Request targets must start with `/api/` (or match the exact relay-local keepalive endpoint `/_hermes-p2p/v1/keepalive` for HTTP `GET`, documented below), must not contain `//` prefix, `\`, `://`, `#`, control characters, or `.`/`..`/encoded-slash path segments → **`403 Forbidden`** (or `400` on invalid percent-encoding).
+- Request targets must start with `/api/` (or match the exact relay-local endpoints `/_hermes-p2p/v1/keepalive` for HTTP `GET` or `/_hermes-p2p/v1/tcp/<port>` for HTTP `Upgrade: hermes-p2p-tcp`, documented below), must not contain `//` prefix, `\`, `://`, `#`, control characters, or `.`/`..`/encoded-slash path segments → **`403 Forbidden`** (or `400` on invalid percent-encoding).
 - Duplicate `?profile=` query parameters → **`400 Bad Request`**.
 - Stripped before forwarding: `x-hermes-gateway-ticket`, `x-hermes-session-token`, `authorization`, `cookie`, `forwarded`, `x-forwarded-*`, `expect`, `keep-alive`, `te`, `proxy-connection`, `trailer`, RFC 9110 §7.6.1 hop-by-hop headers nominated in `Connection`, and the `?token=` query parameter (other query parameters are preserved).
 
@@ -72,6 +72,54 @@ Clients using HyperDHT `reusableSocket` may open one long-lived keepalive stream
 - **Old-server compatibility & client fallback:**
   - Older `hermes-p2p` servers (e.g., `v1.0.0-rc.4` and earlier) reject all non-`/api/` paths before ticket minting and return **`403 Forbidden`** (`Content-Type: text/plain; charset=utf-8`, body `Forbidden\n`, `Connection: close`) for `GET /_hermes-p2p/v1/keepalive`. Supporting servers may also return `403` for forbidden headers (`Origin` / `Sec-Fetch-Site`) or a transient revocation race, `400` for malformed requests, `405` for non-`GET` methods, and `503` during shutdown.
   - Clients MUST treat `403`, `404`, or `405` on `GET /_hermes-p2p/v1/keepalive` as "keepalive unavailable for this session": stop requesting keepalive for the current session (do not retry in a tight loop and do **not** change client admission/pairing state — revoked peers are normally rejected at the HyperDHT firewall before HTTP and have active streams torn down) and fall back cleanly to normal on-demand REST/WS streams. Treat `503` as transient unavailability (retry with backoff) and `400` as a client request bug (do not retry unchanged).
+
+### Relay-Local TCP Forwarding Endpoint (Additive v1 Extension, Optional)
+Paired clients may tunnel raw loopback TCP connections (for example, localhost dev servers with HTTP/1.1 keep-alive and WebSocket/HMR) over ordinary promoted streams on the gateway's existing HyperDHT route without minting gateway tickets or opening host ports.
+
+- **Request:**
+  ```http
+  GET /_hermes-p2p/v1/tcp/<port> HTTP/1.1
+  Host: <host>
+  Connection: Upgrade
+  Upgrade: hermes-p2p-tcp
+  ```
+  - `<port>` MUST be a canonical decimal integer in `1..65535` (no leading zeros, no query string, no trailing slash, no hostname/IP).
+  - Same `Origin` / `Sec-Fetch-Site` (`403`) and protected `Connection` header (`400`) checks as proxied routes.
+  - No `Content-Length` or `Transfer-Encoding` headers, and **request-smuggling guard:** any bytes pipelined after the upgrade request head (`\r\n\r\n`) before the server sends `101` are rejected immediately with `400` (`bad_request`) and never forwarded upstream.
+  - Non-upgrade HTTP requests to `/_hermes-p2p/v1/tcp/...` discard any pipelined requests on the same stream and return `426 Upgrade Required` (`upgrade_required`).
+- **Admission & upstream connect:**
+  - Admitted (allowlisted) peers only; never mints a gateway ticket and never proxies through the Hermes API.
+  - Connects to literal `127.0.0.1:<port>` (no DNS), falling back once to literal `::1:<port>` on `ECONNREFUSED` within the shared connect deadline (`P2P_FORWARD_CONNECT_TIMEOUT_MS`, default `5000` ms).
+  - Dev-server connect failures NEVER feed `noteLoopbackResult` (gateway loopback watchdog is unaffected).
+- **Success response** (sent only after the loopback TCP connect succeeds):
+  ```http
+  HTTP/1.1 101 Switching Protocols
+  Connection: Upgrade
+  Upgrade: hermes-p2p-tcp
+  X-Hermes-P2P-Forward: 1
+  ```
+  Immediately after `\r\n\r\n`, the stream carries raw bidirectional TCP bytes via `pumpBidirectional`.
+- **Marker & error responses:** every reply on `/_hermes-p2p/v1/tcp/...` from a supporting server carries `X-Hermes-P2P-Forward: 1`. Error responses include `Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`, `Connection: close`, and a JSON body `{"code":"<code>"}\n`:
+
+  | HTTP Status | JSON `code` | Meaning |
+  |---|---|---|
+  | `403` | `disabled` | Forwarding is disabled (`P2P_FORWARD=off` or invalid `P2P_FORWARD` / `P2P_FORWARD_PORTS`). |
+  | `403` | `port_not_allowed` | Port is in the non-overridable hard denylist or outside the configured allowlist. |
+  | `403` | `forbidden` | Peer is not currently allowed (revocation race). |
+  | `502` | `connect_refused` | Nothing listening on `127.0.0.1:<port>` (or `::1:<port>` fallback) or immediate connect failure. |
+  | `504` | `connect_timeout` | Loopback connect exceeded `P2P_FORWARD_CONNECT_TIMEOUT_MS` (default `5000` ms). |
+  | `429` | `busy` | Per-peer or global forwarded-stream cap reached (including pending opens). |
+  | `503` | `unavailable` | Ticketer `api_port` is currently unknown (`null`, fail-closed) or server is shutting down. |
+  | `400` | `bad_request` | Invalid port/path/query, wrong `Upgrade` protocol, `Content-Length`/`Transfer-Encoding` present, or pipelined bytes before `101`. |
+  | `405` | `method_not_allowed` | Non-`GET` method on upgrade (`Allow: GET`). |
+  | `426` | `upgrade_required` | Missing `Connection: Upgrade` or non-upgrade request (`Upgrade: hermes-p2p-tcp`). |
+
+- **Policy, hard denylist & limits:**
+  - Enabled by default (`P2P_FORWARD=off` disables). Default allowlist: `1313,3000-3299,4000-4999,5000-5199,5500-5599,6006,7860,8000-8099,8501,8888-8890`, overridable via `P2P_FORWARD_PORTS` (invalid syntax disables forwarding with a warning while leaving gateway proxying unaffected).
+  - Non-overridable hard denylist: `< 1024`, live ticketer `api_port` (plus immediate teardown of any pending/active tunnel colliding with a newly reported `api_port`), Hermes loopback services (`8642`–`8646`, `9119`, `9120`, `18434`), CDP / Node inspector (`9222`–`9229`), Ollama (`11434`), DB/admin daemons (`1080`, `2375`–`2376`, `2379`–`2380`, `3306`, `3389`, `5432`, `5900`–`5909`, `6000`–`6005`, `6007`–`6009`, `6379`, `6443`, `9200`, `9300`, `10250`, `11211`, `27017`), and `hermes-p2p`'s own ports (`49737` + bound DHT port).
+  - Concurrency caps (counting both pending opens and active tunnels): per-peer `P2P_FORWARD_MAX_PER_PEER` (default `12`, clamped to `<= max(1, P2P_MAX_STREAMS_PER_PEER - 4)` so `/api/ws`, keepalive, and REST keep headroom), global `P2P_FORWARD_MAX_GLOBAL` (default `64`, clamped `1`–`1024`).
+  - Timeouts & lifecycle: connect timeout `P2P_FORWARD_CONNECT_TIMEOUT_MS` (default `5000` ms); active idle timeout `P2P_FORWARD_IDLE_TIMEOUT_MS` (default `900000` ms / 15 min, resetting on data in either direction); no cumulative byte cap; registered in the peer cancel set so revocation and shutdown tear down pending and active tunnels immediately.
+- **Old-server compatibility:** servers prior to `v1.0.0-rc.6` reject `/_hermes-p2p/v1/tcp/<port>` with a plain `403 Forbidden` **without** `X-Hermes-P2P-Forward: 1`. Clients MUST map an authenticated `403` or `404` lacking `X-Hermes-P2P-Forward: 1` to "This gateway's P2P server is too old for dev-server preview; upgrade hermes-p2p".
 
 ---
 

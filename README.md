@@ -107,6 +107,24 @@ hermes-p2p unpair "My Phone"
 
 ---
 
+## Localhost Dev-Server Forwarding
+
+Paired Hermes Native apps can preview localhost dev servers (Vite, Next.js, Astro, Django, Flask, Storybook, etc., including HTTP keep-alive and WebSocket/HMR) over the existing HyperDHT connection with **no open host ports**.
+
+- **Enable/disable:** enabled by default. Set `P2P_FORWARD=off` (or `0`/`false`/`no`) on the key holder to disable it. Current state and active count appear in `hermes-p2p status` and `status.json`.
+- **Default allowlist:** `1313,3000-3299,4000-4999,5000-5199,5500-5599,6006,7860,8000-8099,8501,8888-8890`.
+- **Custom allowlist:** set `P2P_FORWARD_PORTS` to a comma-separated list of ports or `start-end` ranges (e.g. `3000-3010,5173`). Invalid `P2P_FORWARD` or `P2P_FORWARD_PORTS` syntax fails closed by disabling forwarding with a warning while leaving normal gateway access unaffected.
+- **Non-overridable hard denylist:** always wins over both the default allowlist and `P2P_FORWARD_PORTS`:
+  - privileged ports (`< 1024`);
+  - the live Hermes gateway API port reported by the ticketer (forwarding refuses with `503 unavailable` while the API port is unknown, and aborts active tunnels if a newly reported API port collides);
+  - Hermes loopback services (`8642`–`8646`, `9119`, `9120`, `18434`);
+  - Chrome DevTools / Node inspector (`9222`–`9229`) and Ollama (`11434`);
+  - common database and admin daemons (`1080`, `2375`–`2376`, `2379`–`2380`, `3306`, `3389`, `5432`, `5900`–`5909`, `6000`–`6005`, `6007`–`6009`, `6379`, `6443`, `9200`, `9300`, `10250`, `11211`, `27017`);
+  - `hermes-p2p`'s own bound ports (`49737` and the runtime DHT port).
+- **Security note:** clients specify only a decimal port (never a host or IP); the key holder connects strictly to literal `127.0.0.1:<port>` (with a single `::1` fallback on `ECONNREFUSED`), never mints gateway tickets on this path, and enforces per-peer (`12`, clamped to `<= max(1, P2P_MAX_STREAMS_PER_PEER - 4)`) and global (`64`) stream caps so chat and API streams keep headroom. Because a paired device already has owner-equivalent interactive agent access, forwarding adds preview convenience without widening network reach beyond loopback and the allowlist. On host-networked or bare-metal VPS installs where other sensitive services share loopback inside an allowlisted range, narrow `P2P_FORWARD_PORTS` or set `P2P_FORWARD=off`. Dev servers that reject `Host: 127.0.0.1:<local>` may need `--host` or `allowedHosts` configured, as forwarded streams carry raw TCP without rewriting `Host`.
+
+---
+
 ## Backup & Restore
 
 `server.seed` is your server's persistent DHT identity and is **owner-equivalent secret material**. Both Docker and VPS `backup`/`restore` abort if quiescing fails, stream the tar over `stdout`/`stdin` so the dropped key holder never accesses host paths, and create backup archives with mode `0600` owned by the invoking user. Archives include `server.seed`, `allow.txt`, `redeemed/`, and `revoked.txt` (never pending invites or `status.json`).

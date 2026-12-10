@@ -93,6 +93,7 @@ sudo sh install.sh \
 - **`--user` gateways without linger:** `install.sh` and `hermes-p2p doctor` check `loginctl show-user <gwuser> -p Linger` and emit a `WARN` if linger is disabled (`sudo loginctl enable-linger <gwuser>`).
 - **Gateway running as `root`:** refused (`FAIL`) by default because root can read `/var/lib/hermes-p2p/<inst>/server.seed`, voiding I2. Override only if you accept that risk with `--allow-root-gateway`.
 - **Gateway stopped at install:** the capability probe (`--probe`) still succeeds offline; real bounded `AF_UNIX` socket connectivity is probed as the gateway user, and install finishes cleanly with `tickets: error` until the gateway starts.
+- **Localhost dev-server forwarding:** Enabled by default on the common dev-server allowlist with a non-overridable hard denylist (`< 1024`, live `api_port`, Hermes services, DB/admin daemons, and `hermes-p2p`'s own ports; see `README.md`). Because bare-metal VPS installs share host loopback, operators running other local services inside allowlisted ranges can set `Environment=P2P_FORWARD=off` or `Environment=P2P_FORWARD_PORTS=...` in `/etc/systemd/system/hermes-p2p@<inst>.service.d/override.conf` and restart the service.
 
 ---
 

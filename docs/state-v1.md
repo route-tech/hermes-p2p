@@ -68,6 +68,9 @@ Written atomically by `src/server.mjs` (freshness threshold: `180` seconds):
   "bad_lines": 0,
   "connections": 0,
   "keepalives": 0,
+  "forwards": 0,
+  "forward_enabled": true,
+  "forward_ports": "1313,3000-3299,4000-4999,5000-5199,5500-5599,6006,7860,8000-8099,8501,8888-8890",
   "last_error": null
 }
 ```
@@ -77,6 +80,8 @@ Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the
 `firewalled` (boolean) and `nat_type` (`"open"` | `"consistent"` | `"random"` | `"unknown"`) are additive schema v1 fields derived from the HyperDHT node's firewall state and NAT sampler (`dht.firewalled`, `dht.host`, `dht.port`, `dht.randomized`), without exposing external IP addresses, ports, keys, or secrets. Older sidecars omit them; `hermes-p2p status` surfaces them under `sidecar` (`--json`) and `nat:` (human output), and `hermes-p2p doctor` emits a `WARN` hint on `p2p.dht` when `nat_type` is `"random"`.
 
 `keepalives` (non-negative integer) is an additive schema v1 field reporting the count of currently open relay-local keepalive streams (`GET /_hermes-p2p/v1/keepalive`); keepalive streams are also included in `connections` and count toward `P2P_MAX_STREAMS_PER_PEER`. Older sidecars omit it; `hermes-p2p status` surfaces it under `sidecar.keepalives` (`--json`) and `keepalives:` (human output).
+
+`forwards` (non-negative integer), `forward_enabled` (boolean), and `forward_ports` (canonical `[0-9,-]` allowlist string or `null` when disabled) are additive schema v1 fields reporting localhost dev-server TCP forwarding state (`GET /_hermes-p2p/v1/tcp/<port>`); active and pending forwarded streams are also included in `connections` and count toward `P2P_MAX_STREAMS_PER_PEER`. Older sidecars omit them; `hermes-p2p status` surfaces them under `sidecar` (`--json`) and `forward:` (human output).
 
 ---
 
@@ -88,7 +93,7 @@ Any `null` value for `allow_sha`, `redeemed_sha`, or `revoked_sha` indicates the
 - `HERMES_P2P_BOOTSTRAP` — comma-separated DHT bootstrap list (`host:port` or `ipv4@host:port`)
 - `HERMES_P2P_UID` / `HERMES_P2P_GID` — numeric key-holder UID/GID in Docker mode
 - `P2P_HERMES_BIN` / `HERMES_BIN` — Hermes CLI path invoked by `ticket-relay.mjs`
-- `P2P_*` runtime tuning knobs (`P2P_HOST`, `P2P_ALLOW_POLL_MS`, `P2P_PING_INTERVAL_MS`, `P2P_WATCHDOG_SECS`, `P2P_MAX_STREAMS_PER_PEER`, `P2P_PRE_AUTH_*`, `P2P_MAX_TICKETER_LINE_BYTES`, `P2P_CONTINUE_FALLBACK_MS`, `P2P_LINGER_CLOSE_MS`, `P2P_MAX_TOTAL_BUFFERED_BYTES`, `P2P_KEEPALIVE_INTERVAL_MS`, `P2P_KEEPALIVE_MAX_PER_PEER`, `P2P_INVITE_*`)
+- `P2P_*` runtime tuning knobs (`P2P_HOST`, `P2P_ALLOW_POLL_MS`, `P2P_PING_INTERVAL_MS`, `P2P_WATCHDOG_SECS`, `P2P_MAX_STREAMS_PER_PEER`, `P2P_PRE_AUTH_*`, `P2P_MAX_TICKETER_LINE_BYTES`, `P2P_CONTINUE_FALLBACK_MS`, `P2P_LINGER_CLOSE_MS`, `P2P_MAX_TOTAL_BUFFERED_BYTES`, `P2P_KEEPALIVE_INTERVAL_MS`, `P2P_KEEPALIVE_MAX_PER_PEER`, `P2P_FORWARD`, `P2P_FORWARD_PORTS`, `P2P_FORWARD_MAX_PER_PEER`, `P2P_FORWARD_MAX_GLOBAL`, `P2P_FORWARD_CONNECT_TIMEOUT_MS`, `P2P_FORWARD_IDLE_TIMEOUT_MS`, `P2P_INVITE_*`)
 
 ---
 
